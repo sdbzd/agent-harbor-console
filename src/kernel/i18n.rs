@@ -110,6 +110,20 @@ fn table() -> &'static HashMap<&'static str, &'static str> {
 ///
 /// 按页面分组，新增文案时把对应条目加到对应分组里。
 pub static EN: &[(&str, &str)] = &[
+    ("正在确认模型放行状态…", "Confirming model gate state…"),
+    ("尚未取得全局模型放行清单", "Global model allowlist unavailable"),
+    ("已确认模型放行状态：{} / {} · {}", "Confirmed model gate: {} / {} · {}"),
+    ("本地配置已写入，待网关热加载：{}", "Local configuration written; awaiting reload: {}"),
+    ("路由配置已写入（{} 项），待网关热加载", "Routing configuration written ({} items); awaiting reload"),
+    ("已写入自动路由排除配置，待热加载：{} / {}", "Auto-route exclusion written; awaiting reload: {} / {}"),
+    ("已写入自动路由恢复配置，待热加载：{} / {}", "Auto-route inclusion written; awaiting reload: {} / {}"),
+    ("{}：本地启停配置已写入，待热加载（{}）", "{}: local switch written; awaiting reload ({})"),
+    ("{} / {}：本地启停配置已写入，待热加载（{}）", "{} / {}: local switch written; awaiting reload ({})"),
+    ("配置停用", "Disabled in config"),
+    ("本地配置启用", "Enabled in config"),
+    ("运行态规则已回读确认", "Runtime rules confirmed by read-back"),
+    ("规则库已回读确认，待同步：{} / {}", "Rule database confirmed; awaiting sync: {} / {}"),
+    ("规则写入已应答，但回读未确认", "Rule write acknowledged, but read-back was not confirmed"),
     ("继续", "Resume"),
     ("请先成功加载现有规则，再编辑或保存。", "Load the current rules successfully before editing or saving."),
     ("当前未取得运行态数据，下表来自本地配置；运行时健康度和密钥可用性以网关为准。", "Live data is unavailable. This table is derived from local configuration; runtime health and key availability come from the gateway."),

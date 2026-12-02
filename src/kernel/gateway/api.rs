@@ -243,15 +243,13 @@ pub fn refresh_provider_models(base: &str, provider: &str) -> Result<Value, Stri
         _ => serde_json::json!({ "raw": truncate(&raw, 200) }),
     };
     let all = get_json(base, "/admin/models/available")?;
-    let rows = all["models"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter(|m| m["provider"].as_str() == Some(provider))
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let rows = all["models"].as_array()
+        .ok_or_else(|| "Model discovery response missing models array".to_string())?
+        .iter().filter(|m| m["provider"].as_str() == Some(provider))
+        .cloned().collect::<Vec<_>>();
+    if rows.iter().any(|m| m["model"].as_str().is_none_or(str::is_empty) || !m["enabled"].is_boolean()) {
+        return Err("Invalid model discovery row; refresh before applying choices".into());
+    }
     Ok(serde_json::json!({ "refresh": refresh, "models": rows }))
 }
 

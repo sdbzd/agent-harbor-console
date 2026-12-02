@@ -110,6 +110,11 @@ fn table() -> &'static HashMap<&'static str, &'static str> {
 ///
 /// 按页面分组，新增文案时把对应条目加到对应分组里。
 pub static EN: &[(&str, &str)] = &[
+    ("网关未连接", "Gateway disconnected"),
+    ("缓存数据 · 上次连接 {} 秒前", "Cached data · last connected {}s ago"),
+    ("尚未获取运行数据", "Runtime data not yet available"),
+    ("错误详情", "Error details"),
+    ("政策未核实", "Policy not verified"),
     ("新建渠道草稿", "New channel draft"),
     ("先核对官方文档、调用地址与收费政策，再手动填写 Key。", "Check official docs, endpoint and pricing before entering a key manually."),
     ("管理密钥", "Manage keys"),

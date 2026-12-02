@@ -49,7 +49,7 @@ pub enum ModelsAction {
     None,
     Refresh,
     /// 启用/停用：provider, model
-    Toggle(String, String),
+    Toggle(String, String, bool),
     /// 自动路由参与/排除：provider, model
     ToggleAuto(String, String),
 }
@@ -210,10 +210,11 @@ fn score_color(s: f64) -> Color32 {
 pub fn show(
     ui: &mut Ui,
     models: &[ModelView],
-    enabled: &[String],
+    enabled: Option<&[String]>,
     exclude: &[String],
     strategy: Option<&StrategyView>,
     loading: bool,
+    toggle_busy: bool,
     err: Option<&str>,
     // 控制台实际读写的那份 `config.yaml` 所在目录（「自动」列写的就是它）。
     // 显示出来是为了让用户一眼确认「写的是哪份配置」—— 部署目录和仓库目录
@@ -235,10 +236,20 @@ pub fn show(
     }
 
     // ── 可见行 + 评分左连接 ──
+    // Build the score index once per render instead of scanning the ranking for every model.
+    let mut scores = std::collections::HashMap::new();
+    if let Some(strategy) = strategy {
+        for entry in &strategy.entries {
+            scores.entry((entry.provider.as_str(), entry.model.as_str())).or_insert(entry);
+        }
+    }
+    let query = mui.search.trim().to_lowercase();
     let mut rows: Vec<(&ModelView, Option<&StrategyEntryView>)> = models
         .iter()
-        .filter(|m| mui.matches(m) && mui.text_match(m))
-        .map(|m| (m, find_score(strategy, m)))
+        .filter(|m| mui.matches(m) && (query.is_empty()
+            || m.model.to_lowercase().contains(&query)
+            || m.provider.to_lowercase().contains(&query)))
+        .map(|m| (m, scores.get(&(m.provider.as_str(), m.model.as_str())).copied()))
         .collect();
 
     // ── 排序（稳定排序，同值保持原顺序）──
@@ -327,7 +338,7 @@ pub fn show(
     // 启用闸：/v1/models 是「放行名单」的对外投影（空 = 什么都没放行）。
     // 放行闸总数（全局）：`/v1/models` 是「放行名单」的对外投影，空 = 什么都没放行。
     // 注意这是**全局**值，不能用于统计卡 —— 统计卡的分母必须与表格同源（已过滤）。
-    let gate_enabled = enabled.len();
+    let gate_enabled = enabled.map(|v| v.len());
 
     // 【准确显示 · 勿回退】2026-11-16 起健康度改用网关 `overall_status`（见 `health_of`）。
     // 它的取值是 `available` / `partial` / `unavailable` / `disabled`：
@@ -377,6 +388,15 @@ pub fn show(
                 }
             },
         );
+        if toggle_busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                muted(ui, i18n::t("正在确认模型放行状态…"));
+            });
+        }
+        if gate_enabled.is_none() {
+            muted(ui, i18n::t("尚未取得全局模型放行清单"));
+        }
         ui.add_space(12.0);
 
         // ── 统计卡：`ui.columns` 等宽分栏，宽度交给 egui 算，不手算像素 ──
@@ -384,67 +404,26 @@ pub fn show(
         // 同一 provider 下每个模型行都会重复带一份该渠道的密钥数，
         // 606 个模型 × 3 把可用 key 会算出「3,037 把」这种荒谬值（实测就是这个数）。
         // 真实密钥数在「密钥」页，按 provider 去重后统计。
-        ui.columns(7, |c| {
-            let w = c[0].available_width();
-            stat_card(
-                &mut c[0],
-                w,
-                i18n::t("模型总数"),
-                &fmt_num(models.len() as u64),
-                i18n::t("条"),
-                TEXT,
-            );
-            stat_card(
-                &mut c[1],
-                w,
-                i18n::t("已启用"),
-                &fmt_num(n_enabled as u64),
-                i18n::t("条"),
-                BLUE,
-            );
-            stat_card(
-                &mut c[2],
-                w,
-                i18n::t("健康"),
-                &fmt_num(n_healthy as u64),
-                i18n::t("条"),
-                GREEN,
-            );
-            stat_card(
-                &mut c[3],
-                w,
-                i18n::t("待测"),
-                &fmt_num(n_untested as u64),
-                i18n::t("条"),
-                if n_untested > 0 { AMBER } else { TEXT_MUTED },
-            );
-            // 「降级」= 网关 `overall_status == partial`：该模型所属 provider 里
-            // 还有 key 不可用（限流 / 冷却 / 401 停用），但至少一个 key 可用。
-            // 401 的 key 用户明确「等后期更新 key」，所以这里只提示不阻断。
-            stat_card(
-                &mut c[4],
-                w,
-                i18n::t("降级"),
-                &fmt_num(n_flaky as u64),
-                i18n::t("条"),
-                if n_flaky > 0 { AMBER } else { TEXT_MUTED },
-            );
-            stat_card(
-                &mut c[5],
-                w,
-                i18n::t("异常"),
-                &fmt_num(n_abnormal as u64),
-                i18n::t("条"),
-                if n_abnormal > 0 { RED } else { TEXT_MUTED },
-            );
-            stat_card(
-                &mut c[6],
-                w,
-                i18n::t("错误总数"),
-                &fmt_num(n_err),
-                i18n::t("次"),
-                if n_err > 0 { RED } else { TEXT_MUTED },
-            );
+        // Keep the management table above the fold: a compact, wrapping summary.
+        let stats = [
+            (i18n::t("模型总数"), models.len() as u64, TEXT),
+            (i18n::t("已启用"), n_enabled as u64, BLUE),
+            (i18n::t("健康"), n_healthy as u64, GREEN),
+            (i18n::t("待测"), n_untested as u64, if n_untested > 0 { AMBER } else { TEXT_MUTED }),
+            (i18n::t("降级"), n_flaky as u64, if n_flaky > 0 { AMBER } else { TEXT_MUTED }),
+            (i18n::t("异常"), n_abnormal as u64, if n_abnormal > 0 { RED } else { TEXT_MUTED }),
+            (i18n::t("错误总数"), n_err, if n_err > 0 { RED } else { TEXT_MUTED }),
+        ];
+        card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                for (label, value, color) in stats {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(label).small().color(TEXT_MUTED));
+                        ui.label(RichText::new(fmt_num(value)).size(16.0).strong().color(color));
+                    });
+                }
+            });
         });
         ui.add_space(12.0);
 
@@ -467,7 +446,7 @@ pub fn show(
         ui.add_space(8.0);
 
         // ── 放行闸状态提示：0 个模型放行 = 网关什么都不服务，如实说明 ──
-        if gate_enabled == 0 {
+        if gate_enabled == Some(0) {
             Frame::new()
                     .fill(Color32::from_rgb(0xFF, 0xFB, 0xEB))
                     .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0xF5, 0xD9, 0x8C)))
@@ -747,11 +726,11 @@ pub fn show(
                             // 开关状态 = 该渠道放行名单里有没有这个模型（m.enabled 由
                             // /admin/models/available 按 provider_gates 计算，渠道级精确）。
                             let mut on = m.enabled;
-                            if switch(ui, &mut on)
+                            if switch_sized(ui, &mut on, 34.0, 20.0, !toggle_busy && !loading && err.is_none())
                                 .on_hover_text(i18n::t("启用 / 停用该模型（写入该渠道的放行名单）"))
                                 .changed()
                             {
-                                action = ModelsAction::Toggle(m.provider.clone(), m.model.clone());
+                                action = ModelsAction::Toggle(m.provider.clone(), m.model.clone(), on);
                             }
                         }
                         Some(SortKey::Auto) => {

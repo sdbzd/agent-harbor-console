@@ -92,9 +92,9 @@ pub(super) fn tab_groups(
                     ];
                     match io.set_path(Target::Config, &path, &Value::Bool(on)) {
                         Ok(()) => {
-                            *act = RoutesAction::Note(i18n::tf("已{}路由组 {}", &[&if on { i18n::t("已启用") } else { i18n::t("已停用") }, &g.name]));
+                            *act = RoutesAction::Note(Ok(i18n::tf("已{}路由组 {}", &[&if on { i18n::t("已启用") } else { i18n::t("已停用") }, &g.name])));
                         }
-                        Err(e) => *act = RoutesAction::Note(e),
+                        Err(e) => *act = RoutesAction::Note(Err(e)),
                     }
                 }
             });

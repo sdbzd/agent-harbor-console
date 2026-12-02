@@ -28,7 +28,7 @@ pub enum Action {
         rule_value: String,
     },
     /// F1：本地写 config.yaml 后的状态回执（成功绿/失败红由 main 层判断前缀）
-    Note(String),
+    Note(Result<String, String>),
 }
 
 pub struct SettingsUi {
@@ -119,14 +119,14 @@ pub fn show(
                         ui.set_width(ui.available_width());
                         section_title(ui, i18n::t("连接"), i18n::t("网关地址与轮询频率"));
                         ui.add_space(8.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(i18n::t("网关地址")).small().color(TEXT_MUTED));
-                            ui.add_sized(
+                            let address = ui.add_sized(
                                 [320.0, 26.0],
                                 TextEdit::singleline(&mut sui.url_draft)
                                     .font(egui::TextStyle::Monospace),
                             );
-                            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let enter = address.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                             if ui
                                 .add_enabled(
                                     sui.url_draft.trim() != base,
@@ -145,7 +145,7 @@ pub fn show(
                             }
                         });
                         ui.add_space(6.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(i18n::t("轮询间隔")).small().color(TEXT_MUTED));
                             let old = sui.poll;
                             let idx = match sui.poll {
@@ -275,7 +275,7 @@ pub fn show(
                                             ui.label(RichText::new(key).monospace().small());
                                             ui.add_sized([160.0, 24.0], TextEdit::singleline(sui.rules_draft.get_mut(&dkey).unwrap()).font(egui::TextStyle::Monospace));
                                             if draft != cur {
-                                                if ui.add(egui::Button::new(RichText::new(i18n::t("保存")).size(12.0).strong())).clicked() {
+                                                if ui.add_enabled(!sui.rules_loading, egui::Button::new(RichText::new(i18n::t("保存")).size(12.0).strong())).clicked() {
                                                     action = Action::PutRule {
                                                         provider: provider.clone(),
                                                         rule_key: key.to_string(),
@@ -450,12 +450,12 @@ pub fn show(
                                             ) {
                                                 Ok(()) => {
                                                     sui.fallback_editing = false;
-                                                    Action::Note(i18n::tf(
+                                                    Action::Note(Ok(i18n::tf(
                                                         "回退链已写入 config.yaml：{}（网关热重载后生效）",
                                                         &[&list.join(" → ")],
-                                                    ))
+                                                    )))
                                                 }
-                                                Err(e) => Action::Note(e),
+                                                Err(e) => Action::Note(Err(e)),
                                             };
                                         }
                                         if outline_btn(ui, i18n::t("取消")) {
@@ -577,11 +577,11 @@ pub fn show(
                                                 &["agents", agent.as_str(), "default_model"],
                                                 &val,
                                             ) {
-                                                Ok(()) => Action::Note(i18n::tf(
+                                                Ok(()) => Action::Note(Ok(i18n::tf(
                                                     "{} 默认模型已写入 config.yaml：{}（网关热重载后生效）",
                                                     &[agent, &d],
-                                                )),
-                                                Err(e) => Action::Note(e),
+                                                ))),
+                                                Err(e) => Action::Note(Err(e)),
                                             };
                                         }
                                     });

@@ -262,7 +262,7 @@ pub(super) fn dlg_groups(
     }
 
     if close {
-        return m.note.take().map(RoutesAction::Note);
+        return m.note.take().map(|msg| RoutesAction::Note(Ok(msg)));
     }
     *slot = Some(m);
     None

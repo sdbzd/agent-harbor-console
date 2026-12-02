@@ -3,13 +3,13 @@ use egui::{Color32, CornerRadius, FontDefinitions, FontFamily, Stroke, TextStyle
 use std::sync::Arc;
 
 // freellmapi 调色板（oklch → 近似 sRGB）：近纯灰阶 + 语义彩点
-pub const BG: Color32 = Color32::from_rgb(0xFC, 0xFC, 0xFC);
+pub const BG: Color32 = Color32::from_rgb(0xF6, 0xF8, 0xFB);
 pub const CARD: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
 pub const SECONDARY: Color32 = Color32::from_rgb(0xF5, 0xF5, 0xF5);
-pub const BORDER: Color32 = Color32::from_rgb(0xE7, 0xE7, 0xE7);
+pub const BORDER: Color32 = Color32::from_rgb(0xDF, 0xE5, 0xEC);
 pub const TEXT: Color32 = Color32::from_rgb(0x26, 0x26, 0x26);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x8A, 0x8A, 0x8A);
-pub const PRIMARY: Color32 = Color32::from_rgb(0x26, 0x26, 0x26);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x61, 0x6D, 0x7D);
+pub const PRIMARY: Color32 = Color32::from_rgb(0x24, 0x40, 0x63);
 pub const GREEN: Color32 = Color32::from_rgb(0x16, 0xA3, 0x4A);
 pub const AMBER: Color32 = Color32::from_rgb(0xD9, 0x77, 0x06);
 pub const RED: Color32 = Color32::from_rgb(0xDC, 0x26, 0x26);

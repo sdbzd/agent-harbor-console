@@ -1,8 +1,8 @@
-//! Read-only Radar management page. Discovery and verification belong to Gateway.
+//! Radar catalog and explicit navigation to the existing local management workflow.
 use crate::gateway::{self, Fetcher, RadarCatalog};
 use crate::kernel::i18n::{t, tf};
 use crate::theme::*;
-use crate::widgets::{page_header, primary_button, segmented};
+use crate::widgets::{page_header, primary_button, outline_button_enabled};
 use egui::{Frame, Margin, RichText, Ui};
 
 #[derive(Default)]
@@ -31,12 +31,22 @@ fn connection_label(status: &str) -> &'static str {
     }
 }
 
-pub fn show(ui: &mut Ui, state: &mut RadarUi) -> bool {
-    let mut refresh = false;
+pub enum RadarAction {
+    None,
+    Refresh,
+    Draft { id: String, adapter: String },
+    AddKey(String),
+    ManageKeys(String),
+    DiscoverModels(String),
+    ManageModels(String),
+}
+
+pub fn show(ui: &mut Ui, state: &mut RadarUi, connected: bool, busy: bool) -> RadarAction {
+    let mut action = RadarAction::None;
     Frame::new().inner_margin(Margin::symmetric(28, 14)).show(ui, |ui| {
         page_header(ui, t("资源雷达"), t("发现候选资源，复用网关的渠道和密钥管理"), |ui| {
             if ui.add_enabled_ui(!state.data.loading, |ui| primary_button(ui, t("刷新")).clicked()).inner {
-                refresh = true;
+                action = RadarAction::Refresh;
             }
             if state.data.loading { ui.spinner(); }
         });
@@ -50,13 +60,42 @@ pub fn show(ui: &mut Ui, state: &mut RadarUi) -> bool {
         };
         let configured = catalog.resources.iter().filter(|r| r.connection_status == "configured_with_key").count();
         let missing = catalog.resources.iter().filter(|r| r.connection_status == "not_detected").count();
-        ui.label(tf("{} 个候选资源 · {} 个已配置密钥 · {} 个未检测到", &[&catalog.resources.len(), &configured, &missing]));
+        let without_key = catalog.resources.iter().filter(|r| r.connection_status == "configured_without_key").count();
+        let cards = [
+            (t("候选资源"), catalog.resources.len(), TEXT),
+            (t("已配置密钥"), configured, BLUE),
+            (t("未检测到配置"), missing, AMBER),
+            (t("已配置渠道，无密钥"), without_key, TEXT_MUTED),
+        ];
+        let cols = if ui.available_width() >= 850.0 { 4 } else { 2 };
+        for row in cards.chunks(cols) {
+            ui.columns(cols, |columns| {
+                for (i, (label, value, color)) in row.iter().enumerate() {
+                    let width = columns[i].available_width();
+                    crate::widgets::stat_card(&mut columns[i], width, label, &value.to_string(), "", *color);
+                }
+            });
+            ui.add_space(6.0);
+        }
         ui.label(if catalog.live_sync { t("后端报告已开启同步") } else { t("内置候选目录，尚未自动同步") });
-        ui.label(RichText::new(tf("目录来源：{}", &[&catalog.source])).small().color(TEXT_MUTED));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(tf("目录来源：{}", &[&catalog.source])).small().color(TEXT_MUTED));
+            if let Some(last) = state.data.loaded_at {
+                ui.label(RichText::new(tf("上次成功读取：{} 秒前", &[&last.elapsed().as_secs()])).small().color(TEXT_MUTED));
+            }
+        });
         ui.label(RichText::new(t("候选不代表免费、可用或已授权；真实额度需单独核实。")).color(AMBER));
         ui.add_space(8.0);
-        state.tab = segmented(ui, &[t("全部"), t("未检测到配置"), t("已配置渠道"), t("已配置渠道，无密钥")], state.tab);
-        ui.add(egui::TextEdit::singleline(&mut state.search).hint_text(t("搜索 Provider")));
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut state.search).hint_text(t("搜索 Provider")));
+            egui::ComboBox::from_id_salt("radar_filter")
+                .selected_text([t("全部"), t("未检测到配置"), t("已配置渠道"), t("已配置渠道，无密钥")][state.tab.min(3)])
+                .show_ui(ui, |ui| {
+                    for (index, label) in [t("全部"), t("未检测到配置"), t("已配置渠道"), t("已配置渠道，无密钥")].into_iter().enumerate() {
+                        ui.selectable_value(&mut state.tab, index, label);
+                    }
+                });
+        });
         let query = state.search.trim().to_lowercase();
         let mut count = 0;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -70,17 +109,38 @@ pub fn show(ui: &mut Ui, state: &mut RadarUi) -> bool {
                 };
                 if !visible { continue; }
                 count += 1;
-                ui.group(|ui| {
+                crate::widgets::card(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(&resource.name).strong());
-                        ui.label(connection_label(&resource.connection_status));
+                        crate::widgets::badge(ui, connection_label(&resource.connection_status));
                     });
                     ui.label(tf("适配器建议：{}", &[&resource.adapter_hint]));
                     // v1 seed explicitly marks all quotas/policies unverified.
                     ui.label(tf("政策状态：{}", &[&resource.policy_status]));
                     ui.label(if resource.quota.is_none() { t("额度未知") } else { t("已返回额度元数据，仍需核实") });
+                    if resource.configured_channels.is_empty() {
+                        // Public metadata is a lead, not trusted routing configuration.
+                        if outline_button_enabled(ui, t("新建渠道草稿"), !busy).clicked() {
+                            action = RadarAction::Draft { id: resource.id.clone(), adapter: resource.adapter_hint.clone() };
+                        }
+                        ui.label(RichText::new(t("先核对官方文档、调用地址与收费政策，再手动填写 Key。")).small().color(TEXT_MUTED));
+                    }
                     for channel in &resource.configured_channels {
                         ui.label(tf("渠道 {} · {} · {} 个配置密钥", &[&channel.name, &if channel.enabled { t("已启用") } else { t("已停用") }, &channel.configured_key_count]));
+                        ui.horizontal_wrapped(|ui| {
+                            if outline_button_enabled(ui, t("添加密钥"), !busy).clicked() {
+                                action = RadarAction::AddKey(channel.name.clone());
+                            }
+                            if outline_button_enabled(ui, t("管理密钥"), !busy).clicked() {
+                                action = RadarAction::ManageKeys(channel.name.clone());
+                            }
+                            if outline_button_enabled(ui, t("刷新模型"), !busy && connected && channel.enabled && channel.configured_key_count > 0).clicked() {
+                                action = RadarAction::DiscoverModels(channel.name.clone());
+                            }
+                            if outline_button_enabled(ui, t("查看模型"), !busy && connected).clicked() {
+                                action = RadarAction::ManageModels(channel.name.clone());
+                            }
+                        });
                     }
                     for (label, url) in [(t("官方获取入口"), &resource.official_portal), (t("官方文档"), &resource.official_docs)] {
                         if gateway::public_https_link(url) {
@@ -93,5 +153,5 @@ pub fn show(ui: &mut Ui, state: &mut RadarUi) -> bool {
             if count == 0 { ui.label(t("没有匹配的候选资源")); }
         });
     });
-    refresh
+    action
 }

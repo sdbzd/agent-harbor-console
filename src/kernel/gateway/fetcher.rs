@@ -83,10 +83,12 @@ pub fn spawn_events(repaint: Repaint, base: String) -> mpsc::Receiver<EventView>
 // ── 通用异步取数器 ───────────────────────────────────────────────────
 
 /// 一个页面组件的取数器：后台线程 + channel，UI 线程只 poll。
-
+/// Each generation owns a separate channel; cleared results cannot reach the new target.
 pub struct Fetcher<T> {
     tx: mpsc::Sender<Result<T, String>>,
     rx: mpsc::Receiver<Result<T, String>>,
+    pending: Option<(String, fn(&str) -> Result<T, String>)>,
+    last_finished: Option<Instant>,
     pub value: Option<T>,
     pub loading: bool,
     pub err: Option<String>,
@@ -96,66 +98,115 @@ pub struct Fetcher<T> {
 impl<T> Default for Fetcher<T> {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
-        Self {
-            tx,
-            rx,
-            value: None,
-            loading: false,
-            err: None,
-            loaded_at: None,
-        }
+        Self { tx, rx, pending: None, last_finished: None, value: None,
+            loading: false, err: None, loaded_at: None }
     }
 }
 
 impl<T: Send + 'static> Fetcher<T> {
     pub fn load(&mut self, base: &str, f: fn(&str) -> Result<T, String>) {
-        if self.loading {
-            return;
-        }
+        if self.loading { return; }
         self.loading = true;
         self.err = None;
         let tx = self.tx.clone();
         let base = base.to_string();
-        std::thread::spawn(move || {
-            let _ = tx.send(f(&base));
-        });
+        if let Err(e) = std::thread::Builder::new().spawn(move || {
+            let result = std::panic::catch_unwind(|| f(&base))
+                .unwrap_or_else(|_| Err("Background fetch failed".into()));
+            let _ = tx.send(result);
+        }) {
+            self.loading = false;
+            self.last_finished = Some(Instant::now());
+            self.err = Some(format!("Unable to start fetch: {e}"));
+        }
     }
-    /// 若从未加载或已过期（>30s）且当前不在加载中，则拉取。返回是否发起。
+
+    /// Retry at most once per 30 seconds after completion, including failures.
+    /// Keep loaded_at as the timestamp of the last successful value.
     pub fn ensure(&mut self, base: &str, f: fn(&str) -> Result<T, String>) -> bool {
-        let stale = self
-            .loaded_at
-            .map_or(true, |t| t.elapsed() > Duration::from_secs(30));
+        let stale = self.last_finished.map_or(true, |t| t.elapsed() >= Duration::from_secs(30));
         if stale && !self.loading {
             self.load(base, f);
             true
-        } else {
-            false
-        }
+        } else { false }
     }
+
+    /// Coalesce repeated forced refreshes; never start parallel workers for one generation.
     pub fn force(&mut self, base: &str, f: fn(&str) -> Result<T, String>) {
-        self.loading = false;
-        self.load(base, f);
-    }
-    pub fn poll(&mut self) -> bool {
-        let mut changed = false;
-        while let Ok(r) = self.rx.try_recv() {
-            self.loading = false;
-            changed = true;
-            match r {
-                Ok(v) => {
-                    self.value = Some(v);
-                    self.loaded_at = Some(Instant::now());
-                    self.err = None;
-                }
-                Err(e) => self.err = Some(e),
-            }
+        if self.loading {
+            self.pending = Some((base.to_string(), f));
+        } else {
+            self.load(base, f);
         }
-        changed
     }
-    pub fn clear(&mut self) {
-        self.value = None;
-        self.loaded_at = None;
-        self.err = None;
+
+    pub fn poll(&mut self) -> bool {
+        let Ok(result) = self.rx.try_recv() else { return false; };
         self.loading = false;
+        self.last_finished = Some(Instant::now());
+        if let Some((base, f)) = self.pending.take() {
+            // A newer explicit request supersedes the older result.
+            self.load(&base, f);
+            return true;
+        }
+        match result {
+            Ok(v) => {
+                self.value = Some(v);
+                self.loaded_at = self.last_finished;
+                self.err = None;
+            }
+            Err(e) => self.err = Some(e),
+        }
+        true
+    }
+
+    pub fn clear(&mut self) {
+        // Disconnect in-flight senders rather than just resetting the visible fields.
+        *self = Self::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(_: &str) -> Result<u32, String> { Ok(7) }
+
+    #[test]
+    fn old_generation_cannot_overwrite_new_target() {
+        let mut f = Fetcher::<u32>::default();
+        let old = f.tx.clone();
+        f.clear();
+        assert!(old.send(Ok(99)).is_err());
+        assert!(!f.poll());
+        assert_eq!(f.value, None);
+    }
+
+    #[test]
+    fn failure_throttles_automatic_retry_but_preserves_success_time() {
+        let mut f = Fetcher::<u32>::default();
+        f.tx.send(Ok(1)).unwrap();
+        assert!(f.poll());
+        let loaded_at = f.loaded_at;
+        f.tx.send(Err("offline".into())).unwrap();
+        assert!(f.poll());
+        assert_eq!(f.value, Some(1));
+        assert_eq!(f.loaded_at, loaded_at);
+        assert_eq!(f.err.as_deref(), Some("offline"));
+        assert!(!f.ensure("test", sample));
+    }
+
+    #[test]
+    fn repeated_force_is_coalesced_and_superseded_result_is_discarded() {
+        let mut f = Fetcher::<u32>::default();
+        f.loading = true;
+        f.force("first", sample);
+        f.force("latest", sample);
+        assert_eq!(f.pending.as_ref().unwrap().0, "latest");
+        f.tx.send(Ok(99)).unwrap();
+        assert!(f.poll());
+        assert_eq!(f.value, None);
+        assert!(f.pending.is_none());
+        assert!(f.loading || f.err.is_some());
     }
 }

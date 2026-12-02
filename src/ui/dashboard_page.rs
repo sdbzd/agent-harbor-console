@@ -59,18 +59,24 @@ pub fn show(
                         ui.add_space(10.0);
                     }
 
+                    section_title(ui, i18n::t("资源与服务状态"), "");
+                    ui.add_space(5.0);
                     gateway_summary(ui, snap);
-                    ui.add_space(12.0);
-                    rtk_card(ui, rtk);
-                    ui.add_space(12.0);
+                    ui.add_space(10.0);
                     health_snapshot(ui, snap);
-                    ui.add_space(12.0);
+                    ui.add_space(16.0);
+                    section_title(ui, i18n::t("用量与任务效率"), "");
+                    ui.add_space(5.0);
                     // 统计范围（每年 / 每月 / 7天）—— 切换后需要重新取数
                     if range_bar(ui, range, usage) {
                         range_changed = true;
                     }
                     ui.add_space(12.0);
                     metric_grid(ui, usage);
+                    if rtk.is_some() {
+                        ui.add_space(10.0);
+                        rtk_card(ui, rtk);
+                    }
                     ui.add_space(12.0);
                     if activity_card(ui, usage, heat) {
                         heat_changed = true;
@@ -203,12 +209,22 @@ fn gateway_summary(ui: &mut Ui, snap: &Snapshot) {
     ];
     // 等宽卡片用 `ui.columns`：列宽由 egui 算（含间距），不手写
     // `(available_width - 36) / 4` 这类算式，也不留行尾多余间距。
-    ui.columns(4, |c| {
-        for (i, (label, value, sub, color)) in cards.iter().enumerate() {
-            let w = c[i].available_width();
-            stat_card(&mut c[i], w, label, value, sub, *color);
-        }
-    });
+    dashboard_cards(ui, &cards);
+}
+
+/// Keep numbers and labels readable when the sidebar or DPI scaling reduces content width.
+fn dashboard_cards(ui: &mut Ui, cards: &[(&str, String, String, Color32)]) {
+    let cols = if ui.available_width() >= 860.0 { 4 }
+        else if ui.available_width() >= 360.0 { 2 } else { 1 };
+    for row in cards.chunks(cols) {
+        ui.columns(cols, |columns| {
+            for (i, (label, value, sub, color)) in row.iter().enumerate() {
+                let w = columns[i].available_width();
+                stat_card(&mut columns[i], w, label, value, sub, *color);
+            }
+        });
+        ui.add_space(8.0);
+    }
 }
 
 // ── ② 健康快照 ───────────────────────────────────────────────────────
@@ -302,9 +318,9 @@ fn metric_grid(ui: &mut Ui, usage: Option<&UsageView>) {
     let active = u.long_days.iter().filter(|d| d.requests > 0).count();
     let (cur, longest) = streak(&u.long_days);
     let rate = if s.requests > 0 {
-        s.success as f64 / s.requests as f64 * 100.0
+        format!("{:.1}%", s.success as f64 / s.requests as f64 * 100.0)
     } else {
-        0.0
+        "—".to_string()
     };
     let cards = [
         (i18n::t("请求数"), fmt_num(s.requests), i18n::t("次").to_string(), BLUE),
@@ -316,7 +332,7 @@ fn metric_grid(ui: &mut Ui, usage: Option<&UsageView>) {
         ),
         (
             i18n::t("成功率"),
-            format!("{rate:.1}%"),
+            rate,
             i18n::tf("{} 次成功", &[&fmt_num(s.success)]),
             GREEN,
         ),
@@ -331,15 +347,7 @@ fn metric_grid(ui: &mut Ui, usage: Option<&UsageView>) {
         (i18n::t("当前连续"), fmt_num(cur as u64), i18n::t("天").to_string(), AMBER),
         (i18n::t("最长连续"), fmt_num(longest as u64), i18n::t("天").to_string(), GREEN),
     ];
-    for row in cards.chunks(4) {
-        ui.columns(4, |c| {
-            for (i, (label, value, sub, color)) in row.iter().enumerate() {
-                let w = c[i].available_width();
-                stat_card(&mut c[i], w, label, value, sub, *color);
-            }
-        });
-        ui.add_space(8.0);
-    }
+    dashboard_cards(ui, &cards);
     ui.add_space(2.0);
     muted(
         ui,

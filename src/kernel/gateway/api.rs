@@ -15,7 +15,13 @@ pub fn fetch(base: &str) -> Snapshot {
     let url = format!("{}/admin/status", base.trim_end_matches('/'));
     match super::auth::request("GET", &url).timeout(Duration::from_secs(6)).call() {
         Ok(resp) => match resp.into_json::<Value>() {
-            Ok(v) => parse_status(v),
+            Ok(v) => match checked_json(v) {
+                Ok(v) if v["version"].as_str().is_some_and(|s| !s.is_empty())
+                    && v["providers"].is_array()
+                    && v["uptime_seconds"].is_u64() => parse_status(v),
+                Ok(_) => Snapshot::err("Invalid Gateway admin/status response"),
+                Err(e) => Snapshot::err(e),
+            },
             Err(e) => Snapshot::err(format!("响应解析失败: {e}")),
         },
         Err(ureq::Error::Status(code, _)) => Snapshot::err(format!("HTTP {code}")),
@@ -27,13 +33,33 @@ fn url_of(base: &str, path: &str) -> String {
     format!("{}{}", base.trim_end_matches('/'), path)
 }
 
+/// Some Gateway handlers report application failures inside HTTP 200 JSON.
+fn checked_json(v: Value) -> Result<Value, String> {
+    let error = v.get("error").filter(|e| !e.is_null() && e.as_str() != Some(""));
+    if error.is_some() || v.get("success").and_then(Value::as_bool) == Some(false) {
+        let detail = error.and_then(Value::as_str)
+            .or_else(|| error.and_then(|e| e.get("message")).and_then(Value::as_str))
+            .or_else(|| v.get("message").and_then(Value::as_str))
+            .unwrap_or("Gateway reported an unsuccessful operation");
+        return Err(truncate(detail, 160));
+    }
+    Ok(v)
+}
+
+fn checked_action_body(body: String) -> Result<String, String> {
+    if let Ok(v) = serde_json::from_str::<Value>(&body) {
+        checked_json(v)?;
+    }
+    Ok(body)
+}
+
 /// POST 动作（validate / restore / refresh）。provider 名与 key_id（指纹）均为 URL 安全字符。
 pub fn post_url(base: &str, path: &str) -> Result<String, String> {
     match super::auth::request("POST", &url_of(base, path))
         .timeout(Duration::from_secs(30))
         .call()
     {
-        Ok(resp) => resp.into_string().map_err(|e| e.to_string()),
+        Ok(resp) => resp.into_string().map_err(|e| e.to_string()).and_then(checked_action_body),
         Err(ureq::Error::Status(code, resp)) => {
             let body = resp.into_string().unwrap_or_default();
             Err(format!("HTTP {code} {}", truncate(&body, 120)))
@@ -48,7 +74,7 @@ pub fn post_json(base: &str, path: &str, body: Value) -> Result<String, String> 
         .timeout(Duration::from_secs(30))
         .send_json(body)
     {
-        Ok(resp) => resp.into_string().map_err(|e| e.to_string()),
+        Ok(resp) => resp.into_string().map_err(|e| e.to_string()).and_then(checked_action_body),
         Err(ureq::Error::Status(code, resp)) => {
             let body = resp.into_string().unwrap_or_default();
             Err(format!("HTTP {code} {}", truncate(&body, 160)))
@@ -63,7 +89,7 @@ pub fn put_json(base: &str, path: &str, body: Value) -> Result<String, String> {
         .timeout(Duration::from_secs(30))
         .send_json(body)
     {
-        Ok(resp) => resp.into_string().map_err(|e| e.to_string()),
+        Ok(resp) => resp.into_string().map_err(|e| e.to_string()).and_then(checked_action_body),
         Err(ureq::Error::Status(code, resp)) => {
             let body = resp.into_string().unwrap_or_default();
             Err(format!("HTTP {code} {}", truncate(&body, 160)))
@@ -78,7 +104,7 @@ pub fn delete_url(base: &str, path: &str) -> Result<String, String> {
         .timeout(Duration::from_secs(30))
         .call()
     {
-        Ok(resp) => resp.into_string().map_err(|e| e.to_string()),
+        Ok(resp) => resp.into_string().map_err(|e| e.to_string()).and_then(checked_action_body),
         Err(ureq::Error::Status(code, resp)) => {
             let body = resp.into_string().unwrap_or_default();
             Err(format!("HTTP {code} {}", truncate(&body, 160)))
@@ -93,7 +119,7 @@ pub fn get_json(base: &str, path: &str) -> Result<Value, String> {
         .timeout(Duration::from_secs(15))
         .call()
     {
-        Ok(resp) => resp.into_json::<Value>().map_err(|e| e.to_string()),
+        Ok(resp) => resp.into_json::<Value>().map_err(|e| e.to_string()).and_then(checked_json),
         Err(ureq::Error::Status(code, _)) => Err(format!("HTTP {code}")),
         Err(e) => Err(truncate(&e.to_string(), 160)),
     }
@@ -122,14 +148,10 @@ pub fn enc_segment(s: &str) -> String {
 /// 集为空时网关 fail-open（返回发现目录），UI 上表现为「全部启用」，与真实行为一致。
 pub fn fetch_enabled_models(base: &str) -> Result<Vec<String>, String> {
     let v = get_json(base, "/v1/models")?;
-    Ok(v.get("data")
-        .and_then(|d| d.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|m| m.get("id").and_then(|i| i.as_str()).map(String::from))
-                .collect()
-        })
-        .unwrap_or_default())
+    let rows = v.get("data").and_then(Value::as_array)
+        .ok_or_else(|| "Missing model list in /v1/models response".to_string())?;
+    rows.iter().map(|m| m.get("id").and_then(Value::as_str).map(String::from)
+        .ok_or_else(|| "Invalid model identifier in /v1/models response".to_string())).collect()
 }
 
 /// RTK 压缩累计统计：GET /admin/keys → rtk_totals + rtk_enabled。
@@ -166,6 +188,46 @@ pub fn toggle_model(base: &str, provider: &str, model: &str) -> Result<String, S
     )
 }
 
+/// Read the channel-specific gate, not the global /v1/models projection.
+fn gate_enabled(v: &Value, model: &str) -> Result<bool, String> {
+    let models = v.get("models").and_then(Value::as_array)
+        .ok_or_else(|| "Missing provider gate list".to_string())?;
+    if models.iter().any(|v| !v.is_string()) {
+        return Err("Invalid provider gate list".into());
+    }
+    Ok(models.iter().any(|v| v.as_str() == Some(model) || v.as_str() == Some("*")))
+}
+
+/// The existing endpoint flips a bit, so check intent before issuing the mutation.
+/// Never automatically retry a possibly committed toggle after a transport error.
+pub fn set_model_enabled(base: &str, provider: &str, model: &str, desired: bool) -> Result<(), String> {
+    let path = format!("/admin/providers/{}/gates", enc_segment(provider));
+    let before = gate_enabled(&get_json(base, &path)?, model)?;
+    if before != desired {
+        let raw = toggle_model(base, provider, model)?;
+        let v: Value = serde_json::from_str(&raw).map_err(|_| "Toggle response could not be verified; refresh before retrying".to_string())?;
+        if v.get("enabled").and_then(Value::as_bool) != Some(desired) {
+            return Err("Gateway returned a different model state; refresh before retrying".into());
+        }
+    }
+    let after = gate_enabled(&get_json(base, &path)?, model)?;
+    if after != desired { return Err("Model state read-back differs from requested state".into()); }
+    Ok(())
+}
+
+#[cfg(test)]
+mod gate_confirmation_tests {
+    use super::*;
+    #[test]
+    fn gate_readback_is_channel_specific_and_handles_wildcard() {
+        assert_eq!(gate_enabled(&serde_json::json!({"models":["*"]}), "x"), Ok(true));
+        assert_eq!(gate_enabled(&serde_json::json!({"models":["y"]}), "x"), Ok(false));
+        assert!(gate_enabled(&serde_json::json!({"error":"offline"}), "x").is_err());
+        assert!(gate_enabled(&serde_json::json!({"models":[1]}), "x").is_err());
+    }
+}
+
+
 /// 刷新渠道模型（每把 key 做健康检查 + 发现新模型），随后拉取该渠道的最新模型清单。
 /// 供密钥页「刷新模型」弹窗使用：一次往返拿到「刷新摘要 + 该渠道模型行」。
 ///
@@ -181,15 +243,13 @@ pub fn refresh_provider_models(base: &str, provider: &str) -> Result<Value, Stri
         _ => serde_json::json!({ "raw": truncate(&raw, 200) }),
     };
     let all = get_json(base, "/admin/models/available")?;
-    let rows = all["models"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter(|m| m["provider"].as_str() == Some(provider))
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let rows = all["models"].as_array()
+        .ok_or_else(|| "Model discovery response missing models array".to_string())?
+        .iter().filter(|m| m["provider"].as_str() == Some(provider))
+        .cloned().collect::<Vec<_>>();
+    if rows.iter().any(|m| m["model"].as_str().is_none_or(str::is_empty) || !m["enabled"].is_boolean()) {
+        return Err("Invalid model discovery row; refresh before applying choices".into());
+    }
     Ok(serde_json::json!({ "refresh": refresh, "models": rows }))
 }
 
@@ -434,60 +494,35 @@ pub fn fetch_usage(
     heat_range: HeatRange,
 ) -> Result<UsageView, String> {
     let window = range.days();
-    let daily = get_json(base, "/admin/metadata/usage/daily?days=7")?;
-    let days: Vec<DayView> = daily["days"]
-        .as_array()
-        .map(|a| a.iter().map(parse_day).collect())
-        .unwrap_or_default();
-    let hours = get_json(base, "/admin/metadata/usage/hourly?hours=24")
-        .ok()
-        .and_then(|v| {
-            v["hours"].as_array().map(|a| {
-                a.iter()
-                    .map(|h| HourView {
-                        hour: s(&h["hour"]),
-                        requests: u(&h["total_requests"]),
-                        errors: u(&h["total_errors"]),
-                    })
-                    .collect()
-            })
-        })
-        .unwrap_or_default();
-    // 汇总 + 按模型用量：按所选窗口过滤（网关按 model_usage.date 过滤后再聚合）
-    let meta = get_json(base, &format!("/admin/metadata/usage?days={window}"))
-        .unwrap_or(Value::Null);
+    // Do not publish an apparently successful all-zero snapshot when a required
+    // statistics endpoint failed. The caller keeps the last good snapshot.
+    fn days_from(v: Value) -> Result<Vec<DayView>, String> {
+        let rows = v["days"].as_array().ok_or_else(|| "Missing daily usage buckets".to_string())?;
+        Ok(rows.iter().map(parse_day).collect())
+    }
+    let days = days_from(get_json(base, "/admin/metadata/usage/daily?days=7")?)?;
+    let hourly = get_json(base, "/admin/metadata/usage/hourly?hours=24")?;
+    let hours = hourly["hours"].as_array().ok_or_else(|| "Missing hourly usage buckets".to_string())?
+        .iter().map(|h| HourView {
+            hour: s(&h["hour"]),
+            requests: u(&h["total_requests"]),
+            errors: u(&h["total_errors"]),
+        }).collect();
+    let meta = get_json(base, &format!("/admin/metadata/usage?days={window}"))?;
+    if !meta["lifetime"].is_object() || !meta["summary"].is_object() {
+        return Err("Usage summary or lifetime statistics unavailable".to_string());
+    }
     let life = parse_life(&meta["lifetime"]);
     let summary = parse_summary(&meta["summary"]);
-    let mut models: Vec<ModelUsage> = meta["usage"]
-        .as_array()
-        .map(|a| a.iter().map(parse_model_usage).collect())
-        .unwrap_or_default();
+    let mut models: Vec<ModelUsage> = meta["usage"].as_array()
+        .ok_or_else(|| "Missing model usage records".to_string())?
+        .iter().map(parse_model_usage).collect();
     models.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
-    // 活跃天数 / 连续活跃天数：固定 365 天窗口，不随热力图档位变化
-    let long_days: Vec<DayView> = get_json(base, "/admin/metadata/usage/daily?days=365")
-        .ok()
-        .and_then(|v| {
-            v["days"]
-                .as_array()
-                .map(|a| a.iter().map(parse_day).collect())
-        })
-        .unwrap_or_default();
-    // 热力图数据：按热力图档位取，复用已有请求，避免重复往返
-    //   - 年 → 复用 long_days（365 天）
-    //   - 7日 → 复用上面 summary 的 7 天
-    //   - 月 → 单独拉 30 天
-    //   - 日 → 没有日级分桶，改用 hours（24 个小时桶），heat_days 留空
+    let long_days = days_from(get_json(base, "/admin/metadata/usage/daily?days=365")?)?;
     let heat_days = match heat_range {
         HeatRange::Year => long_days.clone(),
         HeatRange::Week => days.clone(),
-        HeatRange::Month => get_json(base, "/admin/metadata/usage/daily?days=30")
-            .ok()
-            .and_then(|v| {
-                v["days"]
-                    .as_array()
-                    .map(|a| a.iter().map(parse_day).collect())
-            })
-            .unwrap_or_default(),
+        HeatRange::Month => days_from(get_json(base, "/admin/metadata/usage/daily?days=30")?)?,
         HeatRange::Day => Vec::new(),
     };
     Ok(UsageView {
@@ -865,7 +900,7 @@ pub fn put_strategy(base: &str, body: Value) -> Result<Value, String> {
         .timeout(Duration::from_secs(15))
         .send_json(body)
     {
-        Ok(resp) => resp.into_json::<Value>().map_err(|e| e.to_string()),
+        Ok(resp) => resp.into_json::<Value>().map_err(|e| e.to_string()).and_then(checked_json),
         Err(ureq::Error::Status(code, resp)) => Err(format!(
             "HTTP {code} {}",
             truncate(&resp.into_string().unwrap_or_default(), 160)
@@ -1009,35 +1044,59 @@ pub fn fetch_fallbacks(base: &str) -> Result<Vec<(String, Vec<FallbackAlias>)>, 
         .timeout(Duration::from_secs(10))
         .call()
         .map_err(|e| truncate(&e.to_string(), 160))?;
-    let v: Value = resp.into_json().map_err(|e| truncate(&e.to_string(), 160))?;
-    let mut rows: Vec<(String, Vec<FallbackAlias>)> = v
-        .get("fallbacks")
-        .and_then(|f| serde_json::from_value::<std::collections::HashMap<
-            String,
-            Vec<FallbackAlias>,
-        >>(f.clone())
-        .ok())
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
+    let v: Value = checked_json(resp.into_json().map_err(|e| truncate(&e.to_string(), 160))?)?;
+    let mut rows: Vec<(String, Vec<FallbackAlias>)> = serde_json::from_value::<std::collections::HashMap<String, Vec<FallbackAlias>>>(
+        v.get("fallbacks").cloned().ok_or_else(|| "Missing fallbacks object".to_string())?
+    ).map_err(|e| format!("Invalid fallbacks response: {e}"))?.into_iter().collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(rows)
 }
 
 /// PUT /admin/routing/fallbacks → 整表替换(保存后热生效+落盘)
-pub fn put_fallbacks(base: &str, rows: &[(String, Vec<FallbackAlias>)]) -> Result<(), String> {
+fn fallback_map(rows: &[(String, Vec<FallbackAlias>)]) -> Result<serde_json::Map<String, Value>, String> {
     let mut map = serde_json::Map::new();
     for (trigger, chain) in rows {
-        if trigger.trim().is_empty() || chain.is_empty() {
-            continue; // 空行不提交(网关侧同规则:空候选链会被丢弃)
+        let trigger = trigger.trim();
+        if trigger.is_empty() || chain.is_empty() {
+            return Err("Incomplete fallback rule: choose a trigger and at least one candidate".into());
         }
-        map.insert(
-            trigger.trim().to_string(),
-            serde_json::to_value(chain).map_err(|e| e.to_string())?,
-        );
+        let mut seen = std::collections::HashSet::new();
+        let mut normalized = Vec::new();
+        for alias in chain {
+            let model = alias.model.trim();
+            if model.is_empty() || !seen.insert(model) {
+                return Err(format!("Empty or duplicate fallback model in rule {trigger}"));
+            }
+            normalized.push(FallbackAlias { provider: alias.provider.clone(), model: model.into() });
+        }
+        if map.insert(trigger.to_string(), serde_json::to_value(normalized).map_err(|e| e.to_string())?).is_some() {
+            return Err(format!("Duplicate fallback trigger: {trigger}"));
+        }
     }
-    put_json(base, "/admin/routing/fallbacks", serde_json::json!({ "fallbacks": map }))?;
+    Ok(map)
+}
+
+pub fn put_fallbacks(base: &str, rows: &[(String, Vec<FallbackAlias>)]) -> Result<(), String> {
+    let expected = fallback_map(rows)?;
+    put_json(base, "/admin/routing/fallbacks", serde_json::json!({ "fallbacks": expected.clone() }))?;
+    let actual = fallback_map(&fetch_fallbacks(base)?)?;
+    if actual != expected {
+        return Err("Fallback rules read-back differs; reload to inspect actual state".into());
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod fallback_confirmation_tests {
+    use super::*;
+    #[test]
+    fn invalid_drafts_cannot_replace_existing_rules() {
+        assert!(fallback_map(&[("x".into(), vec![])]).is_err());
+        let alias = FallbackAlias { provider: "p".into(), model: "m".into() };
+        assert!(fallback_map(&[("x".into(), vec![alias.clone(), alias.clone()])]).is_err());
+        assert!(fallback_map(&[("x".into(), vec![alias.clone()]), ("x".into(), vec![alias])]).is_err());
+        assert!(fallback_map(&[]).unwrap().is_empty());
+    }
 }
 
 /// GET /admin/routing/diagnostics/resolve?model=X → 决策链 JSON(原样透传,
@@ -1088,4 +1147,20 @@ pub fn put_provider_rule(
             "rule_value": rule_value,
         }),
     )
+}
+
+#[cfg(test)]
+mod response_contract_tests {
+    use super::*;
+    #[test]
+    fn application_error_is_not_http_success() {
+        assert!(checked_action_body(r#"{"error":"unknown provider in fallback chain"}"#.into()).is_err());
+        assert!(checked_json(serde_json::json!({"success":false,"message":"not saved"})).is_err());
+        assert!(checked_json(serde_json::json!({"error":{"message":"DB failure"}})).is_err());
+    }
+    #[test]
+    fn normal_empty_data_is_not_an_error() {
+        assert!(checked_json(serde_json::json!({"days":[],"total":0})).is_ok());
+        assert!(checked_action_body(r#"{"success":true,"fallbacks":{}}"#.into()).is_ok());
+    }
 }

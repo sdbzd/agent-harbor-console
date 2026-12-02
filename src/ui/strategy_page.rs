@@ -672,6 +672,8 @@ pub struct FallbacksState {
     pub rows: Vec<FallbackRow>,
     pub loaded: bool,
     pub loading: bool,
+    pub saving: bool,
+    pub last_attempt: Option<std::time::Instant>,
     pub err: Option<String>,
     pub saved: Option<String>,
 }
@@ -752,14 +754,15 @@ pub fn fallbacks_section(
     );
     card(ui, |ui| {
         ui.horizontal(|ui| {
-            if ui.button(i18n::t("重新加载")).clicked() {
+            if ui.add_enabled(!st.loading && !st.saving, egui::Button::new(i18n::t("重新加载"))).clicked() {
                 act = FallbacksAction::Load;
             }
-            if ui.button(i18n::t("保存规则")).clicked() {
+            if ui.add_enabled(st.loaded && !st.loading && !st.saving, egui::Button::new(i18n::t("保存规则"))).clicked() {
                 act = FallbacksAction::Save;
             }
-            if st.loading {
-                ui.label(RichText::new(i18n::t("加载中…")).color(TEXT_MUTED));
+            if st.loading || st.saving {
+                ui.spinner();
+                ui.label(RichText::new(if st.saving { i18n::t("保存中…") } else { i18n::t("加载中…") }).color(TEXT_MUTED));
             }
             if let Some(e) = &st.err {
                 ui.label(RichText::new(e).color(RED));
@@ -773,6 +776,10 @@ pub fn fallbacks_section(
         });
         ui.add_space(6.0);
 
+        if !st.loaded || st.loading || st.saving {
+            if !st.loaded && !st.loading { ui.label(i18n::t("请先成功加载现有规则，再编辑或保存。")); }
+            return;
+        }
         if st.rows.is_empty() {
             ui.label(
                 RichText::new(i18n::t("尚未配置兜底规则（点「重新加载」从网关读取，或「添加规则」）"))

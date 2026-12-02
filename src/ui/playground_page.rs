@@ -61,6 +61,7 @@ pub struct PlaygroundUi {
     prov_models: HashMap<String, gateway::ProviderModelsView>,
     prov_loading: Option<String>,
     prov_rx: Option<mpsc::Receiver<Result<gateway::ProviderModelsView, String>>>,
+    prov_attempts: HashMap<String, Instant>,
     stream: Option<Stream>,
     /// 重命名中的对话：(id, 草稿)
     rename: Option<(String, String)>,
@@ -87,6 +88,7 @@ impl Default for PlaygroundUi {
             prov_models: HashMap::new(),
             prov_loading: None,
             prov_rx: None,
+            prov_attempts: HashMap::new(),
             stream: None,
             rename: None,
             confirm_delete: None,
@@ -118,7 +120,8 @@ impl PlaygroundUi {
         self.prov_models.clear();
         self.prov_loading = None;
         self.prov_rx = None;
-        self.stream = None;
+        self.prov_attempts.clear();
+        stop_stream(self);
         self.err = None;
     }
 }
@@ -127,8 +130,7 @@ impl PlaygroundUi {
 
 pub fn show(ui: &mut Ui, models: &[ModelView], pui: &mut PlaygroundUi, base: &str) {
     let ctx = ui.ctx().clone();
-    pump(&ctx, pui);
-    poll_provider(pui);
+
 
     if pui.conversations.is_empty() {
         pui.conversations.push(Conversation::new());
@@ -181,6 +183,16 @@ pub fn show(ui: &mut Ui, models: &[ModelView], pui: &mut PlaygroundUi, base: &st
         });
     });
 
+    save_if_dirty(pui);
+}
+
+pub fn tick(ctx: &egui::Context, pui: &mut PlaygroundUi) {
+    pump(ctx, pui);
+    poll_provider(pui);
+    save_if_dirty(pui);
+}
+
+fn save_if_dirty(pui: &mut PlaygroundUi) {
     if pui.dirty {
         match playground_store::save(&pui.store_path, &pui.conversations) {
             Ok(()) => pui.dirty = false,
@@ -1052,7 +1064,7 @@ fn send(pui: &mut PlaygroundUi, ctx: &egui::Context, base: &str) {
 /// 停止：丢弃接收端，后台线程下一次 `send` 会失败并自行退出
 fn stop_stream(pui: &mut PlaygroundUi) {
     if let Some(s) = pui.stream.take() {
-        if !s.content.is_empty() {
+        if !s.content.is_empty() || !s.reasoning.is_empty() {
             if let Some(c) = pui.conversations.iter_mut().find(|c| c.id == s.conv_id) {
                 let mut m = Msg::assistant(s.content);
                 m.reasoning = s.reasoning;
@@ -1081,7 +1093,18 @@ fn pump(ctx: &egui::Context, pui: &mut PlaygroundUi) {
         let mut elapsed = 0u64;
         let mut error: Option<String> = None;
         let mut done = false;
-        while let Ok(ev) = s.rx.try_recv() {
+        loop {
+            let ev = match s.rx.try_recv() {
+                Ok(ev) => ev,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if !done {
+                        error = Some("Stream worker disconnected".into());
+                        done = true;
+                    }
+                    break;
+                }
+            };
             match ev {
                 ChatEvent::Delta {
                     content,
@@ -1153,7 +1176,11 @@ fn ensure_provider(ctx: &egui::Context, pui: &mut PlaygroundUi, provider: &str, 
     if pui.prov_loading.as_deref() == Some(provider) || pui.prov_rx.is_some() {
         return;
     }
+    if pui.prov_attempts.get(provider).is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+        return;
+    }
     let p = provider.to_string();
+    pui.prov_attempts.insert(p.clone(), Instant::now());
     pui.prov_loading = Some(p.clone());
     let (tx, rx) = mpsc::channel();
     pui.prov_rx = Some(rx);
@@ -1179,6 +1206,11 @@ fn poll_provider(pui: &mut PlaygroundUi) {
             pui.prov_loading = None;
             pui.prov_rx = None;
         }
-        Err(_) => {}
+        Err(mpsc::TryRecvError::Disconnected) => {
+            pui.err = Some("Model discovery worker disconnected".into());
+            pui.prov_loading = None;
+            pui.prov_rx = None;
+        }
+        Err(mpsc::TryRecvError::Empty) => {}
     }
 }

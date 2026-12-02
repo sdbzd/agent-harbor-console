@@ -131,15 +131,7 @@ pub fn show(
                         .font(egui::TextStyle::Monospace),
                 );
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(i18n::t("分级")).small().color(TEXT_MUTED));
-                    if chip(ui, i18n::t("免费"), !add.tier_paid).clicked() {
-                        add.tier_paid = false;
-                    }
-                    if chip(ui, i18n::t("付费"), add.tier_paid).clicked() {
-                        add.tier_paid = true;
-                    }
-                });
+                ui.label(RichText::new(i18n::t("新增密钥继承渠道的计费分级；请在添加前核对实际收费政策。")).small().color(TEXT_MUTED));
                 ui.add_space(14.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if primary_button(ui, i18n::t("添加")).clicked() {
@@ -157,13 +149,21 @@ pub fn show(
             // 直写 keys.yaml（用户裁定 2026-11-03：不再走 /admin 的增删接口）
             let prov = add.provider.clone();
             let value = add.key.trim().to_string();
-            match kui
-                .io
-                .mutate(Target::Keys, &prov, |e| e.list_add("api_keys", &value))
-            {
+            let result = (|| -> Result<(), String> {
+                if !kui.io.read_enabled()?.contains_key(&prov) {
+                    return Err(i18n::t("渠道尚未出现在本地配置，请核对部署目录").into());
+                }
+                let keys = kui.io.read_keys()?;
+                if keys.get(&prov).is_some_and(|ks| ks.iter().any(|k| k == &value)) {
+                    return Err(i18n::t("该渠道已配置这把密钥").into());
+                }
+                kui.io.ensure_provider(Target::Keys, &prov, |e| e.list_add("api_keys", &value))
+            })();
+            match result {
                 Ok(()) => {
                     kui.io_error = None;
-                    let _ = act_tx.send(Ok(i18n::tf("已添加密钥到 {}", &[&prov])));
+                    kui.focus_provider(&prov);
+                    let _ = act_tx.send(Ok(i18n::tf("已写入密钥配置：{}，待热加载后手动验证", &[&prov])));
                     let _ = cmd_tx.send(crate::gateway::Cmd::Refresh);
                     kui.adding = None;
                 }
@@ -311,7 +311,9 @@ pub fn show(
         if do_add {
             match add_channel(kui, &add) {
                 Ok(()) => {
-                    let _ = act_tx.send(Ok(i18n::tf("已添加渠道 {}", &[&add.name.trim()])));
+                    kui.focus_provider(add.name.trim());
+                    kui.navigate_to_provider = Some(add.name.trim().to_string());
+                    let _ = act_tx.send(Ok(i18n::tf("已写入渠道配置：{}，待热加载后手动验证", &[&add.name.trim()])));
                     let _ = cmd_tx.send(crate::gateway::Cmd::Refresh);
                     kui.add_provider = None;
                 }
@@ -791,7 +793,7 @@ fn dlg_picker(
         return;
     };
     let mut close = false;
-    let mut apply: Option<Vec<String>> = None;
+    let mut apply: Option<Vec<(String, bool)>> = None;
     let resp = Modal::new(Id::new("dlg_picker"))
         .frame(MODAL_FRAME())
         .show(ctx, |ui| {
@@ -902,11 +904,11 @@ fn dlg_picker(
                     });
                 });
             ui.add_space(10.0);
-            let changes: Vec<String> = pk
+            let changes: Vec<(String, bool)> = pk
                 .rows
                 .iter()
                 .filter(|r| r.enabled != r.checked)
-                .map(|r| r.model.clone())
+                .map(|r| (r.model.clone(), r.checked))
                 .collect();
             let on = pk
                 .rows
@@ -936,15 +938,16 @@ fn dlg_picker(
     if let Some(changes) = apply {
         let prov = pk.provider.clone();
         kui.picker = None;
+        kui.picker_applying = true;
         let b = base.to_string();
         let ptx = picker_tx.clone();
         let cmd = cmd_tx.clone();
-        let act = act_tx.clone();
+        let repaint = ctx.clone();
         std::thread::spawn(move || {
             let mut ok = 0usize;
             let mut errs: Vec<String> = Vec::new();
-            for m in &changes {
-                match crate::gateway::toggle_model(&b, &prov, m) {
+            for (m, desired) in &changes {
+                match crate::gateway::set_model_enabled(&b, &prov, m, *desired) {
                     Ok(_) => ok += 1,
                     Err(e) => errs.push(format!("{m}: {e}")),
                 }
@@ -959,8 +962,8 @@ fn dlg_picker(
             } else {
                 Err(msg)
             }));
-            let _ = act.send(Ok(i18n::t("模型清单已刷新").into()));
             let _ = cmd.send(crate::gateway::Cmd::Refresh);
+            repaint.request_repaint();
         });
         return;
     }
@@ -1062,7 +1065,7 @@ fn add_channel(kui: &mut KeysUi, add: &AddProvider) -> Result<(), String> {
     {
         return Err(i18n::t("渠道名只能包含字母、数字、下划线、连字符").into());
     }
-    if kui.prov_enabled.contains_key(name) {
+    if kui.io.read_enabled()?.contains_key(name) {
         return Err(i18n::tf("渠道 `{}` 已存在于 config.yaml 的 providers", &[&name]));
     }
     if kui.io.read_keys()?.contains_key(name) {
@@ -1107,8 +1110,10 @@ fn add_channel(kui: &mut KeysUi, add: &AddProvider) -> Result<(), String> {
         }
         Ok(())
     }) {
-        let _ = kui.io.remove_provider(Target::Config, name);
-        return Err(i18n::tf("写入 keys.yaml 失败，已回滚 config.yaml：{}", &[&e]));
+        return match kui.io.remove_provider(Target::Config, name) {
+            Ok(()) => Err(i18n::tf("写入 keys.yaml 失败，已回滚 config.yaml：{}", &[&e])),
+            Err(rollback) => Err(format!("keys.yaml write failed: {e}; config rollback failed: {rollback}")),
+        };
     }
 
     kui.reload();

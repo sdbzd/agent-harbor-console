@@ -32,7 +32,7 @@ pub enum RoutesAction {
     /// 保存路由配置
     SaveCfg(Box<CfgDraft>),
     /// 只回报一条状态栏消息（弹窗内已完成写入）
-    Note(String),
+    Note(Result<String, String>),
 }
 
 pub fn show(
@@ -46,11 +46,9 @@ pub fn show(
 ) -> RoutesAction {
     let mut act = RoutesAction::None;
     // 网关没在跑：路由 / 分组两张表退回「按 config.yaml 推导」，页面照样有内容可看可改
-    let (fb_routes, fb_groups) = if routes.is_none() && groups.is_none() {
-        (Some(file_routes(&rui.io)), Some(file_groups(&rui.io)))
-    } else {
-        (None, None)
-    };
+    // Each endpoint may fail or complete independently; only derive the active tab.
+    let fb_routes = (rui.tab == 0 && routes.is_none()).then(|| file_routes(&rui.io));
+    let fb_groups = (rui.tab == 1 && groups.is_none()).then(|| file_groups(&rui.io));
     Frame::new()
         .inner_margin(Margin {
             left: 28,
@@ -84,12 +82,12 @@ pub fn show(
             ui.add_space(10.0);
             rui.tab = segmented(ui, &[i18n::t("路由"), i18n::t("路由组"), i18n::t("供应商"), i18n::t("热重载")], rui.tab);
             ui.add_space(10.0);
-            if fb_routes.is_some() {
-                ui.horizontal(|ui| {
+            if fb_routes.is_some() || fb_groups.is_some() {
+                ui.horizontal_wrapped(|ui| {
                     dot(ui, AMBER, 4.0);
                     ui.label(
                         RichText::new(
-                            i18n::t("未连接后端：下表按 config.yaml 推导。配置与分组的读写照常落盘；                             运行时健康度、密钥可用性要等网关起来才看得到。"),
+                            i18n::t("当前未取得运行态数据，下表来自本地配置；运行时健康度和密钥可用性以网关为准。"),
                         )
                         .small()
                         .color(TEXT_MUTED),
@@ -176,9 +174,9 @@ fn route_switch(
     };
     match io.set_path(Target::Config, &path, &Value::Bool(on)) {
         Ok(()) => {
-            *act = RoutesAction::Note(i18n::tf("已{}{}路由 {}", &[&if on { i18n::t("已启用") } else { i18n::t("已停用") }, &if r.kind == "provider" { i18n::t("渠道") } else { &r.kind }, &r.name]));
+            *act = RoutesAction::Note(Ok(i18n::tf("已{}{}路由 {}", &[&if on { i18n::t("已启用") } else { i18n::t("已停用") }, &if r.kind == "provider" { i18n::t("渠道") } else { &r.kind }, &r.name])));
         }
-        Err(e) => *act = RoutesAction::Note(e),
+        Err(e) => *act = RoutesAction::Note(Err(e)),
     }
 }
 

@@ -2,6 +2,7 @@
 
 mod kernel;
 mod ui;
+mod desktop;
 
 // 内核层（纯逻辑，零 egui）。用 `pub use` 把旧路径原样保留，
 // 让 UI 文件在 Phase 1 一行都不用改：
@@ -33,7 +34,7 @@ pub use ui::widgets;
 
 use crate::kernel::i18n;
 use egui::{Color32, Frame, Margin, RichText, Stroke};
-use gateway::{AnalyticsView, Cmd, ConfigView, Fetcher, ModelView, Snapshot};
+use gateway::{AnalyticsView, Cmd, ConfigView, Fetcher, ModelView, PollMode, Snapshot};
 use keys_page::KeysUi;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -116,6 +117,9 @@ impl Page {
 
 struct App {
     repaint: kernel::repaint::Repaint,
+    poll_mode: PollMode,
+    startup_pending: bool,
+    desktop: desktop::Desktop,
     page: Page,
     titled: Option<Page>,
     nav_collapsed: bool,
@@ -289,7 +293,7 @@ impl App {
         // 轮询间隔：读本地 settings.json（settings 页改过会落盘），没改过用默认 3s。
         // 2026-12-02 前这里是写死的 DEFAULT_POLL，用户改的间隔重启即丢。
         let poll0 = stt.poll_secs.unwrap_or(DEFAULT_POLL);
-        let (cmd_tx, snap_rx, heartbeat_rx) = gateway::spawn_poller(repaint.clone(), base_url.clone(), poll0);
+        let (cmd_tx, snap_rx, heartbeat_rx) = gateway::spawn_poller(repaint.clone(), base_url.clone(), poll0, PollMode::Foreground);
         let (act_tx, act_rx) = std::sync::mpsc::channel();
         let (copy_tx, copy_rx) = std::sync::mpsc::channel();
         let (export_tx, export_rx) = std::sync::mpsc::channel();
@@ -313,8 +317,12 @@ impl App {
         let io = config_io::ConfigIo::new(PathBuf::from(&cfg_dir));
 
 
+        let desktop = desktop::Desktop::new(repaint.clone());
         Self {
             repaint: repaint.clone(),
+            desktop,
+            poll_mode: PollMode::Foreground,
+            startup_pending: stt.auto_start_gateway.unwrap_or(true) && !args.iter().any(|a| a == "--no-autostart"),
             page: start_page,
             titled: None,
             nav_collapsed: false,
@@ -413,7 +421,12 @@ impl App {
             mui: models_page::ModelsUi::default(),
             pui: playground_page::PlaygroundUi::default(),
             aui: analytics_page::AnalyticsUi::default(),
-            sui: settings_page::SettingsUi { poll: poll0, ..Default::default() },
+            sui: settings_page::SettingsUi {
+                poll: poll0,
+                auto_start_gateway: stt.auto_start_gateway.unwrap_or(true),
+                close_to_tray: stt.close_to_tray.unwrap_or(true),
+                ..Default::default()
+            },
             rules_tx,
             rules_rx,
             spui: strategy_page::StrategyUi::default(),
@@ -435,6 +448,14 @@ impl App {
             mds: Fetcher::with_repaint(repaint.clone()),
             mdf: Fetcher::with_repaint(repaint.clone()),
             mdu: metadata_page::MetaUi::default(),
+        }
+    }
+
+    fn set_poll_mode(&mut self, mode: PollMode) {
+        if self.poll_mode != mode {
+            self.poll_mode = mode;
+            let _ = self.cmd_tx.send(Cmd::SetMode(mode));
+            if mode.foreground() { self.refresh_after_reconnect(); }
         }
     }
 
@@ -774,22 +795,40 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        playground_page::tick(&ctx, &mut self.pui);
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        playground_page::tick(ctx, &mut self.pui);
 
-        // 后端服务存活：本地端口探测很便宜，但内部按 1.5s 节流，别每帧连一次
+        // Process native messages in logic, even with no visible UI.
+        for action in self.desktop.actions() {
+            match action {
+                desktop::Action::Open => {
+                    self.desktop.restore(ctx);
+                    self.refresh_after_reconnect();
+                    let _ = self.cmd_tx.send(Cmd::Refresh);
+                }
+                desktop::Action::Exit => self.desktop.exit(ctx),
+                desktop::Action::Start => self.apply_svc(gwsrv::SvcAction::Start, ctx),
+                desktop::Action::Stop => self.apply_svc(gwsrv::SvcAction::Stop, ctx),
+                desktop::Action::Restart => self.apply_svc(gwsrv::SvcAction::Restart, ctx),
+            }
+        }
+        if self.desktop.exiting() { return; }
+        self.desktop.handle_close(ctx, self.sui.close_to_tray);
+        let window_mode = self.desktop.mode(ctx);
+        let active_service = self.startup_pending || self.svc.busy() || self.svc.starting.is_some();
+        self.set_poll_mode(if active_service { PollMode::Foreground } else { window_mode });
+
         let service_was_busy = self.svc.busy();
-        self.svc.scan(false);
-        if self.svc.local {
-            ctx.request_repaint_after(Duration::from_millis(if self.svc.busy() || self.svc.starting.is_some() { 200 } else { 1500 }));
+        self.svc.scan_with_probe(false, window_mode.foreground() || active_service);
+        if self.svc.local && (window_mode.foreground() || active_service) {
+            ctx.request_repaint_after(Duration::from_millis(if active_service { 200 } else { 1500 }));
         }
         if let Some(result) = self.svc.msg.take() {
             // An outstanding status request may belong to the process before restart.
             if service_was_busy && result.is_ok() {
                 let repaint_ctx = ctx.clone();
                 let repaint = kernel::repaint::repaint_fn(move || repaint_ctx.request_repaint());
-                (self.cmd_tx, self.snap_rx, self.heartbeat_rx) = gateway::spawn_poller(repaint, self.base_url.clone(), self.poll_secs);
+                (self.cmd_tx, self.snap_rx, self.heartbeat_rx) = gateway::spawn_poller(repaint, self.base_url.clone(), self.poll_secs, self.poll_mode);
                 self.invalidate();
             } else {
                 // A readiness warning or failed operation is not an address change.
@@ -824,15 +863,44 @@ impl eframe::App for App {
                 continue;
             }
             let previous_live = self.connection.live;
-            if self.connection.observe_heartbeat(&h) {
+            if self.connection.observe_heartbeat(&h) && self.poll_mode.foreground() {
                 // A public heartbeat failure cannot invalidate a valid authenticated status.
                 // Ask the management worker to confirm before changing connection state.
                 let _ = self.cmd_tx.send(Cmd::Refresh);
-            } else if h.live == Some(true) && previous_live != Some(true) && !self.conn_ok {
+            } else if self.poll_mode.foreground() && h.live == Some(true) && previous_live != Some(true) && !self.conn_ok {
                 // HTTP recovered, but authentication must still be confirmed.
                 let _ = self.cmd_tx.send(Cmd::Refresh);
             }
         }
+        // Consume the one-shot startup decision after a real port check.
+        // Authentication failures and later outages never cause an automatic restart.
+        if self.startup_pending && (!self.svc.local || self.conn_ok || self.svc.checked) {
+            self.startup_pending = false;
+            if !self.conn_ok && self.svc.can_auto_start() {
+                self.apply_svc(gwsrv::SvcAction::Start, ctx);
+                ctx.request_repaint();
+            }
+        }
+        // Only validated management status is green.
+        let status = if self.svc.busy() || self.svc.starting.is_some() {
+            desktop::Status::Busy
+        } else if self.conn_ok {
+            desktop::Status::Ready
+        } else if self.connection.live == Some(true) || self.svc.running {
+            desktop::Status::Warning
+        } else {
+            desktop::Status::Offline
+        };
+        let managed = self.svc.local && self.svc.exe.is_some() && !self.svc.busy();
+        let running = self.svc.running || self.svc.has_child() || self.svc.api_ok || self.conn_ok;
+        self.desktop.update(status, managed && !running && self.svc.starting.is_none(),
+            managed && running);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self.desktop.exiting() || !self.desktop.mode(&ctx).foreground() { return; }
+
         while let Ok(r) = self.strategy_rx.try_recv() {
             self.strategy_loading = false;
             match r {
@@ -1823,7 +1891,7 @@ impl eframe::App for App {
                         let repaint_ctx = ctx.clone();
                         let repaint = kernel::repaint::repaint_fn(move || repaint_ctx.request_repaint());
                         (self.cmd_tx, self.snap_rx, self.heartbeat_rx) =
-                            gateway::spawn_poller(repaint, u, self.poll_secs);
+                            gateway::spawn_poller(repaint, u, self.poll_secs, self.poll_mode);
                         self.invalidate();
                         // New poller targets the selected gateway.
                         let cur = self.base_url.clone();
@@ -1848,6 +1916,12 @@ impl eframe::App for App {
                                 theme::GREEN,
                                 Instant::now(),
                             ));
+                        }
+                    }
+                    settings_page::Action::DesktopPrefs(auto_start, close_to_tray) => {
+                        match kernel::store::settings::save_desktop(auto_start, close_to_tray) {
+                            Ok(()) => self.toast = Some((i18n::t("桌面运行设置已保存").into(), theme::GREEN, Instant::now())),
+                            Err(e) => self.toast = Some((e.to_string(), theme::RED, Instant::now())),
                         }
                     }
                     settings_page::Action::Test => {
@@ -2000,6 +2074,7 @@ impl App {
     /// 执行「后端服务」区块按钮的意图，并把结果打进状态栏
     fn apply_svc(&mut self, a: gwsrv::SvcAction, ctx: &egui::Context) {
         use gwsrv::SvcAction as A;
+        if a != A::None { self.startup_pending = false; }
         let out = match a {
             A::None => None,
             A::Rescan => {
@@ -2029,7 +2104,7 @@ impl App {
                             self.svc.rescan();
                             let repaint_ctx = ctx.clone();
                             let repaint = kernel::repaint::repaint_fn(move || repaint_ctx.request_repaint());
-                            (self.cmd_tx, self.snap_rx, self.heartbeat_rx) = gateway::spawn_poller(repaint, self.base_url.clone(), self.poll_secs);
+                            (self.cmd_tx, self.snap_rx, self.heartbeat_rx) = gateway::spawn_poller(repaint, self.base_url.clone(), self.poll_secs, self.poll_mode);
                             self.invalidate();
                             Some((i18n::t("服务目录已更新，重启控制台仍生效").into(), theme::GREEN))
                         }
@@ -2262,6 +2337,7 @@ fn main() -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Agent Harbor Console")
+            .with_icon(desktop::window_icon())
             .with_inner_size([1280.0, 840.0])
             .with_min_inner_size([860.0, 560.0]),
         ..Default::default()

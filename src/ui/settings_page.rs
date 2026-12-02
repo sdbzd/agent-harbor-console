@@ -14,6 +14,7 @@ pub enum Action {
     None,
     ApplyUrl(String),
     ApplyPoll(u64),
+    DesktopPrefs(bool, bool),
     Test,
     /// 把当前内存配置写回磁盘（POST /admin/save）
     Save,
@@ -34,6 +35,8 @@ pub enum Action {
 pub struct SettingsUi {
     pub url_draft: String,
     pub poll: u64,
+    pub auto_start_gateway: bool,
+    pub close_to_tray: bool,
     /// R49 渠道规则库面板：数据（网关原始 JSON）、加载态、编辑草稿
     /// （key = "provider|rule_key" → 草稿值）。
     pub rules: Option<serde_json::Value>,
@@ -52,6 +55,8 @@ impl Default for SettingsUi {
         Self {
             url_draft: String::new(),
             poll: 3,
+            auto_start_gateway: true,
+            close_to_tray: true,
             rules: None,
             rules_loading: false,
             rules_draft: std::collections::HashMap::new(),
@@ -181,6 +186,20 @@ pub fn show(
                         let a = svc.ui(ui);
                         if a != crate::gwsrv::SvcAction::None {
                             action = Action::Svc(a);
+                        }
+                    });
+                    ui.add_space(14.0);
+
+                    // ── Desktop lifecycle ──
+                    card(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        section_title(ui, i18n::t("桌面运行"), i18n::t("最小化或驻留时暂停页面刷新"));
+                        let old = (sui.auto_start_gateway, sui.close_to_tray);
+                        ui.checkbox(&mut sui.auto_start_gateway, i18n::t("启动控制台时自动启动本机网关"));
+                        ui.checkbox(&mut sui.close_to_tray, i18n::t("关闭窗口时驻留系统托盘"));
+                        muted(ui, i18n::t("退出控制台不会停止网关；远程隧道可禁用自动启动。"));
+                        if old != (sui.auto_start_gateway, sui.close_to_tray) {
+                            action = Action::DesktopPrefs(sui.auto_start_gateway, sui.close_to_tray);
                         }
                     });
                     ui.add_space(14.0);

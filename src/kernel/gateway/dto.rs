@@ -116,10 +116,34 @@ impl Snapshot {
     }
 }
 
+/// Window activity determines background polling, independently of the saved interval.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PollMode {
+    #[default]
+    Foreground,
+    Minimized,
+    Tray,
+}
+
+impl PollMode {
+    pub fn foreground(self) -> bool { self == Self::Foreground }
+
+    pub fn status_delay(self, poll: u64, failures: u32) -> u64 {
+        match self {
+            Self::Foreground => if failures == 0 { poll.max(1) } else {
+                match failures { 1 => 1, 2 => 2, 3 => 4, _ => 8 }
+            },
+            Self::Minimized => 30,
+            Self::Tray => 60,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Cmd {
     Refresh,
     SetPoll(u64),
+    SetMode(PollMode),
 }
 
 // ── 模型 / 分析 / 配置（其他页面数据源） ──────────────────────────────

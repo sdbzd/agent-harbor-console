@@ -110,6 +110,12 @@ fn table() -> &'static HashMap<&'static str, &'static str> {
 ///
 /// 按页面分组，新增文案时把对应条目加到对应分组里。
 pub static EN: &[(&str, &str)] = &[
+    ("桌面运行", "Desktop behavior"),
+    ("最小化或驻留时暂停页面刷新", "Suspend page refresh when minimized or in the tray"),
+    ("启动控制台时自动启动本机网关", "Start local Gateway with Console"),
+    ("关闭窗口时驻留系统托盘", "Close window to system tray"),
+    ("退出控制台不会停止网关；远程隧道可禁用自动启动。", "Exiting Console leaves Gateway running; disable autostart for remote tunnels."),
+    ("桌面运行设置已保存", "Desktop settings saved"),
     ("关联日志", "Related logs"),
     ("清除请求关联", "Clear request filter"),
     ("按结构化请求ID精确匹配；每次最多扫描网关返回的1000条近期日志，不含磁盘历史。", "Exact structured request ID match; scan at most 1,000 recent returned logs per read, excluding disk history."),

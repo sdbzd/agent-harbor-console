@@ -21,6 +21,7 @@ pub fn spawn_poller(
     repaint: Repaint,
     base: String,
     poll_secs: u64,
+    initial_mode: PollMode,
 ) -> (mpsc::Sender<Cmd>, mpsc::Receiver<Snapshot>, mpsc::Receiver<Heartbeat>) {
     let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
     let (tx, rx) = mpsc::channel::<Snapshot>();
@@ -29,9 +30,22 @@ pub fn spawn_poller(
     // after their bounded requests. Address changes always create a new session.
     let heartbeat_base = base.clone();
     let heartbeat_repaint = repaint.clone();
+    let (mode_tx, mode_rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut previous = None;
+        let mut mode = initial_mode;
         loop {
+            // No second health request while the UI is minimized or in the tray.
+            // Dropping the management worker's sender also stops this worker.
+            while !mode.foreground() {
+                match mode_rx.recv() {
+                    Ok(next) => mode = next,
+                    Err(_) => return,
+                }
+            }
+            // Coalesce queued mode transitions before starting another HTTP request.
+            while let Ok(next) = mode_rx.try_recv() { mode = next; }
+            if !mode.foreground() { continue; }
             let started = Instant::now();
             let (live, error) = probe_live(&heartbeat_base);
             let state = (live, error_class(error.as_deref(), None));
@@ -42,11 +56,16 @@ pub fn spawn_poller(
             }
             if heartbeat_tx.send(Heartbeat { live, error, elapsed_ms, started }).is_err() { break; }
             heartbeat_repaint();
-            std::thread::sleep(Duration::from_secs(2));
+            match mode_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(next) => mode = next,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
         }
     });
     std::thread::spawn(move || {
         let mut poll = poll_secs.max(1);
+        let mut mode = initial_mode;
         let mut previous = None;
         let mut failures = 0u32;
         let mut last_log = None::<Instant>;
@@ -64,11 +83,8 @@ pub fn spawn_poller(
             repaint();
             // Fast first retry, then bounded backoff; do not wait a large
             // configured dashboard interval to recover from an outage.
-            let delay = if failures == 0 { poll } else { retry_delay(failures) };
-            // A manual refresh may shorten normal polling/backoff, but cannot
-            // trigger a tight loop under repeated clicks or heartbeat events.
-            if !wait_for_poll(&cmd_rx, &mut poll, Duration::from_secs(delay),
-                Duration::from_secs(1)) { break; }
+            if !wait_for_poll(&cmd_rx, &mut poll, &mut mode, &mode_tx,
+                failures, Duration::from_secs(1)) { break; }
         }
     });
     (cmd_tx, rx, heartbeat_rx)
@@ -76,38 +92,62 @@ pub fn spawn_poller(
 
 /// Wait for automatic polling or a coalesced explicit refresh. Respect a
 /// minimum quiet period after each request, and stop on session disconnect.
-fn wait_for_poll(rx: &mpsc::Receiver<Cmd>, poll: &mut u64, delay: Duration, minimum: Duration) -> bool {
-    let started = Instant::now();
-    let mut deadline = started + delay;
-    let earliest = started + minimum.min(delay);
+fn wait_for_poll(
+    rx: &mpsc::Receiver<Cmd>, poll: &mut u64, mode: &mut PollMode,
+    heartbeat: &mpsc::Sender<PollMode>, failures: u32, minimum: Duration,
+) -> bool {
+    let mut started = Instant::now();
+    let mut deadline = started + Duration::from_secs(mode.status_delay(*poll, failures));
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() { break; }
-        match rx.recv_timeout(remaining) {
-            Ok(Cmd::SetPoll(p)) => {
-                *poll = p.max(1);
-                deadline = earliest;
+        let command = if remaining.is_zero() {
+            // Read a bounded batch at the deadline, then let the worker proceed.
+            match rx.try_recv() {
+                Ok(c) => Some(c),
+                Err(mpsc::TryRecvError::Empty) => return true,
+                Err(mpsc::TryRecvError::Disconnected) => return false,
             }
-            Ok(Cmd::Refresh) => deadline = earliest,
-            Err(mpsc::RecvTimeoutError::Timeout) => break,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+        } else {
+            match rx.recv_timeout(remaining) {
+                Ok(c) => Some(c),
+                Err(mpsc::RecvTimeoutError::Timeout) => return true,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            }
+        };
+        let mut refresh = false;
+        let mut latest = *mode;
+        let mut consume = |cmd| match cmd {
+            Cmd::SetPoll(p) => { *poll = p.max(1); refresh = true; }
+            Cmd::Refresh => refresh = true,
+            Cmd::SetMode(next) => latest = next,
+        };
+        if let Some(cmd) = command { consume(cmd); }
+        for _ in 0..255 {
+            match rx.try_recv() {
+                Ok(cmd) => consume(cmd),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return false,
+            }
         }
-    }
-    // Drain a bounded burst, preserving the most recent configured interval.
-    // Never let a continuously producing sender starve the poll worker.
-    for _ in 0..256 {
-        match rx.try_recv() {
-            Ok(Cmd::SetPoll(p)) => *poll = p.max(1),
-            Ok(Cmd::Refresh) => {}
-            Err(mpsc::TryRecvError::Empty) => break,
-            Err(mpsc::TryRecvError::Disconnected) => return false,
+        drop(consume);
+        if latest != *mode {
+            *mode = latest;
+            let _ = heartbeat.send(latest);
+            started = Instant::now();
+            deadline = started + if latest.foreground() {
+                minimum
+            } else {
+                Duration::from_secs(latest.status_delay(*poll, failures))
+            };
+        } else if refresh && mode.foreground() {
+            deadline = deadline.min(started + minimum);
         }
+        if Instant::now() >= deadline { return true; }
     }
-    true
 }
 
 fn retry_delay(failures: u32) -> u64 {
-    match failures { 0 | 1 => 1, 2 => 2, 3 => 4, _ => 8 }
+    PollMode::Foreground.status_delay(1, failures)
 }
 
 /// Small bounded local diagnostic file alongside settings.json.
@@ -385,12 +425,37 @@ mod tests {
         tx.send(Cmd::SetPoll(7)).unwrap();
         let mut poll = 3;
         let started = Instant::now();
-        assert!(wait_for_poll(&rx, &mut poll, Duration::from_secs(5), Duration::from_millis(25)));
+        let (mode_tx, _mode_rx) = mpsc::channel();
+        let mut mode = PollMode::Foreground;
+        assert!(wait_for_poll(&rx, &mut poll, &mut mode, &mode_tx, 0, Duration::from_millis(25)));
         assert!(started.elapsed() >= Duration::from_millis(25));
         assert_eq!(poll, 7);
         assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
         drop(tx);
-        assert!(!wait_for_poll(&rx, &mut poll, Duration::from_secs(5), Duration::from_millis(25)));
+        assert!(!wait_for_poll(&rx, &mut poll, &mut mode, &mode_tx, 0, Duration::from_millis(25)));
+    }
+
+    #[test]
+    fn background_polling_has_fixed_low_frequency_even_when_offline() {
+        for failures in [0, 1, 9] {
+            assert_eq!(PollMode::Minimized.status_delay(1, failures), 30);
+            assert_eq!(PollMode::Tray.status_delay(1, failures), 60);
+        }
+        assert_eq!(PollMode::Foreground.status_delay(3, 0), 3);
+        assert_eq!(PollMode::Foreground.status_delay(3, 2), 2);
+    }
+
+    #[test]
+    fn restore_wakes_background_wait_and_ignores_hidden_refresh_burst() {
+        let (tx, rx) = mpsc::channel();
+        let (mode_tx, mode_rx) = mpsc::channel();
+        let mut poll = 3;
+        let mut mode = PollMode::Tray;
+        tx.send(Cmd::Refresh).unwrap();
+        tx.send(Cmd::SetMode(PollMode::Foreground)).unwrap();
+        assert!(wait_for_poll(&rx, &mut poll, &mut mode, &mode_tx, 0, Duration::from_millis(10)));
+        assert_eq!(mode, PollMode::Foreground);
+        assert_eq!(mode_rx.try_recv().unwrap(), PollMode::Foreground);
     }
 
     #[test]

@@ -42,6 +42,7 @@ pub struct TraceState {
     pub loading: bool,
     pub err: Option<String>,
     pub anim_t: f32,
+    pub initialized: bool,
     pub last_poll: Option<std::time::Instant>,
     /// ㉖ 链路诊断:输入模型 + 结果(原样 JSON)
     pub diag_model: String,
@@ -64,7 +65,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut TraceState) -> TraceAction {
         i18n::t("请求轨迹"),
         i18n::t("每条请求=一条工作流；节点=每次渠道尝试。失败节点红色脉冲，兜底自动换道可见。"),
         |ui| {
-            if ui.button(i18n::t("刷新")).clicked() {
+            if ui.add_enabled(!st.loading, egui::Button::new(i18n::t("刷新"))).clicked() {
                 action = TraceAction::Poll;
             }
             ui.add(
@@ -72,7 +73,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut TraceState) -> TraceAction {
                     .desired_width(200.0)
                     .hint_text(i18n::t("模型名(诊断链路)")),
             );
-            if ui.button(i18n::t("诊断链路")).clicked() {
+            if ui.add_enabled(!st.diag_loading && !st.diag_model.trim().is_empty(), egui::Button::new(i18n::t("诊断链路"))).clicked() {
                 let m = st.diag_model.trim().to_string();
                 if !m.is_empty() {
                     action = TraceAction::Diagnose(m);
@@ -98,8 +99,10 @@ pub fn show(ui: &mut egui::Ui, st: &mut TraceState) -> TraceAction {
                 i18n::t("当前没有请求记录——下方是空闲状态的工作流管线（节点 ready）。发起一次请求，这里会出现真实轨迹。"),
             ).weak());
         }
-        ui.add_space(8.0);
-        draw_placeholder_pipeline(ui, &mut st.anim_t);
+        if st.err.is_none() {
+            ui.add_space(8.0);
+            draw_placeholder_pipeline(ui, &mut st.anim_t);
+        }
         return action;
     }
 
@@ -197,7 +200,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut TraceState) -> TraceAction {
 /// 工作流时间线（自绘动画）：节点横排，连线流动，失败脉冲。
 fn draw_workflow(ui: &mut egui::Ui, st: &mut TraceState, nodes: &[AttemptNode], requested_model: &str) {
     st.anim_t += ui.ctx().input(|i| i.stable_dt).max(0.016);
-    ui.ctx().request_repaint(); // 持续重绘驱动动画
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100)); // 持续重绘驱动动画
     let avail = ui.available_width();
     let n = nodes.len().max(1);
     let node_w = ((avail - 24.0) / n as f32).min(190.0).max(120.0);
@@ -305,7 +308,7 @@ fn draw_workflow(ui: &mut egui::Ui, st: &mut TraceState, nodes: &[AttemptNode], 
 fn draw_placeholder_pipeline(ui: &mut egui::Ui, anim_t: &mut f32) {
     let stages = [i18n::t("名单闸"), i18n::t("组闸"), i18n::t("目录闸"), i18n::t("key 选择"), i18n::t("渠道尝试"), i18n::t("记账")];
     *anim_t += ui.ctx().input(|i| i.stable_dt).max(0.016);
-    ui.ctx().request_repaint();
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
     let avail = ui.available_width();
     let n = stages.len();
     let node_w = ((avail - 32.0) / n as f32).max(90.0);
@@ -453,7 +456,7 @@ fn pill(ctx: &egui::Context, painter: &egui::Painter, cx: f32, cy: f32, w: f32, 
 /// 实时拓扑:曲线流动+粒子+胶囊节点+响应回程。
 fn draw_topology(ui: &mut egui::Ui, anim_t: &mut f32, traces: &[RequestTrace]) {
     *anim_t += ui.ctx().input(|i| i.stable_dt).max(0.016);
-    ui.ctx().request_repaint();
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
 
     let mut flows: Vec<(String, String, usize, usize, u8, String)> = Vec::new(); // (provider, key_id, 成功, 失败, 错误级, 模型名)
     for tr in traces.iter().take(50) {

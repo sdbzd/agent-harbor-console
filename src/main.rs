@@ -920,7 +920,11 @@ impl eframe::App for App {
         // ── Fetcher 数据落地 ──
         self.radar.data.poll();
         if self.page == Page::Radar {
-            if !self.radar.attempted { self.radar.refresh(&self.base_url); }
+            if !self.radar.attempted {
+                self.radar.refresh(&self.base_url);
+            } else {
+                self.radar.data.ensure(&self.base_url, gateway::fetch_radar);
+            }
             if self.radar.data.loading { ctx.request_repaint_after(Duration::from_millis(100)); }
         }
         self.ana.poll();

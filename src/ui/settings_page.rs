@@ -28,7 +28,7 @@ pub enum Action {
         rule_value: String,
     },
     /// F1：本地写 config.yaml 后的状态回执（成功绿/失败红由 main 层判断前缀）
-    Note(String),
+    Note(Result<String, String>),
 }
 
 pub struct SettingsUi {
@@ -450,12 +450,12 @@ pub fn show(
                                             ) {
                                                 Ok(()) => {
                                                     sui.fallback_editing = false;
-                                                    Action::Note(i18n::tf(
+                                                    Action::Note(Ok(i18n::tf(
                                                         "回退链已写入 config.yaml：{}（网关热重载后生效）",
                                                         &[&list.join(" → ")],
-                                                    ))
+                                                    )))
                                                 }
-                                                Err(e) => Action::Note(e),
+                                                Err(e) => Action::Note(Err(e)),
                                             };
                                         }
                                         if outline_btn(ui, i18n::t("取消")) {
@@ -577,11 +577,11 @@ pub fn show(
                                                 &["agents", agent.as_str(), "default_model"],
                                                 &val,
                                             ) {
-                                                Ok(()) => Action::Note(i18n::tf(
+                                                Ok(()) => Action::Note(Ok(i18n::tf(
                                                     "{} 默认模型已写入 config.yaml：{}（网关热重载后生效）",
                                                     &[agent, &d],
-                                                )),
-                                                Err(e) => Action::Note(e),
+                                                ))),
+                                                Err(e) => Action::Note(Err(e)),
                                             };
                                         }
                                     });

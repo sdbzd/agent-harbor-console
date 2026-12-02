@@ -8,7 +8,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: console-release-v0.1.0-rc.1
+  group: console-release-v0.1.0-rc.2
   cancel-in-progress: false
 jobs:
   build:
@@ -52,12 +52,12 @@ jobs:
         run: |
           set -euo pipefail
           (cd dist && sha256sum --check SHA256SUMS.txt)
-          tag=v0.1.0-rc.1
+          tag=v0.1.0-rc.2
           if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
             echo "Release already exists; refusing to replace assets."
             exit 1
           fi
           gh release create "$tag" dist/fag-console.exe dist/SHA256SUMS.txt \
             --repo "$GH_REPO" --target "$GITHUB_SHA" --prerelease \
-            --title "Agent Harbor Console v0.1.0-rc.1" \
-            --notes "Windows x64 standalone portable EXE; no installer. Includes updated navigation, local service management, operation confirmation and Radar onboarding. Requires a compatible local Agent Harbor Gateway. Automated Rust tests and release build run before publication. Real Windows GUI and end-to-end Gateway validation remain pending; full license text and attribution should be confirmed before stable distribution. Preserve existing configuration and data when upgrading."
+            --title "Agent Harbor Console v0.1.0-rc.2" \
+            --notes "Windows x64 standalone portable EXE; no installer. RC2 includes the screenshot-driven UI polish, redesigned request inspector and channel/key traffic aggregation, animated connection overlay with automatic dismissal on recovery, independent heartbeat and management polling, bounded reconnect backoff, cached data retention and connection diagnostics. Compatible with the previous Gateway; the separate lightweight status optimization requires a newer Harbor build. Trace timing and fallback flags depend on the Gateway data; exact waterfall and backend fallback accounting are not part of this release. Automated tests and release build are required before publication. Real Windows GUI and sustained integration testing remain pending. Preserve existing configuration and data when replacing the EXE."

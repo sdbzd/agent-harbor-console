@@ -970,16 +970,15 @@ pub fn fetch_traces(base: &str, limit: usize) -> Result<(Vec<crate::trace_page::
             ureq::Error::Status(code, _) => format!("HTTP {code}"),
             other => truncate(&other.to_string(), 160),
         })?;
-    let v: TracesWire = resp.into_json().map_err(|e| truncate(&e.to_string(), 160))?;
+    let raw: Value = resp.into_json().map_err(|e| truncate(&e.to_string(), 160))?;
+    let v: TracesWire = serde_json::from_value(checked_json(raw)?).map_err(|e| truncate(&e.to_string(), 160))?;
     Ok((v.traces, v.total))
 }
 
 #[derive(serde::Deserialize)]
 
 struct TracesWire {
-    #[serde(default)]
     traces: Vec<crate::trace_page::RequestTrace>,
-    #[serde(default)]
     total: usize,
 }
 

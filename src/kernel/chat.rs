@@ -104,11 +104,19 @@ pub fn spawn(
 
         let reader = resp.into_reader();
         let mut usage: Option<Usage> = None;
-        let mut saw_data = false;
+        let mut saw_output = false;
+        let mut last_repaint = Instant::now();
         let mut raw = String::new();
 
         for line in BufReader::new(reader).lines() {
-            let Ok(line) = line else { break };
+            let line = match line {
+                Ok(line) => line,
+                Err(e) => {
+                    let _ = tx.send(ChatEvent::Error(format!("Stream interrupted: {e}")));
+                    repaint();
+                    return;
+                }
+            };
             if line.is_empty() {
                 continue;
             }
@@ -127,10 +135,14 @@ pub fn spawn(
             if rest == "[DONE]" {
                 break;
             }
-            saw_data = true;
             let Ok(v) = serde_json::from_str::<Value>(rest) else {
                 continue;
             };
+            if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+                let _ = tx.send(ChatEvent::Error(fmt_error_obj(err)));
+                repaint();
+                return;
+            }
             if let Some(u) = v.get("usage") {
                 if !u.is_null() {
                     usage = Some(parse_usage(u));
@@ -148,6 +160,7 @@ pub fn spawn(
                     .unwrap_or("")
                     .to_string();
                 if !content.is_empty() || !reasoning.is_empty() {
+                    saw_output = true;
                     if tx
                         .send(ChatEvent::Delta {
                             content,
@@ -157,7 +170,10 @@ pub fn spawn(
                     {
                         return;
                     }
-                    repaint();
+                    if last_repaint.elapsed() >= Duration::from_millis(33) {
+                        repaint();
+                        last_repaint = Instant::now();
+                    }
                 }
             }
         }
@@ -181,10 +197,11 @@ pub fn spawn(
                         .unwrap_or("")
                         .to_string();
                     if !content.is_empty() || !reasoning.is_empty() {
-                        let _ = tx.send(ChatEvent::Delta {
-                            content,
-                            reasoning,
-                        });
+                        let _ = tx.send(ChatEvent::Delta { content, reasoning });
+                    } else {
+                        let _ = tx.send(ChatEvent::Error("Response contained no displayable text".into()));
+                        repaint();
+                        return;
                     }
                 }
                 Err(e) => {
@@ -193,7 +210,7 @@ pub fn spawn(
                     return;
                 }
             }
-        } else if !saw_data {
+        } else if !saw_output {
             let _ = tx.send(ChatEvent::Error("上游返回了空流".to_string()));
             repaint();
             return;

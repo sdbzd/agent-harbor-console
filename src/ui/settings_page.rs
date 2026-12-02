@@ -275,7 +275,7 @@ pub fn show(
                                             ui.label(RichText::new(key).monospace().small());
                                             ui.add_sized([160.0, 24.0], TextEdit::singleline(sui.rules_draft.get_mut(&dkey).unwrap()).font(egui::TextStyle::Monospace));
                                             if draft != cur {
-                                                if ui.add(egui::Button::new(RichText::new(i18n::t("保存")).size(12.0).strong())).clicked() {
+                                                if ui.add_enabled(!sui.rules_loading, egui::Button::new(RichText::new(i18n::t("保存")).size(12.0).strong())).clicked() {
                                                     action = Action::PutRule {
                                                         provider: provider.clone(),
                                                         rule_key: key.to_string(),

@@ -49,7 +49,7 @@ pub enum ModelsAction {
     None,
     Refresh,
     /// 启用/停用：provider, model
-    Toggle(String, String),
+    Toggle(String, String, bool),
     /// 自动路由参与/排除：provider, model
     ToggleAuto(String, String),
 }
@@ -210,10 +210,11 @@ fn score_color(s: f64) -> Color32 {
 pub fn show(
     ui: &mut Ui,
     models: &[ModelView],
-    enabled: &[String],
+    enabled: Option<&[String]>,
     exclude: &[String],
     strategy: Option<&StrategyView>,
     loading: bool,
+    toggle_busy: bool,
     err: Option<&str>,
     // 控制台实际读写的那份 `config.yaml` 所在目录（「自动」列写的就是它）。
     // 显示出来是为了让用户一眼确认「写的是哪份配置」—— 部署目录和仓库目录
@@ -337,7 +338,7 @@ pub fn show(
     // 启用闸：/v1/models 是「放行名单」的对外投影（空 = 什么都没放行）。
     // 放行闸总数（全局）：`/v1/models` 是「放行名单」的对外投影，空 = 什么都没放行。
     // 注意这是**全局**值，不能用于统计卡 —— 统计卡的分母必须与表格同源（已过滤）。
-    let gate_enabled = enabled.len();
+    let gate_enabled = enabled.map(|v| v.len());
 
     // 【准确显示 · 勿回退】2026-11-16 起健康度改用网关 `overall_status`（见 `health_of`）。
     // 它的取值是 `available` / `partial` / `unavailable` / `disabled`：
@@ -387,6 +388,15 @@ pub fn show(
                 }
             },
         );
+        if toggle_busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                muted(ui, i18n::t("正在确认模型放行状态…"));
+            });
+        }
+        if gate_enabled.is_none() {
+            muted(ui, i18n::t("尚未取得全局模型放行清单"));
+        }
         ui.add_space(12.0);
 
         // ── 统计卡：`ui.columns` 等宽分栏，宽度交给 egui 算，不手算像素 ──
@@ -436,7 +446,7 @@ pub fn show(
         ui.add_space(8.0);
 
         // ── 放行闸状态提示：0 个模型放行 = 网关什么都不服务，如实说明 ──
-        if gate_enabled == 0 {
+        if gate_enabled == Some(0) {
             Frame::new()
                     .fill(Color32::from_rgb(0xFF, 0xFB, 0xEB))
                     .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0xF5, 0xD9, 0x8C)))
@@ -716,11 +726,11 @@ pub fn show(
                             // 开关状态 = 该渠道放行名单里有没有这个模型（m.enabled 由
                             // /admin/models/available 按 provider_gates 计算，渠道级精确）。
                             let mut on = m.enabled;
-                            if switch(ui, &mut on)
+                            if switch_sized(ui, &mut on, 34.0, 20.0, !toggle_busy && !loading && err.is_none())
                                 .on_hover_text(i18n::t("启用 / 停用该模型（写入该渠道的放行名单）"))
                                 .changed()
                             {
-                                action = ModelsAction::Toggle(m.provider.clone(), m.model.clone());
+                                action = ModelsAction::Toggle(m.provider.clone(), m.model.clone(), on);
                             }
                         }
                         Some(SortKey::Auto) => {

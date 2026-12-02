@@ -260,22 +260,21 @@ impl App {
             .iter()
             .find_map(|a| Page::from_arg(a))
             .unwrap_or(Page::Dashboard);
-        // 裸 URL 参数（http(s)://host[:port]）覆盖网关地址；页面参数仍是裸 slug
+        let stt = kernel::store::settings::load();
+        // One deployment directory for executable and local config, with explicit overrides first.
+        let cfg_dir = args
+            .iter().filter(|a| !a.contains("://"))
+            .find(|a| Page::from_arg(a).is_none() && Path::new(a).is_dir()).cloned()
+            .or_else(|| std::env::var("FAG_GATEWAY_DIR").ok().filter(|v| !v.trim().is_empty()))
+            .or_else(|| stt.svc_dir.clone().filter(|d| Path::new(d).join("config.yaml").is_file()))
+            .unwrap_or_else(|| config_io::default_config_dir().to_string_lossy().into_owned());
+        // Explicit URL overrides the local deployment port.
         let base_url = args
             .iter()
             .find(|a| a.starts_with("http://") || a.starts_with("https://"))
             .map(|a| a.trim_end_matches('/').to_string())
             .or_else(|| std::env::var("HARBOR_CONSOLE_URL").ok().filter(|v| !v.trim().is_empty()).map(|v| v.trim_end_matches('/').to_string()))
-            .unwrap_or_else(|| DEFAULT_URL.to_string());
-        // 裸目录参数 = 配置读写指向的那个网关目录。
-        // 这是给「拿副本试点击」留的安全阀：上一轮我拿线上 config 试点击，
-        // 把三个 agent 都写成了 enabled:false，直接造成 agent 路由 404。
-        let cfg_dir = args
-            .iter()
-            .filter(|a| !a.contains("://"))
-            .find(|a| Page::from_arg(a).is_none() && Path::new(a).is_dir())
-            .cloned()
-            .unwrap_or_else(|| config_io::default_config_dir().to_string_lossy().into_owned());
+            .unwrap_or_else(|| format!("http://127.0.0.1:{}", gwsrv::port_from_config(Path::new(&cfg_dir))));
         // 轮询线程要用同一个地址，否则「改地址 / 传 URL」只影响按需拉取，
         // 后台仍打默认端口 —— 现象是明明连不上却显示已连接。
         // 2026-11-13 内核/UI 分离：内核只收一个「重绘闭包」，
@@ -283,7 +282,6 @@ impl App {
         let repaint = kernel::repaint::repaint_fn(move || ctx.request_repaint());
         // 轮询间隔：读本地 settings.json（settings 页改过会落盘），没改过用默认 3s。
         // 2026-12-02 前这里是写死的 DEFAULT_POLL，用户改的间隔重启即丢。
-        let stt = kernel::store::settings::load();
         let poll0 = stt.poll_secs.unwrap_or(DEFAULT_POLL);
         let (cmd_tx, snap_rx) = gateway::spawn_poller(repaint, base_url.clone(), poll0);
         let (act_tx, act_rx) = std::sync::mpsc::channel();
@@ -383,12 +381,7 @@ impl App {
             conn_err: None,
             svc: {
                 // F4：用户指定过服务目录则以设置为准，否则跟随启动目录推断
-                let mut sv = gwsrv::Svc::new(
-                    crate::kernel::store::settings::load()
-                        .svc_dir
-                        .filter(|d| std::path::Path::new(d).is_dir())
-                        .unwrap_or_else(|| cfg_dir.clone()),
-                );
+                let mut sv = gwsrv::Svc::new(cfg_dir.clone());
                 sv.set_target(&base_url);
                 sv
             },
@@ -671,6 +664,14 @@ impl App {
             ..Default::default()
         };
         self.mui = models_page::ModelsUi::default();
+        self.rtu = routes_page::RoutesUi { io: self.io.clone(), ..Default::default() };
+        self.exclude_loaded = false;
+        self.exclude_mtime = None;
+        self.exclude.clear();
+        self.exclude_err = None;
+        self.sui.fallback_editing = false;
+        self.sui.agent_editing = false;
+        self.sui.agent_models_draft.clear();
         self.radar = ui::radar_page::RadarUi::default();
         self.models = None;
         self.models_loading = false;
@@ -1829,8 +1830,8 @@ impl App {
             }
             A::SetDir(dir) => {
                 let path = std::path::PathBuf::from(&dir);
-                if self.svc.busy() || self.svc.starting.is_some() {
-                    Some((i18n::t("服务操作进行中，请稍后修改目录").into(), theme::AMBER))
+                if self.svc.busy() || self.svc.starting.is_some() || self.svc.running || self.svc.api_ok || self.svc.has_child() {
+                    Some((i18n::t("请先停止当前服务，再修改部署目录").into(), theme::AMBER))
                 } else if !path.is_dir() {
                     Some((format!("目录不存在：{dir}"), theme::RED))
                 } else if !path.join("config.yaml").is_file() {
@@ -1838,10 +1839,18 @@ impl App {
                 } else {
                     match crate::kernel::store::settings::save_svc_dir(Some(dir.clone())) {
                         Ok(()) => {
+                            self.io = config_io::ConfigIo::new(path.clone());
                             self.svc.set_dir(path);
                             self.svc.dir_draft = dir;
+                            if self.svc.local {
+                                self.base_url = format!("http://127.0.0.1:{}", gwsrv::port_from_config(self.io.dir()));
+                                self.sui.url_draft = self.base_url.clone();
+                            }
                             self.svc.set_target(&self.base_url);
                             self.svc.rescan();
+                            let repaint = kernel::repaint::repaint_fn(|| {});
+                            (self.cmd_tx, self.snap_rx) = gateway::spawn_poller(repaint, self.base_url.clone(), self.poll_secs);
+                            self.invalidate();
                             Some((i18n::t("服务目录已更新，重启控制台仍生效").into(), theme::GREEN))
                         }
                         Err(e) => Some((format!("服务目录保存失败：{e}"), theme::RED)),

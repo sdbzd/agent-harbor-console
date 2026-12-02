@@ -227,15 +227,23 @@ pub fn stat_card(ui: &mut Ui, width: f32, label: &str, value: &str, sub: &str, c
 
 /// 页头：大标题 + 副标题 + 右侧操作区
 pub fn page_header(ui: &mut Ui, title: &str, subtitle: &str, right: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(RichText::new(title).size(24.0).strong());
-            ui.label(RichText::new(subtitle).small().color(TEXT_MUTED));
+    // Keep page actions visible when a long subtitle or DPI scaling reduces width.
+    if ui.available_width() < 760.0 {
+        ui.label(RichText::new(title).size(22.0).strong());
+        ui.label(RichText::new(subtitle).small().color(TEXT_MUTED));
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(right);
+    } else {
+        ui.horizontal(|ui| {
+            let title_width = (ui.available_width() * 0.64).max(240.0);
+            ui.allocate_ui_with_layout(Vec2::new(title_width, 42.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(title_width);
+                ui.label(RichText::new(title).size(22.0).strong());
+                ui.label(RichText::new(subtitle).small().color(TEXT_MUTED));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), right);
         });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            right(ui);
-        });
-    });
+    }
 }
 
 /// 小节标题 + 说明

@@ -1808,6 +1808,13 @@ impl eframe::App for App {
             &mut self.kui,
         );
 
+        if let Some(name) = self.kui.navigate_to_provider.take() {
+            self.kui.focus_provider(&name);
+            self.page = Page::Keys;
+            self.radar.data.force(&self.base_url, gateway::fetch_radar);
+            ctx.request_repaint();
+        }
+
         // 操作提示统一显示在状态栏（见上），不再弹浮动 toast。
     }
 

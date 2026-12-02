@@ -7,7 +7,7 @@ use crate::kernel::i18n;
 use crate::kernel::service::{Svc, SvcAction};
 use crate::theme::*;
 use crate::widgets::{
-    muted, outline_button, outline_button_enabled, primary_button_enabled, section_title,
+    muted, outline_button_enabled, primary_button_enabled, section_title,
 };
 use egui::{RichText, Ui};
 
@@ -23,47 +23,47 @@ impl Svc {
         );
         ui.add_space(8.0);
 
-        ui.horizontal(|ui| {
-            if self.running {
-                dot(ui, GREEN, 7.0);
-                ui.label(RichText::new(i18n::t("运行中")).size(12.5).strong());
-            } else if self.starting.is_some() {
-                dot(ui, AMBER, 7.0);
-                ui.label(RichText::new(i18n::t("启动中…")).size(12.5).strong());
-            } else {
-                dot(ui, GRAY, 7.0);
-                ui.label(RichText::new(i18n::t("已停止")).size(12.5).strong());
-            }
-            ui.add_space(14.0);
-            ui.label(
-                RichText::new(format!("127.0.0.1:{}", self.port))
-                    .size(11.5)
-                    .monospace()
-                    .color(TEXT_MUTED),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if outline_button(ui, i18n::t("重新检测")).clicked() {
-                    act = SvcAction::Rescan;
-                }
-                // 灰色不可点 = egui 自己的 disabled 观感，不另造样式
-                let can_stop = self.local && (self.running || self.starting.is_some());
-                if outline_button_enabled(ui, i18n::t("强制停止"), can_stop).clicked() {
-                    act = SvcAction::Stop;
-                }
-                let can_start =
-                    self.local && self.exe.is_some() && !self.running && self.starting.is_none();
-                let start_label = if self.running {
-                    i18n::t("运行中")
-                } else if self.starting.is_some() {
-                    i18n::t("启动中…")
-                } else {
-                    i18n::t("启动后端")
-                };
-                if primary_button_enabled(ui, start_label, can_start).clicked() {
-                    act = SvcAction::Start;
-                }
-            });
+        let (label, color) = if self.busy() {
+            (match self.operation.as_ref() {
+                Some(SvcAction::Stop) => i18n::t("停止中…"),
+                Some(SvcAction::Restart) => i18n::t("重启中…"),
+                _ => i18n::t("启动中…"),
+            }, AMBER)
+        } else if self.starting.is_some() {
+            (i18n::t("启动中…"), AMBER)
+        } else if self.api_ok {
+            (i18n::t("管理 API 正常"), GREEN)
+        } else if self.running {
+            (i18n::t("端口已监听，管理 API 未就绪"), AMBER)
+        } else if self.has_child() {
+            (i18n::t("进程存在，服务未就绪"), RED)
+        } else if !self.checked {
+            (i18n::t("检测中…"), TEXT_MUTED)
+        } else {
+            (i18n::t("未检测到监听服务"), GRAY)
+        };
+        ui.horizontal_wrapped(|ui| {
+            dot(ui, color, 6.0);
+            ui.label(RichText::new(label).size(12.5).strong().color(color));
+            ui.label(RichText::new(format!("127.0.0.1:{}", self.port))
+                .size(11.5).monospace().color(TEXT_MUTED));
+            if self.busy() || self.starting.is_some() { ui.spinner(); }
         });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            let can_stop = self.local && !self.busy() && self.exe.is_some()
+                && (self.running || self.api_ok || self.has_child() || self.starting.is_some());
+            let can_start = self.local && self.checked && self.exe.is_some() && !self.busy()
+                && !self.running && !self.api_ok && !self.has_child() && self.starting.is_none();
+            if primary_button_enabled(ui, i18n::t("启动后端"), can_start).clicked() { act = SvcAction::Start; }
+            if outline_button_enabled(ui, i18n::t("强制停止"), can_stop).clicked() { act = SvcAction::Stop; }
+            if outline_button_enabled(ui, i18n::t("重启后端"), can_stop).clicked() { act = SvcAction::Restart; }
+            if outline_button_enabled(ui, i18n::t("重新检测"), !self.busy()).clicked() { act = SvcAction::Rescan; }
+        });
+        if let Some(e) = &self.last_exit {
+            ui.label(RichText::new(e).small().color(RED));
+        }
+        muted(ui, i18n::t("停止和重启使用强制结束；外部启动的进程须匹配所选程序路径及监听端口。"));
         ui.add_space(6.0);
         if !self.local {
             ui.label(
@@ -91,7 +91,7 @@ impl Svc {
         if self.dir_draft.is_empty() {
             self.dir_draft = self.dir.display().to_string();
         }
-        let before = self.dir_draft.clone();
+        let current = self.dir.display().to_string();
         let mut apply = false;
         ui.horizontal(|ui| {
             ui.label(RichText::new(i18n::t("服务目录")).size(11.5).color(TEXT_MUTED));
@@ -101,11 +101,11 @@ impl Svc {
                     .font(egui::TextStyle::Monospace)
                     .desired_width(f32::INFINITY),
             );
-            if outline_button(ui, i18n::t("应用")).clicked() {
+            if outline_button_enabled(ui, i18n::t("应用"), !self.busy() && self.starting.is_none() && self.dir_draft.trim() != current).clicked() {
                 apply = true;
             }
         });
-        if apply && self.dir_draft != before {
+        if apply && self.dir_draft.trim() != current {
             act = SvcAction::SetDir(self.dir_draft.trim().to_string());
         }
         act

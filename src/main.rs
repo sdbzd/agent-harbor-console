@@ -1309,9 +1309,9 @@ impl eframe::App for App {
         // ── 分组导航：宽屏固定侧栏，窄屏仅保留顶部下拉，不挤压数据表 ──
         if show_sidebar {
             egui::Panel::left("workspace_navigation")
-                .exact_size(176.0)
+                .exact_size(188.0)
                 .frame(Frame::new()
-                    .fill(theme::CARD)
+                    .fill(theme::SIDEBAR)
                     .stroke(Stroke::new(1.0, theme::BORDER))
                     .inner_margin(Margin::symmetric(10, 10)))
                 .show_inside(ui, |ui| {
@@ -1321,7 +1321,7 @@ impl eframe::App for App {
                             ui.label(RichText::new(i18n::t(group)).size(11.0).color(theme::TEXT_MUTED));
                             ui.add_space(3.0);
                             for &p in *pages {
-                                if nav_item(ui, p.label(), self.page == p) { self.page = p; }
+                                if nav_item(ui, p, self.page == p) { self.page = p; }
                             }
                             ui.add_space(5.0);
                         }
@@ -1338,7 +1338,7 @@ impl eframe::App for App {
             return;
         }
         if !self.conn_ok {
-            let age = self.last_ok_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+            let age = self.last_ok_at.map(|t| t.elapsed().as_secs());
             keys_page::offline_banner(ui, self.conn_err.as_deref().unwrap_or(i18n::t("未知错误")), age);
         }
         let snap: Snapshot = self.snapshot.clone().unwrap_or_default();
@@ -1835,19 +1835,36 @@ fn navigation_groups() -> &'static [(&'static str, &'static [Page])] {
     ]
 }
 
-fn nav_item(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
-    let w = ui.available_width();
-    ui.add_sized(
-        [w, 30.0],
-        egui::Button::new(RichText::new(label).size(13.0).color(if active {
-            Color32::WHITE
-        } else {
-            theme::TEXT
-        }))
-        .fill(if active { theme::PRIMARY } else { Color32::TRANSPARENT })
-        .stroke(Stroke::NONE)
-        .corner_radius(egui::CornerRadius::same(6)),
-    ).clicked()
+fn nav_item(ui: &mut egui::Ui, page: Page, active: bool) -> bool {
+    use egui_phosphor::regular as ph;
+    let icon = match page {
+        Page::Dashboard => ph::HOUSE,
+        Page::Playground => ph::FLASK,
+        Page::Keys => ph::KEY,
+        Page::Models => ph::STACK,
+        Page::Radar => ph::RADAR,
+        Page::Routes => ph::GIT_BRANCH,
+        Page::Strategy => ph::SLIDERS_HORIZONTAL,
+        Page::Reliability => ph::SHIELD_CHECK,
+        Page::Logs => ph::LIST,
+        Page::Trace => ph::GRAPH,
+        Page::Analytics => ph::CHART_BAR,
+        Page::Metadata => ph::DATABASE,
+        Page::Settings => ph::GEAR,
+    };
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+    let fill = if active { theme::PRIMARY } else if response.hovered() || response.has_focus() {
+        Color32::from_rgb(0xD6, 0xE3, 0xF3)
+    } else { Color32::TRANSPARENT };
+    let text = if active { Color32::WHITE } else { theme::TEXT };
+    let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    p.rect_filled(rect, 6.0, fill);
+    p.text(rect.left_center() + egui::vec2(13.0, 0.0), egui::Align2::LEFT_CENTER,
+        icon, egui::FontId::proportional(16.0), text);
+    p.text(rect.left_center() + egui::vec2(39.0, 0.0), egui::Align2::LEFT_CENTER,
+        page.label(), egui::FontId::proportional(13.5), text);
+    response.clicked()
 }
 
 #[cfg(test)]

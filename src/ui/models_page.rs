@@ -235,10 +235,20 @@ pub fn show(
     }
 
     // ── 可见行 + 评分左连接 ──
+    // Build the score index once per render instead of scanning the ranking for every model.
+    let mut scores = std::collections::HashMap::new();
+    if let Some(strategy) = strategy {
+        for entry in &strategy.entries {
+            scores.entry((entry.provider.as_str(), entry.model.as_str())).or_insert(entry);
+        }
+    }
+    let query = mui.search.trim().to_lowercase();
     let mut rows: Vec<(&ModelView, Option<&StrategyEntryView>)> = models
         .iter()
-        .filter(|m| mui.matches(m) && mui.text_match(m))
-        .map(|m| (m, find_score(strategy, m)))
+        .filter(|m| mui.matches(m) && (query.is_empty()
+            || m.model.to_lowercase().contains(&query)
+            || m.provider.to_lowercase().contains(&query)))
+        .map(|m| (m, scores.get(&(m.provider.as_str(), m.model.as_str())).copied()))
         .collect();
 
     // ── 排序（稳定排序，同值保持原顺序）──
@@ -384,67 +394,26 @@ pub fn show(
         // 同一 provider 下每个模型行都会重复带一份该渠道的密钥数，
         // 606 个模型 × 3 把可用 key 会算出「3,037 把」这种荒谬值（实测就是这个数）。
         // 真实密钥数在「密钥」页，按 provider 去重后统计。
-        ui.columns(7, |c| {
-            let w = c[0].available_width();
-            stat_card(
-                &mut c[0],
-                w,
-                i18n::t("模型总数"),
-                &fmt_num(models.len() as u64),
-                i18n::t("条"),
-                TEXT,
-            );
-            stat_card(
-                &mut c[1],
-                w,
-                i18n::t("已启用"),
-                &fmt_num(n_enabled as u64),
-                i18n::t("条"),
-                BLUE,
-            );
-            stat_card(
-                &mut c[2],
-                w,
-                i18n::t("健康"),
-                &fmt_num(n_healthy as u64),
-                i18n::t("条"),
-                GREEN,
-            );
-            stat_card(
-                &mut c[3],
-                w,
-                i18n::t("待测"),
-                &fmt_num(n_untested as u64),
-                i18n::t("条"),
-                if n_untested > 0 { AMBER } else { TEXT_MUTED },
-            );
-            // 「降级」= 网关 `overall_status == partial`：该模型所属 provider 里
-            // 还有 key 不可用（限流 / 冷却 / 401 停用），但至少一个 key 可用。
-            // 401 的 key 用户明确「等后期更新 key」，所以这里只提示不阻断。
-            stat_card(
-                &mut c[4],
-                w,
-                i18n::t("降级"),
-                &fmt_num(n_flaky as u64),
-                i18n::t("条"),
-                if n_flaky > 0 { AMBER } else { TEXT_MUTED },
-            );
-            stat_card(
-                &mut c[5],
-                w,
-                i18n::t("异常"),
-                &fmt_num(n_abnormal as u64),
-                i18n::t("条"),
-                if n_abnormal > 0 { RED } else { TEXT_MUTED },
-            );
-            stat_card(
-                &mut c[6],
-                w,
-                i18n::t("错误总数"),
-                &fmt_num(n_err),
-                i18n::t("次"),
-                if n_err > 0 { RED } else { TEXT_MUTED },
-            );
+        // Keep the management table above the fold: a compact, wrapping summary.
+        let stats = [
+            (i18n::t("模型总数"), models.len() as u64, TEXT),
+            (i18n::t("已启用"), n_enabled as u64, BLUE),
+            (i18n::t("健康"), n_healthy as u64, GREEN),
+            (i18n::t("待测"), n_untested as u64, if n_untested > 0 { AMBER } else { TEXT_MUTED }),
+            (i18n::t("降级"), n_flaky as u64, if n_flaky > 0 { AMBER } else { TEXT_MUTED }),
+            (i18n::t("异常"), n_abnormal as u64, if n_abnormal > 0 { RED } else { TEXT_MUTED }),
+            (i18n::t("错误总数"), n_err, if n_err > 0 { RED } else { TEXT_MUTED }),
+        ];
+        card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                for (label, value, color) in stats {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(label).small().color(TEXT_MUTED));
+                        ui.label(RichText::new(fmt_num(value)).size(16.0).strong().color(color));
+                    });
+                }
+            });
         });
         ui.add_space(12.0);
 

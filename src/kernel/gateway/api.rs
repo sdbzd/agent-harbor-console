@@ -11,17 +11,24 @@ use super::parse::{
     s, i, strs, u,
 };
 
+/// Explicit connection test: check the authenticated status and, if needed,
+/// separately report whether the public heartbeat responds.
 pub fn fetch(base: &str) -> Snapshot {
-    let started = std::time::Instant::now();
-    let mut snapshot = fetch_status(base);
-    snapshot.status_ms = started.elapsed().as_millis() as u64;
-    if snapshot.ok {
-        snapshot.live = Some(true);
-    } else {
+    let mut snapshot = fetch_admin_snapshot(base);
+    if !snapshot.ok {
         let (live, detail) = probe_live(base);
         snapshot.live = live;
         snapshot.live_error = detail;
     }
+    snapshot
+}
+
+/// Frequent polling is independent of the heartbeat worker.
+pub fn fetch_admin_snapshot(base: &str) -> Snapshot {
+    let started = std::time::Instant::now();
+    let mut snapshot = fetch_status(base);
+    snapshot.status_ms = started.elapsed().as_millis() as u64;
+    if snapshot.ok { snapshot.live = Some(true); }
     snapshot
 }
 

@@ -117,6 +117,7 @@ impl Page {
 struct App {
     page: Page,
     titled: Option<Page>,
+    nav_collapsed: bool,
     snap_rx: Receiver<Snapshot>,
     cmd_tx: Sender<Cmd>,
     act_tx: Sender<Result<String, String>>,
@@ -305,6 +306,7 @@ impl App {
         Self {
             page: start_page,
             titled: None,
+            nav_collapsed: false,
             snap_rx,
             cmd_tx,
             act_tx,
@@ -1037,12 +1039,14 @@ impl eframe::App for App {
         if self.titled != Some(self.page) {
             self.titled = Some(self.page);
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-                "FAG Console — {}",
+                "Agent Harbor Console — {}",
                 self.page.label()
             )));
         }
 
         // ── 顶栏 ──
+        let narrow = ui.available_width() < 1080.0;
+        let show_sidebar = !narrow && !self.nav_collapsed;
         egui::Panel::top("navbar")
             .exact_size(46.0)
             .frame(
@@ -1053,27 +1057,29 @@ impl eframe::App for App {
             )
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
-                    theme::dot(ui, theme::PRIMARY, 4.0);
-                    ui.label(RichText::new("FAG Console").size(14.5).strong());
-                    ui.add_space(10.0);
-                    for p in [
-                        Page::Dashboard,
-                        Page::Models,
-                        Page::Routes,
-                        Page::Keys,
-                        Page::Radar,
-                        Page::Reliability,
-                        Page::Metadata,
-                        Page::Analytics,
-                        Page::Logs,
-                        Page::Playground,
-                        Page::Strategy,
-                        Page::Trace,
-                        Page::Settings,
-                    ] {
-                        if nav_item(ui, p.label(), self.page == p) {
-                            self.page = p;
+                    if !narrow {
+                        if ui.button(if self.nav_collapsed { "»" } else { "«" })
+                            .on_hover_text(i18n::t("切换侧栏")).clicked() {
+                            self.nav_collapsed = !self.nav_collapsed;
                         }
+                    }
+                    ui.label(RichText::new("Agent Harbor").size(15.0).strong());
+                    ui.add_space(8.0);
+                    if !show_sidebar {
+                        egui::ComboBox::from_id_salt("compact_navigation")
+                            .selected_text(self.page.label())
+                            .width(140.0)
+                            .show_ui(ui, |ui| {
+                                for (group, pages) in navigation_groups() {
+                                    ui.label(RichText::new(i18n::t(group)).small().color(theme::TEXT_MUTED));
+                                    for &p in *pages {
+                                        ui.selectable_value(&mut self.page, p, p.label());
+                                    }
+                                    ui.separator();
+                                }
+                            });
+                    } else {
+                        ui.label(RichText::new(self.page.label()).color(theme::TEXT_MUTED));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // 语言切换：按钮上写的是「另一种语言」，点一下立即切换并落盘。
@@ -1228,6 +1234,29 @@ impl eframe::App for App {
                     });
                 });
             });
+
+        // ── 分组导航：宽屏固定侧栏，窄屏仅保留顶部下拉，不挤压数据表 ──
+        if show_sidebar {
+            egui::Panel::left("workspace_navigation")
+                .exact_size(176.0)
+                .frame(Frame::new()
+                    .fill(theme::CARD)
+                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .inner_margin(Margin::symmetric(10, 10)))
+                .show_inside(ui, |ui| {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        for (group, pages) in navigation_groups() {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(i18n::t(group)).size(11.0).color(theme::TEXT_MUTED));
+                            ui.add_space(3.0);
+                            for &p in *pages {
+                                if nav_item(ui, p.label(), self.page == p) { self.page = p; }
+                            }
+                            ui.add_space(5.0);
+                        }
+                    });
+                });
+        }
 
         // ── 主区 ──
         // 路由页读写的是 config.yaml / keys.yaml，网关没起来也能显示并正常工作，
@@ -1664,27 +1693,45 @@ impl eframe::App for App {
 }
 
 /// 顶部导航项：激活项黑字 + 2px 下划线；返回是否被点击
+fn navigation_groups() -> &'static [(&'static str, &'static [Page])] {
+    &[
+        ("工作台", &[Page::Dashboard, Page::Playground]),
+        ("资源管理", &[Page::Keys, Page::Models, Page::Radar]),
+        ("路由调度", &[Page::Routes, Page::Strategy]),
+        ("运行诊断", &[Page::Reliability, Page::Logs, Page::Trace]),
+        ("数据分析", &[Page::Analytics, Page::Metadata]),
+        ("系统", &[Page::Settings]),
+    ]
+}
+
 fn nav_item(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
-    let resp = ui.add(
-        egui::Button::new(RichText::new(label).size(13.5).color(if active {
-            theme::TEXT
+    let w = ui.available_width();
+    ui.add_sized(
+        [w, 30.0],
+        egui::Button::new(RichText::new(label).size(13.0).color(if active {
+            Color32::WHITE
         } else {
-            theme::TEXT_MUTED
+            theme::TEXT
         }))
-        .fill(Color32::TRANSPARENT)
-        .stroke(Stroke::NONE),
-    );
-    if active {
-        let r = resp.rect;
-        ui.painter().line_segment(
-            [
-                egui::pos2(r.left() + 2.0, r.bottom() + 1.0),
-                egui::pos2(r.right() - 2.0, r.bottom() + 1.0),
-            ],
-            Stroke::new(2.0_f32, theme::TEXT),
-        );
+        .fill(if active { theme::PRIMARY } else { Color32::TRANSPARENT })
+        .stroke(Stroke::NONE)
+        .corner_radius(egui::CornerRadius::same(6)),
+    ).clicked()
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+    #[test]
+    fn all_pages_are_reachable_exactly_once() {
+        let all = [Page::Dashboard, Page::Models, Page::Routes, Page::Keys,
+            Page::Radar, Page::Reliability, Page::Metadata, Page::Analytics,
+            Page::Logs, Page::Playground, Page::Strategy, Page::Trace, Page::Settings];
+        for p in all {
+            assert_eq!(navigation_groups().iter().flat_map(|(_, pages)| pages.iter())
+                .filter(|&&candidate| candidate == p).count(), 1);
+        }
     }
-    resp.clicked()
 }
 
 impl App {
@@ -1801,7 +1848,7 @@ fn main() -> Result<(), eframe::Error> {
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("FAG Console")
+            .with_title("Agent Harbor Console")
             .with_inner_size([1280.0, 840.0])
             .with_min_inner_size([860.0, 560.0]),
         ..Default::default()

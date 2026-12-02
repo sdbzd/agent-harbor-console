@@ -22,7 +22,7 @@ pub fn spawn_poller(
         loop {
             let snap = fetch(&base);
             // Record transitions, not request content, URLs, API keys or response bodies.
-            let state = (snap.ok, snap.live, snap.status_http);
+            let state = (snap.ok, snap.live, snap.status_http, error_class(snap.error.as_deref(), snap.status_http), error_class(snap.live_error.as_deref(), None));
             if previous != Some(state) {
                 log_connection(&snap);
                 previous = Some(state);
@@ -66,12 +66,29 @@ fn log_connection(s: &Snapshot) {
     let Ok(_guard) = LOCK.lock() else { return; };
     let path = crate::kernel::store::settings::path().with_file_name("console-connection.log");
     if std::fs::metadata(&path).is_ok_and(|m| m.len() >= 256 * 1024) {
-        let _ = std::fs::rename(&path, path.with_extension("log.old"));
+        let backup = path.with_extension("log.old");
+        if backup.exists() { let _ = std::fs::remove_file(&backup); }
+        if std::fs::rename(&path, &backup).is_err() { return; }
     }
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "{} admin_ok={} liveness={:?} http={:?} status_ms={}",
-            chrono::Local::now().to_rfc3339(), s.ok, s.live, s.status_http, s.status_ms);
+        // Log fixed categories only; raw HTTP errors can contain sensitive URL data.
+        let class = error_class(s.error.as_deref(), s.status_http);
+        let live_class = error_class(s.live_error.as_deref(), None);
+        let _ = writeln!(file, "{} admin_ok={} liveness={:?} http={:?} status_ms={} admin_error={} heartbeat_error={}",
+            chrono::Local::now().to_rfc3339(), s.ok, s.live, s.status_http, s.status_ms, class, live_class);
     }
+}
+
+fn error_class(err: Option<&str>, http: Option<u16>) -> &'static str {
+    if let Some(code) = http {
+        return match code { 401 | 403 => "auth", 429 => "rate_limited", 500..=599 => "server_http", _ => "other_http" };
+    }
+    let Some(err) = err else { return "none" };
+    let e = err.to_ascii_lowercase();
+    if e.contains("timeout") || e.contains("timed out") || e.contains("超时") { "timeout" }
+    else if e.contains("refused") || e.contains("10061") || e.contains("拒绝") { "connection_refused" }
+    else if e.contains("invalid") || e.contains("unexpected") || e.contains("解析失败") { "invalid_response" }
+    else { "other" }
 }
 
 // ── 用量 ─────────────────────────────────────────────────────────────

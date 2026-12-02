@@ -73,7 +73,7 @@ enum Page {
 impl Page {
     /// 内容来自配置文件（而非网关 API）的页面 —— 离线也能用
     fn file_backed(self) -> bool {
-        matches!(self, Page::Routes | Page::Settings)
+        matches!(self, Page::Routes | Page::Settings | Page::Keys)
     }
 
     fn label(self) -> &'static str {
@@ -866,8 +866,9 @@ impl eframe::App for App {
         }
         while let Ok(m) = self.picker_rx.try_recv() {
             match m {
-                keys_page::PickerMsg::Rows(r) => {
+                keys_page::PickerMsg::Rows(request_id, r) => {
                     if let Some(pk) = &mut self.kui.picker {
+                        if pk.request_id != request_id { continue; }
                         pk.loading = false;
                         match r {
                             Ok(v) => {
@@ -902,12 +903,14 @@ impl eframe::App for App {
                     }
                 }
                 keys_page::PickerMsg::Applied(r) => {
+                    self.kui.picker_applying = false;
                     match r {
                         Ok(s) => self.toast = Some((s, theme::GREEN, Instant::now())),
                         Err(e) => self.toast = Some((e, theme::RED, Instant::now())),
                     }
-                    // 模型放行状态变了：模型页与启用集合强制重拉
-                    self.models = None;
+                    // Discard any catalog fetched before the batch mutation completed.
+                    (self.models_tx, self.models_rx) = std::sync::mpsc::channel();
+                    self.models_loading = false;
                     self.spawn_models();
                     let base = self.base_url.clone();
                     self.en.force(&base, gateway::fetch_enabled_models);
@@ -1342,7 +1345,41 @@ impl eframe::App for App {
 
         match self.page {
             Page::Radar => {
-                if ui::radar_page::show(ui, &mut self.radar) { self.radar.refresh(&self.base_url); }
+                use ui::radar_page::RadarAction as R;
+                let busy = self.kui.picker.is_some() || self.kui.picker_applying || self.model_op_busy
+                    || self.kui.adding.is_some() || self.kui.add_provider.is_some();
+                match ui::radar_page::show(ui, &mut self.radar, self.conn_ok, busy) {
+                    R::None => {}
+                    R::Refresh => self.radar.refresh(&self.base_url),
+                    R::Draft { id, adapter } => {
+                        self.kui.reload();
+                        self.kui.add_provider = Some(keys_page::AddProvider::radar_draft(&id, &adapter));
+                    }
+                    R::AddKey(name) => {
+                        self.kui.reload();
+                        if self.kui.prov_enabled.contains_key(&name) {
+                            self.kui.focus_provider(&name);
+                            self.kui.adding = Some(keys_page::AddKey { provider: name, key: String::new(), tier_paid: false });
+                            self.page = Page::Keys;
+                        } else {
+                            self.toast = Some((i18n::t("渠道尚未出现在本地配置，请核对部署目录").into(), theme::RED, Instant::now()));
+                        }
+                    }
+                    R::ManageKeys(name) => {
+                        self.kui.focus_provider(&name);
+                        self.page = Page::Keys;
+                    }
+                    R::DiscoverModels(name) => {
+                        keys_page::open_picker(&mut self.kui, &self.base_url, &name, &self.picker_tx);
+                    }
+                    R::ManageModels(name) => {
+                        self.mui.provider = Some(name.clone());
+                        self.mui.search = name;
+                        self.mui.filter = 0;
+                        self.page = Page::Models;
+                        self.spawn_models();
+                    }
+                }
             }
             Page::Dashboard => {
                 // RTK 统计只在进页第一次拉（计数累计慢变，随快照轮询刷新足够）
@@ -1392,7 +1429,7 @@ impl eframe::App for App {
                     &exclude,
                     self.strategy.as_ref(),
                     self.models_loading,
-                    self.model_op_busy,
+                    self.model_op_busy || self.kui.picker_applying,
                     self.models_err.as_deref(),
                     &cfg_dir,
                     &mut self.mui,
@@ -1405,7 +1442,7 @@ impl eframe::App for App {
                         self.en.force(&base, gateway::fetch_enabled_models);
                     }
                     models_page::ModelsAction::Toggle(p, m, desired) => {
-                        if !self.model_op_busy && !self.models_loading {
+                        if !self.model_op_busy && !self.kui.picker_applying && !self.models_loading {
                             self.model_op_busy = true;
                             let tx = self.model_op_tx.clone();
                             let base = self.base_url.clone();

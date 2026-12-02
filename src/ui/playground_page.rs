@@ -26,15 +26,15 @@ use crate::playground_store::{self, Conversation, Msg, Role};
 use crate::theme::*;
 use crate::widgets::*;
 
-const RAIL_W: f32 = 214.0;
-const SIDE_W: f32 = 252.0;
+const RAIL_W: f32 = 184.0;
+const SIDE_W: f32 = 236.0;
 const GAP: f32 = 12.0;
 
 const BG_OK: Color32 = Color32::from_rgb(0xEC, 0xF8, 0xF0);
 const BG_WARN: Color32 = Color32::from_rgb(0xFD, 0xF3, 0xE3);
 const BG_ERR: Color32 = Color32::from_rgb(0xFD, 0xEC, 0xEC);
-const BUBBLE: Color32 = Color32::from_rgb(0xFA, 0xFA, 0xFA);
-const BUBBLE_LINE: Color32 = Color32::from_rgb(0xEC, 0xEC, 0xEC);
+const BUBBLE: Color32 = Color32::from_rgb(0xF0, 0xF5, 0xFC);
+const BUBBLE_LINE: Color32 = Color32::from_rgb(0xD9, 0xE5, 0xF3);
 
 // ── 流式状态 ────────────────────────────────────────────────────────
 
@@ -176,7 +176,7 @@ pub fn show(ui: &mut Ui, models: &[ModelView], pui: &mut PlaygroundUi, base: &st
         ui.horizontal_top(|ui| {
             rail(ui, pui, body_h);
             ui.add_space(GAP);
-            let center_w = (ui.available_width() - SIDE_W - GAP).max(260.0);
+            let center_w = (ui.available_width() - SIDE_W - GAP - ui.spacing().item_spacing.x * 2.0).max(220.0);
             chat_column(ui, pui, &ctx, base, center_w, body_h);
             ui.add_space(GAP);
             side_column(ui, pui, models, body_h);
@@ -461,7 +461,7 @@ fn chat_column(
                         Some(c) => (c.provider.clone(), c.model.clone(), c.title.clone()),
                         None => (String::new(), String::new(), String::new()),
                     };
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         badge_color(ui, i18n::t("当前"), SECONDARY, TEXT_MUTED);
                         if provider.is_empty() {
                             ui.label(

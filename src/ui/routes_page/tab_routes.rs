@@ -70,17 +70,18 @@ pub(super) fn tab_routes(
                 });
             });
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                kv(ui, i18n::t("前缀"), &r.route_prefix);
-                ui.add_space(16.0);
-                kv(ui, i18n::t("对话"), &r.chat_route);
-                ui.add_space(16.0);
-                kv(ui, i18n::t("模型列表"), &r.models_route);
+            ui.columns(3, |cols| {
+                for (i, (label, endpoint)) in [(i18n::t("前缀"), &r.route_prefix), (i18n::t("对话"), &r.chat_route), (i18n::t("模型列表"), &r.models_route)].into_iter().enumerate() {
+                    let ui = &mut cols[i];
+                    muted(ui, label);
+                    ui.add(egui::Label::new(RichText::new(endpoint).monospace().color(TEXT)).truncate())
+                        .on_hover_text(endpoint);
+                }
             });
             ui.add_space(8.0);
             divider(ui);
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(i18n::t("供应商")).size(11.5).color(TEXT_MUTED));
                 ui.add_space(6.0);
                 if r.providers.is_empty() {
@@ -94,7 +95,7 @@ pub(super) fn tab_routes(
             });
             if !r.agents.is_empty() {
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Agent").size(11.5).color(TEXT_MUTED));
                     ui.add_space(6.0);
                     for a in &r.agents {

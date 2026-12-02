@@ -71,6 +71,12 @@ pub struct ProviderView {
 pub struct Snapshot {
     pub ok: bool,
     pub error: Option<String>,
+    /// Independent lightweight liveness check on a failed management snapshot.
+    /// None means unavailable/unsupported, not a proven outage.
+    pub live: Option<bool>,
+    pub status_http: Option<u16>,
+    pub status_ms: u64,
+    pub live_error: Option<String>,
     pub version: String,
     pub uptime_seconds: u64,
     pub total_requests: u64,
@@ -113,7 +119,6 @@ impl Snapshot {
 #[derive(Debug)]
 pub enum Cmd {
     Refresh,
-    SetUrl(String),
     SetPoll(u64),
 }
 

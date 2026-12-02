@@ -144,11 +144,12 @@ fn tab_usage(ui: &mut Ui, usage: Option<&UsageView>) {
             return;
         }
         let rows: Vec<&_> = days.iter().rev().collect();
-        data_table(ui, "ana_daily", &[Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::remainder()], 420.0)
+        let w = ui.available_width();
+        data_table(ui, "ana_daily", &[Column::initial(w * 0.20), Column::initial(w * 0.17), Column::initial(w * 0.17), Column::initial(w * 0.17), Column::remainder()], 420.0)
             .header(30.0, |mut h| {
                 for t in [i18n::t("日期"), i18n::t("请求"), i18n::t("成功"), i18n::t("错误"), "token"] {
                     h.col(|ui| {
-                        ui.label(RichText::new(t).size(11.5).color(TEXT_MUTED));
+                        ui.label(RichText::new(t).size(12.0).strong().color(TEXT));
                     });
                 }
             })
@@ -271,7 +272,7 @@ fn tab_tasks(ui: &mut Ui, tasks: Option<&Vec<TaskView>>, aui: &mut AnalyticsUi) 
                 i18n::t("最近"),
             ] {
                 h.col(|ui| {
-                    ui.label(RichText::new(t).size(11.5).color(TEXT_MUTED));
+                    ui.label(RichText::new(t).size(12.0).strong().color(TEXT));
                 });
             }
         })
@@ -399,7 +400,7 @@ fn tab_models(ui: &mut Ui, analytics: Option<&AnalyticsView>) {
             .header(28.0, |mut h| {
                 for t in [i18n::t("模型"), i18n::t("错误次数")] {
                     h.col(|ui| {
-                        ui.label(RichText::new(t).size(11.5).color(TEXT_MUTED));
+                        ui.label(RichText::new(t).size(12.0).strong().color(TEXT));
                     });
                 }
             })

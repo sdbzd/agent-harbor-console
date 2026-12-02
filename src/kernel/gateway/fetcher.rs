@@ -5,40 +5,121 @@ use serde_json::Value;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use super::api::fetch;
+use super::api::{fetch_admin_snapshot, probe_live};
 use super::dto::*;
+
+/// Heartbeats report HTTP responsiveness only, never management authorization.
+#[derive(Debug)]
+pub struct Heartbeat {
+    pub live: Option<bool>,
+    pub error: Option<String>,
+    pub elapsed_ms: u64,
+    pub started: Instant,
+}
 
 pub fn spawn_poller(
     repaint: Repaint,
     base: String,
     poll_secs: u64,
-) -> (mpsc::Sender<Cmd>, mpsc::Receiver<Snapshot>) {
+) -> (mpsc::Sender<Cmd>, mpsc::Receiver<Snapshot>, mpsc::Receiver<Heartbeat>) {
     let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
     let (tx, rx) = mpsc::channel::<Snapshot>();
+    let (heartbeat_tx, heartbeat_rx) = mpsc::channel::<Heartbeat>();
+    // Session owns both workers. Closing its receivers stops the old workers
+    // after their bounded requests. Address changes always create a new session.
+    let heartbeat_base = base.clone();
+    let heartbeat_repaint = repaint.clone();
     std::thread::spawn(move || {
-        let mut base = base;
-        let mut poll = poll_secs.max(1);
+        let mut previous = None;
         loop {
-            let snap = fetch(&base);
-            let alive = tx.send(snap).is_ok();
-            repaint();
-            if !alive {
-                break;
+            let started = Instant::now();
+            let (live, error) = probe_live(&heartbeat_base);
+            let state = (live, error_class(error.as_deref(), None));
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            if previous != Some(state) {
+                write_connection_log(&format!("heartbeat={live:?} heartbeat_ms={elapsed_ms} heartbeat_error={}", state.1));
+                previous = Some(state);
             }
-            match cmd_rx.recv_timeout(Duration::from_secs(poll)) {
-                Ok(Cmd::SetUrl(u)) => {
-                    base = u;
-                }
-                Ok(Cmd::SetPoll(p)) => {
-                    poll = p.max(1);
-                }
-                Ok(Cmd::Refresh) => {} // 立即进入下一轮 fetch
+            if heartbeat_tx.send(Heartbeat { live, error, elapsed_ms, started }).is_err() { break; }
+            heartbeat_repaint();
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
+    std::thread::spawn(move || {
+        let mut poll = poll_secs.max(1);
+        let mut previous = None;
+        let mut failures = 0u32;
+        let mut last_log = None::<Instant>;
+        loop {
+            let snap = fetch_admin_snapshot(&base);
+            let state = (snap.ok, snap.status_http, error_class(snap.error.as_deref(), snap.status_http));
+            let periodic = last_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+            if previous != Some(state) || (periodic && (!snap.ok || snap.status_ms >= 1000)) {
+                log_connection(&snap);
+                previous = Some(state);
+                last_log = Some(Instant::now());
+            }
+            failures = if snap.ok { 0 } else { failures.saturating_add(1) };
+            if tx.send(snap).is_err() { break; }
+            repaint();
+            // Fast first retry, then bounded backoff; do not wait a large
+            // configured dashboard interval to recover from an outage.
+            let delay = if failures == 0 { poll } else { retry_delay(failures) };
+            match cmd_rx.recv_timeout(Duration::from_secs(delay)) {
+                Ok(Cmd::SetPoll(p)) => poll = p.max(1),
+                Ok(Cmd::Refresh) => {}
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
+            loop {
+                match cmd_rx.try_recv() {
+                    Ok(Cmd::SetPoll(p)) => poll = p.max(1),
+                    Ok(Cmd::Refresh) => {}
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => return,
+                }
+            }
         }
     });
-    (cmd_tx, rx)
+    (cmd_tx, rx, heartbeat_rx)
+}
+
+fn retry_delay(failures: u32) -> u64 {
+    match failures { 0 | 1 => 1, 2 => 2, 3 => 4, _ => 8 }
+}
+
+/// Small bounded local diagnostic file alongside settings.json.
+fn log_connection(s: &Snapshot) {
+    // Fixed error categories only: never persist raw URLs, tokens or bodies.
+    write_connection_log(&format!("admin_ok={} http={:?} status_ms={} admin_error={}",
+        s.ok, s.status_http, s.status_ms, error_class(s.error.as_deref(), s.status_http)));
+}
+
+fn write_connection_log(message: &str) {
+    use std::io::Write;
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_guard) = LOCK.lock() else { return; };
+    let path = crate::kernel::store::settings::path().with_file_name("console-connection.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() >= 256 * 1024) {
+        let backup = path.with_extension("log.old");
+        if backup.exists() { let _ = std::fs::remove_file(&backup); }
+        if std::fs::rename(&path, &backup).is_err() { return; }
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{} {}", chrono::Local::now().to_rfc3339(), message);
+    }
+}
+
+fn error_class(err: Option<&str>, http: Option<u16>) -> &'static str {
+    if let Some(code) = http {
+        return match code { 401 | 403 => "auth", 429 => "rate_limited", 500..=599 => "server_http", _ => "other_http" };
+    }
+    let Some(err) = err else { return "none" };
+    let e = err.to_ascii_lowercase();
+    if e.contains("timeout") || e.contains("timed out") || e.contains("超时") { "timeout" }
+    else if e.contains("refused") || e.contains("10061") || e.contains("拒绝") { "connection_refused" }
+    else if e.contains("invalid") || e.contains("unexpected") || e.contains("解析失败") { "invalid_response" }
+    else { "other" }
 }
 
 // ── 用量 ─────────────────────────────────────────────────────────────
@@ -160,6 +241,10 @@ impl<T: Send + 'static> Fetcher<T> {
         true
     }
 
+    /// Allow the next visible page to refresh immediately after reconnection,
+    /// without throwing away the last good data or duplicating active workers.
+    pub fn retry_now(&mut self) { self.last_finished = None; }
+
     pub fn clear(&mut self) {
         // Disconnect in-flight senders rather than just resetting the visible fields.
         *self = Self::default();
@@ -171,6 +256,15 @@ mod tests {
     use super::*;
 
     fn sample(_: &str) -> Result<u32, String> { Ok(7) }
+
+    #[test]
+    fn recovery_backoff_is_bounded_and_first_retry_is_quick() {
+        assert_eq!(retry_delay(1), 1);
+        assert_eq!(retry_delay(2), 2);
+        assert_eq!(retry_delay(3), 4);
+        assert_eq!(retry_delay(u32::MAX), 8);
+    }
+
 
     #[test]
     fn old_generation_cannot_overwrite_new_target() {

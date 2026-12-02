@@ -414,13 +414,13 @@ pub fn show(
             (i18n::t("异常"), n_abnormal as u64, if n_abnormal > 0 { RED } else { TEXT_MUTED }),
             (i18n::t("错误总数"), n_err, if n_err > 0 { RED } else { TEXT_MUTED }),
         ];
-        card(ui, |ui| {
+        crate::widgets::section_card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.0;
                 for (label, value, color) in stats {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(label).small().color(TEXT_MUTED));
-                        ui.label(RichText::new(fmt_num(value)).size(16.0).strong().color(color));
+                        ui.label(RichText::new(fmt_num(value)).size(19.0).strong().color(color));
                     });
                 }
             });
@@ -538,9 +538,10 @@ pub fn show(
             i18n::tf("已停用 {}", &[&fc[4]]),
         ];
         let refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
-        ui.horizontal(|ui| {
+        crate::widgets::section_card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add_sized(
-                [240.0, 26.0],
+                [240.0, 30.0],
                 egui::TextEdit::singleline(&mut mui.search).hint_text(i18n::t("筛选模型名或提供方…")),
             );
             ui.add_space(6.0);
@@ -560,6 +561,7 @@ pub fn show(
                     &i18n::tf("{} 个提供方 · 显示 {} / {} 条", &[&n_prov, &rows.len(), &models.len()]),
                 );
             });
+        });
         });
         ui.add_space(8.0);
 

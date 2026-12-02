@@ -3,13 +3,14 @@ use egui::{Color32, CornerRadius, FontDefinitions, FontFamily, Stroke, TextStyle
 use std::sync::Arc;
 
 // freellmapi 调色板（oklch → 近似 sRGB）：近纯灰阶 + 语义彩点
-pub const BG: Color32 = Color32::from_rgb(0xF6, 0xF8, 0xFB);
+pub const BG: Color32 = Color32::from_rgb(0xF1, 0xF5, 0xFA);
+pub const SIDEBAR: Color32 = Color32::from_rgb(0xE7, 0xEE, 0xF7);
 pub const CARD: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
-pub const SECONDARY: Color32 = Color32::from_rgb(0xF5, 0xF5, 0xF5);
+pub const SECONDARY: Color32 = Color32::from_rgb(0xEB, 0xF0, 0xF7);
 pub const BORDER: Color32 = Color32::from_rgb(0xDF, 0xE5, 0xEC);
-pub const TEXT: Color32 = Color32::from_rgb(0x26, 0x26, 0x26);
+pub const TEXT: Color32 = Color32::from_rgb(0x14, 0x24, 0x38);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x61, 0x6D, 0x7D);
-pub const PRIMARY: Color32 = Color32::from_rgb(0x24, 0x40, 0x63);
+pub const PRIMARY: Color32 = Color32::from_rgb(0x07, 0x5D, 0xB5);
 pub const GREEN: Color32 = Color32::from_rgb(0x16, 0xA3, 0x4A);
 pub const AMBER: Color32 = Color32::from_rgb(0xD9, 0x77, 0x06);
 pub const RED: Color32 = Color32::from_rgb(0xDC, 0x26, 0x26);
@@ -65,18 +66,28 @@ pub fn apply_light(ctx: &egui::Context) {
             ),
         ]
         .into();
+        style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+        style.spacing.button_padding = Vec2::new(9.0, 4.0);
+        style.spacing.interact_size.y = 26.0;
         let v = &mut style.visuals;
+        v.override_text_color = Some(TEXT);
+        v.faint_bg_color = Color32::from_rgb(0xF4, 0xF7, 0xFB);
+        v.hyperlink_color = PRIMARY;
         v.panel_fill = BG;
         v.window_fill = CARD;
         v.extreme_bg_color = CARD; // 输入框白底（描边来自 widget.bg_stroke）
         let border = Stroke::new(1.0_f32, BORDER);
         v.widgets.noninteractive.bg_stroke = border;
         v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
+        v.widgets.inactive.bg_fill = CARD;
+        v.widgets.inactive.weak_bg_fill = CARD;
         v.widgets.inactive.bg_stroke = border;
         v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0xC9, 0xC9, 0xC9));
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x9B, 0xB8, 0xD5));
         v.widgets.hovered.bg_fill = SECONDARY;
-        v.widgets.active.bg_fill = Color32::from_rgb(0xE8, 0xE8, 0xE8);
+        v.widgets.hovered.weak_bg_fill = SECONDARY;
+        v.widgets.active.bg_fill = Color32::from_rgb(0xD5, 0xE5, 0xF6);
+        v.widgets.active.weak_bg_fill = v.widgets.active.bg_fill;
         v.selection.bg_fill = PRIMARY;
         v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
         v.window_corner_radius = CornerRadius::same(10);

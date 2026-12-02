@@ -128,10 +128,14 @@ fn tab_models(ui: &mut Ui, meta: Option<&Vec<MetaModelView>>, mui: &mut MetaUi) 
             muted(ui, i18n::t("暂无元数据"));
             return;
         }
+        let w = ui.available_width();
         data_table(
             ui,
             "meta_models",
-            &[Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::remainder()],
+            &[Column::initial(w * 0.25), Column::initial(w * 0.10),
+              Column::initial(w * 0.075), Column::initial(w * 0.075),
+              Column::initial(w * 0.085), Column::initial(w * 0.085),
+              Column::initial(w * 0.13), Column::remainder()],
             460.0,
         )
         .header(30.0, |mut h| {
@@ -146,7 +150,7 @@ fn tab_models(ui: &mut Ui, meta: Option<&Vec<MetaModelView>>, mui: &mut MetaUi) 
                 i18n::t("更新"),
             ] {
                 h.col(|ui| {
-                    ui.label(RichText::new(t).size(11.5).color(TEXT_MUTED));
+                    ui.label(RichText::new(t).size(12.0).strong().color(TEXT));
                 });
             }
         })
@@ -159,10 +163,10 @@ fn tab_models(ui: &mut Ui, meta: Option<&Vec<MetaModelView>>, mui: &mut MetaUi) 
                     } else {
                         &m.display_name
                     };
-                    ui.add(Label::new(RichText::new(name).size(12.0)).truncate());
+                    ui.add(Label::new(RichText::new(name).size(12.0)).truncate()).on_hover_text(&m.model_id);
                 });
                 row.col(|ui| {
-                    ui.add(Label::new(RichText::new(&m.provider).size(11.5)).truncate());
+                    ui.add(Label::new(RichText::new(&m.provider).size(11.5)).truncate()).on_hover_text(&m.provider);
                 });
                 row.col(|ui| muted(ui, &fmt_tokens(m.context_window)));
                 row.col(|ui| muted(ui, &fmt_tokens(m.max_completion_tokens)));
@@ -252,7 +256,7 @@ fn tab_sync(ui: &mut Ui, sync: Option<&Vec<SyncView>>) {
             .header(30.0, |mut h| {
                 for t in [i18n::t("来源"), i18n::t("发现"), i18n::t("更新"), i18n::t("最近同步"), i18n::t("错误")] {
                     h.col(|ui| {
-                        ui.label(RichText::new(t).size(11.5).color(TEXT_MUTED));
+                        ui.label(RichText::new(t).size(12.0).strong().color(TEXT));
                     });
                 }
             })

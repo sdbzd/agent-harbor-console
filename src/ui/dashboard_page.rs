@@ -62,7 +62,7 @@ pub fn show(
                     section_title(ui, i18n::t("资源与服务状态"), "");
                     ui.add_space(5.0);
                     gateway_summary(ui, snap);
-                    ui.add_space(10.0);
+                    ui.add_space(4.0);
                     health_snapshot(ui, snap);
                     ui.add_space(16.0);
                     section_title(ui, i18n::t("用量与任务效率"), "");
@@ -96,7 +96,7 @@ pub fn show(
 /// 所以这里只改选中值，由调用方触发 `spawn_usage()`。
 fn range_bar(ui: &mut Ui, range: &mut DashboardRange, usage: Option<&UsageView>) -> bool {
     let mut changed = false;
-    card(ui, |ui| {
+    crate::widgets::section_card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new(i18n::t("统计范围")).size(14.0).strong());
             ui.add_space(8.0);
@@ -680,11 +680,9 @@ fn err_banner(ui: &mut Ui, e: &str) {
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(i18n::tf("网关请求失败：{}", &[&e]))
-                    .small()
-                    .color(RED),
-            );
+            ui.collapsing(i18n::t("网关请求失败"), |ui| {
+                ui.label(RichText::new(e).small().color(RED));
+            });
         });
 }
 
@@ -723,7 +721,12 @@ pub fn breaker_alert(circuits: Option<&Vec<CircuitView>>) -> Option<BreakerAlert
 /// 警示卡：红=已打开（流量走兜底）、琥珀=半开探测中。只读展示，
 /// 重置/强制操作留在「可靠性」页（单一控制点，不在首页重复）。
 fn breaker_alert_card(ui: &mut Ui, alert: &BreakerAlert) {
-    card(ui, |ui| {
+    Frame::new()
+        .fill(Color32::from_rgb(0xFF, 0xF2, 0xF2))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(0xFE, 0xCA, 0xCA)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.label(RichText::new("⚠").color(RED).heading());

@@ -549,14 +549,14 @@ pub fn show(
                         // 列宽：`egui_extras::Column` 直接描述 —— 序号窄、模型吃剩余宽度、其余按内容量
                         // 不写死像素；所有列可拖
                         let cols_w: [Column; 8] = [
-                            Column::auto(),      // 序号
+                            Column::initial(44.0), // 序号
                             Column::remainder(), // 模型 —— 吃剩余宽度
-                            Column::auto(),      // 渠道
-                            Column::auto(),      // 综合分
-                            Column::auto(),      // 可靠
-                            Column::auto(),      // 速度
-                            Column::auto(),      // 余量
-                            Column::auto(),      // 惩罚
+                            Column::initial(92.0), // 渠道
+                            Column::initial(70.0), // 综合分
+                            Column::initial(100.0), // 可靠
+                            Column::initial(100.0), // 速度
+                            Column::initial(100.0), // 余量
+                            Column::initial(100.0), // 惩罚
                         ];
 
                         let table = crate::widgets::data_table(ui, "strategy_table", &cols_w, 420.0)
@@ -752,8 +752,8 @@ pub fn fallbacks_section(
         i18n::t("兜底模型规则"),
         i18n::t("主模型全渠道失败后按顺序换模型；候选只从「已启用」模型里选，未启用不会生效（不会绕过白名单）"),
     );
-    card(ui, |ui| {
-        ui.horizontal(|ui| {
+    crate::widgets::section_card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(!st.loading && !st.saving, egui::Button::new(i18n::t("重新加载"))).clicked() {
                 act = FallbacksAction::Load;
             }
@@ -796,12 +796,14 @@ pub fn fallbacks_section(
 
         for (i, row) in st.rows.iter_mut().enumerate() {
             let card = Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 6))
+                .fill(BG)
                 .stroke(Stroke::new(1.0_f32, BORDER))
                 .corner_radius(8.0)
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.set_width(ui.available_width());
+                    let rule_w = ui.available_width();
+                    ui.horizontal_wrapped(|ui| {
                         // ㉗ 规则顺序拖拽把手（egui 官方 dnd 模式，payload=规则下标）
                         let rule_grip = ui
                             .dnd_drag_source(Id::new(("fb_rule_src", i)), i, |ui| {
@@ -822,7 +824,7 @@ pub fn fallbacks_section(
                             &format!("fb_trigger_{i}"),
                             &mut row.trigger,
                             &all_models,
-                            230.0,
+                            (rule_w * 0.46).clamp(150.0, 500.0),
                             i18n::t("选择触发模型"),
                         );
                         if !row.trigger.is_empty()
@@ -855,7 +857,7 @@ pub fn fallbacks_section(
                             ui.label(RichText::new(format!("#{}", j + 1)).color(TEXT_MUTED));
                             // 渠道
                             egui::ComboBox::from_id_salt(format!("fb_prov_{i}_{j}"))
-                                .width(150.0)
+                                .width((rule_w * 0.22).clamp(100.0, 220.0))
                                 .selected_text(
                                     RichText::new(if cand.provider.is_empty() {
                                         i18n::t("选择渠道").to_string()
@@ -887,7 +889,7 @@ pub fn fallbacks_section(
                                 &format!("fb_model_{i}_{j}"),
                                 &mut cur_model,
                                 &ms,
-                                260.0,
+                                (rule_w * 0.46).clamp(150.0, 520.0),
                                 if cand.provider.is_empty() {
                                     i18n::t("先选渠道")
                                 } else {

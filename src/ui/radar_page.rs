@@ -87,8 +87,9 @@ pub fn show(ui: &mut Ui, state: &mut RadarUi, connected: bool, busy: bool) -> Ra
         ui.label(RichText::new(t("候选不代表免费、可用或已授权；真实额度需单独核实。")).color(AMBER));
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut state.search).hint_text(t("搜索 Provider")));
+            ui.add_sized([260.0, 30.0], egui::TextEdit::singleline(&mut state.search).hint_text(t("搜索 Provider")));
             egui::ComboBox::from_id_salt("radar_filter")
+                .width(150.0)
                 .selected_text([t("全部"), t("未检测到配置"), t("已配置渠道"), t("已配置渠道，无密钥")][state.tab.min(3)])
                 .show_ui(ui, |ui| {
                     for (index, label) in [t("全部"), t("未检测到配置"), t("已配置渠道"), t("已配置渠道，无密钥")].into_iter().enumerate() {
@@ -97,27 +98,42 @@ pub fn show(ui: &mut Ui, state: &mut RadarUi, connected: bool, busy: bool) -> Ra
                 });
         });
         let query = state.search.trim().to_lowercase();
-        let mut count = 0;
+        let visible: Vec<_> = catalog.resources.iter().filter(|resource| {
+            let matches = query.is_empty() || resource.name.to_lowercase().contains(&query)
+                || resource.id.to_lowercase().contains(&query);
+            matches && match state.tab {
+                1 => resource.connection_status == "not_detected",
+                2 => !resource.configured_channels.is_empty(),
+                3 => resource.connection_status == "configured_without_key",
+                _ => true,
+            }
+        }).collect();
+        ui.add_space(4.0);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for resource in &catalog.resources {
-                if !query.is_empty() && !resource.name.to_lowercase().contains(&query) && !resource.id.to_lowercase().contains(&query) { continue; }
-                let visible = match state.tab {
-                    1 => resource.connection_status == "not_detected",
-                    2 => !resource.configured_channels.is_empty(),
-                    3 => resource.connection_status == "configured_without_key",
-                    _ => true,
-                };
-                if !visible { continue; }
-                count += 1;
-                crate::widgets::card(ui, |ui| {
+            let cols = if ui.available_width() >= 820.0 { 2 } else { 1 };
+            for row in visible.chunks(cols) {
+                ui.columns(cols, |columns| {
+                    for (index, resource) in row.iter().enumerate() {
+                        let ui = &mut columns[index];
+                        ui.push_id(&resource.id, |ui| {
+                            crate::widgets::section_card(ui, |ui| {
+                                ui.set_min_height(156.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&resource.name).strong());
-                        crate::widgets::badge(ui, connection_label(&resource.connection_status));
+                        ui.label(RichText::new(&resource.name).size(17.0).strong().color(TEXT));
+                        let color = match resource.connection_status.as_str() {
+                            "configured_with_key" => GREEN,
+                            "configured_without_key" => AMBER,
+                            _ => TEXT_MUTED,
+                        };
+                        crate::widgets::badge_color(ui, connection_label(&resource.connection_status), SECONDARY, color);
                     });
-                    ui.label(tf("适配器建议：{}", &[&resource.adapter_hint]));
-                    // v1 seed explicitly marks all quotas/policies unverified.
-                    ui.label(tf("政策状态：{}", &[&resource.policy_status]));
-                    ui.label(if resource.quota.is_none() { t("额度未知") } else { t("已返回额度元数据，仍需核实") });
+                    ui.horizontal_wrapped(|ui| {
+                        crate::widgets::badge(ui, &resource.adapter_hint);
+                        let policy = if resource.policy_status == "unverified" { t("政策未核实") } else { resource.policy_status.as_str() };
+                        crate::widgets::badge_color(ui, policy, SECONDARY, AMBER);
+                        ui.label(RichText::new(if resource.quota.is_none() { t("额度未知") } else { t("已返回额度元数据，仍需核实") }).small().color(TEXT_MUTED));
+                    });
+                    crate::widgets::divider(ui);
                     if resource.configured_channels.is_empty() {
                         // Public metadata is a lead, not trusted routing configuration.
                         if outline_button_enabled(ui, t("新建渠道草稿"), !busy).clicked() {
@@ -142,15 +158,21 @@ pub fn show(ui: &mut Ui, state: &mut RadarUi, connected: bool, busy: bool) -> Ra
                             }
                         });
                     }
-                    for (label, url) in [(t("官方获取入口"), &resource.official_portal), (t("官方文档"), &resource.official_docs)] {
-                        if gateway::public_https_link(url) {
-                            ui.hyperlink_to(format!("{label}: {url}"), url);
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, url) in [(t("官方获取入口"), &resource.official_portal), (t("官方文档"), &resource.official_docs)] {
+                            if gateway::public_https_link(url) {
+                                ui.hyperlink_to(label, url).on_hover_text(url);
+                            }
                         }
+                    });
+                            });
+                        });
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(10.0);
             }
-            if count == 0 { ui.label(t("没有匹配的候选资源")); }
+            if visible.is_empty() { ui.label(t("没有匹配的候选资源")); }
         });
     });
     action

@@ -238,22 +238,34 @@ impl AddProvider {
 }
 
 /// 连接断开横幅（保留最后已知数据继续显示）
-pub fn offline_banner(ui: &mut egui::Ui, err: &str, last_age_secs: u64) {
+pub fn offline_banner(ui: &mut egui::Ui, label: &str, err: &str, last_age_secs: Option<u64>) {
+    let id = ui.id().with("offline_error_expanded");
+    let mut expanded = ui.data_mut(|d| d.get_temp::<bool>(id).unwrap_or(false));
     Frame::new()
-        .fill(Color32::from_rgb(0xFD, 0xF0, 0xEE))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0xF0, 0xC8, 0xC2)))
+        .fill(Color32::from_rgb(0xFF, 0xF7, 0xED))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(0xFD, 0xD9, 0xAE)))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(12, 8))
+        .inner_margin(Margin::symmetric(12, 6))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                theme::dot(ui, RED, 4.0);
-                ui.label(
-                    RichText::new(i18n::tf("连接断开：{} —— 显示最后已知状态（{}s 前）", &[&err, &last_age_secs]))
-                    .small()
-                    .color(RED),
-                );
+                theme::dot(ui, AMBER, 4.0);
+                ui.label(RichText::new(label).strong().color(TEXT));
+                let summary = match last_age_secs {
+                    Some(age) => i18n::tf("缓存数据 · 上次连接 {} 秒前", &[&age]),
+                    None => i18n::t("尚未获取运行数据").to_string(),
+                };
+                ui.label(RichText::new(summary).small().color(TEXT_MUTED));
+                if ui.button(i18n::t("错误详情")).on_hover_text(err).clicked() {
+                    expanded = !expanded;
+                }
             });
+            if expanded {
+                ui.separator();
+                ui.label(RichText::new(err).small().color(RED));
+            }
         });
+    ui.data_mut(|d| d.insert_temp(id, expanded));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -428,8 +440,9 @@ pub fn show(
                 ui.add_space(14.0);
 
                 // ── 筛选行 ──
+                crate::widgets::section_card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.add_sized([250.0, 26.0], egui::TextEdit::singleline(&mut kui.search).hint_text(i18n::t("筛选提供方或密钥…")));
+                    ui.add_sized([250.0, 30.0], egui::TextEdit::singleline(&mut kui.search).hint_text(i18n::t("筛选提供方或密钥…")));
                     ui.add_space(6.0);
                     kui.filter = segmented_flat(ui, &[i18n::t("全部"), i18n::t("健康"), i18n::t("有问题"), i18n::t("已禁用")], kui.filter);
                     // 视图模式切换：分组（渠道分区卡）/ 列表（平铺表格）。切换即落盘偏好。
@@ -456,6 +469,7 @@ pub fn show(
                                 .color(TEXT_MUTED),
                         );
                     });
+                });
                 });
                 ui.add_space(10.0);
 
@@ -542,7 +556,7 @@ fn provider_section(
             }
         }
         ui.add_space(2.0);
-        ui.label(RichText::new(&p.name).size(15.0).strong());
+        ui.label(RichText::new(&p.name).size(17.0).strong().color(TEXT));
         badge(ui, &p.total_keys.to_string());
         ui.add_space(4.0);
         theme::dot(ui, if ok_count > 0 { GREEN } else { RED }, 4.0);
@@ -1153,24 +1167,7 @@ fn pill(ui: &mut egui::Ui, label: &str, active: bool) {
 
 /// 无外框分段控件，返回新的选中索引
 fn segmented_flat(ui: &mut egui::Ui, options: &[&str], active: usize) -> usize {
-    let mut chosen = active;
-    ui.horizontal(|ui| {
-        for (i, o) in options.iter().enumerate() {
-            let sel = i == active;
-            let btn = Button::new(RichText::new(*o).small().color(if sel {
-                Color32::WHITE
-            } else {
-                TEXT_MUTED
-            }))
-            .fill(if sel { PRIMARY } else { Color32::TRANSPARENT })
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(12));
-            if ui.add(btn).clicked() {
-                chosen = i;
-            }
-        }
-    });
-    chosen
+    crate::widgets::segmented(ui, options, active)
 }
 
 /// 可选中的小圆片（弹窗内使用；页面侧的同名实现见 dialogs.rs）

@@ -32,6 +32,21 @@ pub fn authorize(request: ureq::Request, url: &str) -> ureq::Request {
     request.set("Authorization", &format!("Bearer {token}"))
 }
 
+/// Explain a management 401/403 without exposing any credential values or
+/// widening the configured token origin.
+pub fn admin_auth_hint(base: &str) -> &'static str {
+    let origin = std::env::var("HARBOR_CONSOLE_URL").unwrap_or_else(|_| DEFAULT_ORIGIN.to_string());
+    let url = format!("{}/admin/status", base.trim_end_matches('/'));
+    if token_name(origin.trim_end_matches('/'), &url) != Some("HARBOR_ADMIN_TOKEN") {
+        return "当前地址与管理 Token 绑定的地址不一致，请核对 HARBOR_CONSOLE_URL";
+    }
+    match std::env::var("HARBOR_ADMIN_TOKEN") {
+        Ok(token) if !token.trim().is_empty() && !token.chars().any(|c| c.is_whitespace() || c.is_control()) =>
+            "管理 Token 已提供，请核对其与网关配置是否一致",
+        _ => "未提供有效的 HARBOR_ADMIN_TOKEN，请检查启动环境",
+    }
+}
+
 pub fn request(method: &str, url: &str) -> ureq::Request {
     // Never forward credentials across a redirect, even to a similar hostname.
     let agent = ureq::AgentBuilder::new().redirects(0).build();

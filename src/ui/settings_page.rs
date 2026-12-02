@@ -64,7 +64,7 @@ impl Default for SettingsUi {
 }
 
 fn outline_btn(ui: &mut Ui, text: &str) -> bool {
-    ui.add(egui::Button::new(RichText::new(text).size(12.0))).clicked()
+    outline_button(ui, text).clicked()
 }
 
 pub fn show(
@@ -168,7 +168,9 @@ pub fn show(
                         });
                         if let Some(e) = conn_err {
                             ui.add_space(4.0);
-                            ui.label(RichText::new(i18n::tf("最近错误：{}", &[&e])).small().color(RED));
+                            ui.collapsing(i18n::t("错误详情"), |ui| {
+                                ui.label(RichText::new(e).small().color(RED));
+                            });
                         }
                     });
                     ui.add_space(14.0);

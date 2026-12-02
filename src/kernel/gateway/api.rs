@@ -454,60 +454,35 @@ pub fn fetch_usage(
     heat_range: HeatRange,
 ) -> Result<UsageView, String> {
     let window = range.days();
-    let daily = get_json(base, "/admin/metadata/usage/daily?days=7")?;
-    let days: Vec<DayView> = daily["days"]
-        .as_array()
-        .map(|a| a.iter().map(parse_day).collect())
-        .unwrap_or_default();
-    let hours = get_json(base, "/admin/metadata/usage/hourly?hours=24")
-        .ok()
-        .and_then(|v| {
-            v["hours"].as_array().map(|a| {
-                a.iter()
-                    .map(|h| HourView {
-                        hour: s(&h["hour"]),
-                        requests: u(&h["total_requests"]),
-                        errors: u(&h["total_errors"]),
-                    })
-                    .collect()
-            })
-        })
-        .unwrap_or_default();
-    // 汇总 + 按模型用量：按所选窗口过滤（网关按 model_usage.date 过滤后再聚合）
-    let meta = get_json(base, &format!("/admin/metadata/usage?days={window}"))
-        .unwrap_or(Value::Null);
+    // Do not publish an apparently successful all-zero snapshot when a required
+    // statistics endpoint failed. The caller keeps the last good snapshot.
+    fn days_from(v: Value) -> Result<Vec<DayView>, String> {
+        let rows = v["days"].as_array().ok_or_else(|| "Missing daily usage buckets".to_string())?;
+        Ok(rows.iter().map(parse_day).collect())
+    }
+    let days = days_from(get_json(base, "/admin/metadata/usage/daily?days=7")?)?;
+    let hourly = get_json(base, "/admin/metadata/usage/hourly?hours=24")?;
+    let hours = hourly["hours"].as_array().ok_or_else(|| "Missing hourly usage buckets".to_string())?
+        .iter().map(|h| HourView {
+            hour: s(&h["hour"]),
+            requests: u(&h["total_requests"]),
+            errors: u(&h["total_errors"]),
+        }).collect();
+    let meta = get_json(base, &format!("/admin/metadata/usage?days={window}"))?;
+    if !meta["lifetime"].is_object() || !meta["summary"].is_object() {
+        return Err("Usage summary or lifetime statistics unavailable".to_string());
+    }
     let life = parse_life(&meta["lifetime"]);
     let summary = parse_summary(&meta["summary"]);
-    let mut models: Vec<ModelUsage> = meta["usage"]
-        .as_array()
-        .map(|a| a.iter().map(parse_model_usage).collect())
-        .unwrap_or_default();
+    let mut models: Vec<ModelUsage> = meta["usage"].as_array()
+        .ok_or_else(|| "Missing model usage records".to_string())?
+        .iter().map(parse_model_usage).collect();
     models.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
-    // 活跃天数 / 连续活跃天数：固定 365 天窗口，不随热力图档位变化
-    let long_days: Vec<DayView> = get_json(base, "/admin/metadata/usage/daily?days=365")
-        .ok()
-        .and_then(|v| {
-            v["days"]
-                .as_array()
-                .map(|a| a.iter().map(parse_day).collect())
-        })
-        .unwrap_or_default();
-    // 热力图数据：按热力图档位取，复用已有请求，避免重复往返
-    //   - 年 → 复用 long_days（365 天）
-    //   - 7日 → 复用上面 summary 的 7 天
-    //   - 月 → 单独拉 30 天
-    //   - 日 → 没有日级分桶，改用 hours（24 个小时桶），heat_days 留空
+    let long_days = days_from(get_json(base, "/admin/metadata/usage/daily?days=365")?)?;
     let heat_days = match heat_range {
         HeatRange::Year => long_days.clone(),
         HeatRange::Week => days.clone(),
-        HeatRange::Month => get_json(base, "/admin/metadata/usage/daily?days=30")
-            .ok()
-            .and_then(|v| {
-                v["days"]
-                    .as_array()
-                    .map(|a| a.iter().map(parse_day).collect())
-            })
-            .unwrap_or_default(),
+        HeatRange::Month => days_from(get_json(base, "/admin/metadata/usage/daily?days=30")?)?,
         HeatRange::Day => Vec::new(),
     };
     Ok(UsageView {

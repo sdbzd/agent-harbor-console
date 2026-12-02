@@ -110,6 +110,17 @@ fn table() -> &'static HashMap<&'static str, &'static str> {
 ///
 /// 按页面分组，新增文案时把对应条目加到对应分组里。
 pub static EN: &[(&str, &str)] = &[
+    ("正在连接网关", "Connecting to gateway"),
+    ("管理接口鉴权失败", "Management API authentication failed"),
+    ("网关在线，状态读取异常", "Gateway alive; status read failed"),
+    ("网关心跳未响应", "Gateway heartbeat not responding"),
+    ("连接待确认", "Connection unconfirmed"),
+    ("后台持续检测，连接恢复后自动关闭", "Checking in background; closes automatically on recovery"),
+    ("状态接口耗时：{} ms", "Status request duration: {} ms"),
+    ("重新连接", "Reconnect"),
+    ("进入设置", "Open settings"),
+    ("等待首次响应", "Waiting for first response"),
+    ("尚未取得网关运行数据", "Gateway runtime data not yet available"),
     ("单次成功", "Single observed success"),
     ("多次尝试有成功", "Multiple attempts, success observed"),
     ("尚无成功记录", "No success observed"),

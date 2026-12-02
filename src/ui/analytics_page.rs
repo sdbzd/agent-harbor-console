@@ -74,6 +74,8 @@ fn tab_usage(ui: &mut Ui, usage: Option<&UsageView>) {
     // 现在四张全部取 `model_usage` 全生命周期（`life`），口径一致。
     let life = usage.map(|u| &u.life);
     let total = life.map(|l| l.requests).unwrap_or(0);
+    let total_display = life.map(|l| fmt_num(l.requests)).unwrap_or_else(|| "—".to_string());
+    let errors_display = life.map(|l| fmt_num(l.errors)).unwrap_or_else(|| "—".to_string());
     let errors = life.map(|l| l.errors).unwrap_or(0);
     let rate = life.map(|l| l.success_rate()).unwrap_or(0.0);
     let life_tokens = usage
@@ -81,7 +83,7 @@ fn tab_usage(ui: &mut Ui, usage: Option<&UsageView>) {
         .unwrap_or_else(|| "—".to_string());
     ui.columns(4, |c| {
         let w = c[0].available_width();
-        stat_card(&mut c[0], w, i18n::t("累计请求"), &fmt_num(total), i18n::t("次"), TEXT);
+        stat_card(&mut c[0], w, i18n::t("累计请求"), &total_display, i18n::t("次"), TEXT);
         stat_card(
             &mut c[1],
             w,
@@ -102,7 +104,7 @@ fn tab_usage(ui: &mut Ui, usage: Option<&UsageView>) {
             &mut c[2],
             w,
             i18n::t("累计错误"),
-            &fmt_num(errors),
+            &errors_display,
             i18n::t("次"),
             if errors > 0 { RED } else { TEXT_MUTED },
         );

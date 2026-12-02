@@ -142,14 +142,10 @@ pub fn enc_segment(s: &str) -> String {
 /// 集为空时网关 fail-open（返回发现目录），UI 上表现为「全部启用」，与真实行为一致。
 pub fn fetch_enabled_models(base: &str) -> Result<Vec<String>, String> {
     let v = get_json(base, "/v1/models")?;
-    Ok(v.get("data")
-        .and_then(|d| d.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|m| m.get("id").and_then(|i| i.as_str()).map(String::from))
-                .collect()
-        })
-        .unwrap_or_default())
+    let rows = v.get("data").and_then(Value::as_array)
+        .ok_or_else(|| "Missing model list in /v1/models response".to_string())?;
+    rows.iter().map(|m| m.get("id").and_then(Value::as_str).map(String::from)
+        .ok_or_else(|| "Invalid model identifier in /v1/models response".to_string())).collect()
 }
 
 /// RTK 压缩累计统计：GET /admin/keys → rtk_totals + rtk_enabled。
@@ -185,6 +181,46 @@ pub fn toggle_model(base: &str, provider: &str, model: &str) -> Result<String, S
         ),
     )
 }
+
+/// Read the channel-specific gate, not the global /v1/models projection.
+fn gate_enabled(v: &Value, model: &str) -> Result<bool, String> {
+    let models = v.get("models").and_then(Value::as_array)
+        .ok_or_else(|| "Missing provider gate list".to_string())?;
+    if models.iter().any(|v| !v.is_string()) {
+        return Err("Invalid provider gate list".into());
+    }
+    Ok(models.iter().any(|v| v.as_str() == Some(model) || v.as_str() == Some("*")))
+}
+
+/// The existing endpoint flips a bit, so check intent before issuing the mutation.
+/// Never automatically retry a possibly committed toggle after a transport error.
+pub fn set_model_enabled(base: &str, provider: &str, model: &str, desired: bool) -> Result<(), String> {
+    let path = format!("/admin/providers/{}/gates", enc_segment(provider));
+    let before = gate_enabled(&get_json(base, &path)?, model)?;
+    if before != desired {
+        let raw = toggle_model(base, provider, model)?;
+        let v: Value = serde_json::from_str(&raw).map_err(|_| "Toggle response could not be verified; refresh before retrying".to_string())?;
+        if v.get("enabled").and_then(Value::as_bool) != Some(desired) {
+            return Err("Gateway returned a different model state; refresh before retrying".into());
+        }
+    }
+    let after = gate_enabled(&get_json(base, &path)?, model)?;
+    if after != desired { return Err("Model state read-back differs from requested state".into()); }
+    Ok(())
+}
+
+#[cfg(test)]
+mod gate_confirmation_tests {
+    use super::*;
+    #[test]
+    fn gate_readback_is_channel_specific_and_handles_wildcard() {
+        assert_eq!(gate_enabled(&serde_json::json!({"models":["*"]}), "x"), Ok(true));
+        assert_eq!(gate_enabled(&serde_json::json!({"models":["y"]}), "x"), Ok(false));
+        assert!(gate_enabled(&serde_json::json!({"error":"offline"}), "x").is_err());
+        assert!(gate_enabled(&serde_json::json!({"models":[1]}), "x").is_err());
+    }
+}
+
 
 /// 刷新渠道模型（每把 key 做健康检查 + 发现新模型），随后拉取该渠道的最新模型清单。
 /// 供密钥页「刷新模型」弹窗使用：一次往返拿到「刷新摘要 + 该渠道模型行」。

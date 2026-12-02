@@ -15,7 +15,13 @@ pub fn fetch(base: &str) -> Snapshot {
     let url = format!("{}/admin/status", base.trim_end_matches('/'));
     match super::auth::request("GET", &url).timeout(Duration::from_secs(6)).call() {
         Ok(resp) => match resp.into_json::<Value>() {
-            Ok(v) => parse_status(v),
+            Ok(v) => match checked_json(v) {
+                Ok(v) if v["version"].as_str().is_some_and(|s| !s.is_empty())
+                    && v["providers"].is_array()
+                    && v["uptime_seconds"].is_u64() => parse_status(v),
+                Ok(_) => Snapshot::err("Invalid Gateway admin/status response"),
+                Err(e) => Snapshot::err(e),
+            },
             Err(e) => Snapshot::err(format!("响应解析失败: {e}")),
         },
         Err(ureq::Error::Status(code, _)) => Snapshot::err(format!("HTTP {code}")),

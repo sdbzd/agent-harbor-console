@@ -110,6 +110,9 @@ fn table() -> &'static HashMap<&'static str, &'static str> {
 ///
 /// 按页面分组，新增文案时把对应条目加到对应分组里。
 pub static EN: &[(&str, &str)] = &[
+    ("继续", "Resume"),
+    ("请先成功加载现有规则，再编辑或保存。", "Load the current rules successfully before editing or saving."),
+    ("当前未取得运行态数据，下表来自本地配置；运行时健康度和密钥可用性以网关为准。", "Live data is unavailable. This table is derived from local configuration; runtime health and key availability come from the gateway."),
     ("渠道状态、配额与密钥操作", "Channel health, quota and key operations"),
     ("批量验证请求：{} 成功 / {} 失败", "Validation requests: {} succeeded / {} failed"),
     ("正在批量验证…", "Validating keys…"),

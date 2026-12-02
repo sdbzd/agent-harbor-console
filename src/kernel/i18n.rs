@@ -110,6 +110,10 @@ fn table() -> &'static HashMap<&'static str, &'static str> {
 ///
 /// 按页面分组，新增文案时把对应条目加到对应分组里。
 pub static EN: &[(&str, &str)] = &[
+    ("心跳耗时：{} ms", "Heartbeat duration: {} ms"),
+    ("当前地址与管理 Token 绑定的地址不一致，请核对 HARBOR_CONSOLE_URL", "The address differs from the management token origin; check HARBOR_CONSOLE_URL"),
+    ("管理 Token 已提供，请核对其与网关配置是否一致", "Management token supplied; verify that it matches the gateway configuration"),
+    ("未提供有效的 HARBOR_ADMIN_TOKEN，请检查启动环境", "No valid HARBOR_ADMIN_TOKEN supplied; check the launch environment"),
     ("管理接口连接成功：{} ms", "Management API connected: {} ms"),
     ("网关心跳正常，但管理接口异常：{}", "Gateway heartbeat OK, management API failed: {}"),
     ("正在连接网关", "Connecting to gateway"),

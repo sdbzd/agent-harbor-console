@@ -515,11 +515,15 @@ impl App {
     fn spawn_logs(&mut self, reset: bool) {
         if reset {
             self.logs.reset();
+            // Detach any response issued with the previous filter/cursor.
+            (self.logs_tx, self.logs_rx) = std::sync::mpsc::channel();
+            self.logs.loading = false;
         }
         if self.logs.loading {
             return;
         }
         self.logs.loading = true;
+        self.logs.last_attempt = Some(Instant::now());
         let q = self.logs.query();
         let tx = self.logs_tx.clone();
         let base = self.base_url.clone();
@@ -552,6 +556,7 @@ impl App {
 
     /// 诊断链路(㉖):只读重放路由判定
     fn spawn_diagnostics(&mut self, model: String) {
+        if self.trace.diag_loading { return; }
         self.trace.diag_loading = true;
         self.trace.diag_err = None;
         self.trace.diag = None;
@@ -564,10 +569,11 @@ impl App {
 
     /// 拉取兜底规则(㉖)
     fn spawn_fallbacks(&mut self) {
-        if self.fb.loading {
+        if self.fb.loading || self.fb.saving {
             return;
         }
         self.fb.loading = true;
+        self.fb.last_attempt = Some(Instant::now());
         self.fb.err = None;
         let tx = self.fb_tx.clone();
         let base = self.base_url.clone();
@@ -578,6 +584,10 @@ impl App {
 
     /// 保存兜底规则整表(㉖)
     fn spawn_fallbacks_put(&mut self) {
+        if !self.fb.loaded || self.fb.loading || self.fb.saving { return; }
+        self.fb.saving = true;
+        self.fb.saved = None;
+        self.fb.err = None;
         let rows: Vec<(String, Vec<gateway::FallbackAlias>)> = self
             .fb
             .rows
@@ -723,6 +733,7 @@ impl eframe::App for App {
             }
         }
         while let Ok(r) = self.fb_put_rx.try_recv() {
+            self.fb.saving = false;
             match r {
                 Ok(()) => {
                     self.fb.saved = Some(i18n::t("已保存(热生效)").into());
@@ -891,11 +902,12 @@ impl eframe::App for App {
             self.trace.loading = false;
             match r {
                 Ok((traces, total)) => {
-                    // 首条自动展开:用户直接看到工作流动画,不用先猜哪条可点
-                    if self.trace.expanded.is_none() {
-                        if let Some(first) = traces.first() {
-                            self.trace.expanded = Some(first.request_id.clone());
-                        }
+                    // Keep user choice across polling, including explicitly collapsed rows.
+                    if !self.trace.initialized {
+                        self.trace.expanded = traces.first().map(|t| t.request_id.clone());
+                        self.trace.initialized = !traces.is_empty();
+                    } else if self.trace.expanded.as_ref().is_some_and(|id| !traces.iter().any(|t| &t.request_id == id)) {
+                        self.trace.expanded = None;
                     }
                     self.trace.traces = traces;
                     self.trace.total = total;
@@ -1014,7 +1026,7 @@ impl eframe::App for App {
         if self.page == Page::Logs && self.conn_ok && !self.logs.paused {
             let due = self
                 .logs
-                .last_poll
+                .last_attempt
                 .map(|t| t.elapsed() >= Duration::from_secs(2))
                 .unwrap_or(true);
             if due && !self.logs.loading {
@@ -1522,9 +1534,6 @@ impl eframe::App for App {
                 }
             }
             Page::Trace => {
-                if self.trace.traces.is_empty() && !self.trace.loading {
-                    self.spawn_traces();
-                }
                 match trace_page::show(ui, &mut self.trace) {
                     trace_page::TraceAction::None => {}
                     trace_page::TraceAction::Poll => self.spawn_traces(),
@@ -1542,9 +1551,11 @@ impl eframe::App for App {
             Page::Strategy => {
                 // 策略页内容、评分快照表与兜底规则区都较长，整体放进滚动容器，
                 // 避免兜底规则区被视口裁掉（此前区块标题被挤到状态栏）。
-                let need_load = !self.fb.loaded && !self.fb.loading;
+                let need_load = self.conn_ok && !self.fb.loaded && !self.fb.loading && !self.fb.saving
+                    && self.fb.last_attempt.is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
                 // 兜底规则的下拉候选来自模型目录；目录未加载时顺手拉一次
-                if self.models.is_none() {
+                if self.conn_ok && self.models.is_none() && !self.models_loading
+                    && self.models_refreshed_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
                     self.spawn_models();
                 }
                 let catalog: Vec<gateway::ModelView> =

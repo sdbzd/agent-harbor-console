@@ -69,7 +69,12 @@ fn start(exe: &Path, dir: &Path, port: u16) -> Result<Child, String> {
     if port_open(port) { return Err(format!("Port {port} is already occupied; start cancelled")); }
     let exe = exe.canonicalize().map_err(|e| format!("Gateway executable: {e}"))?;
     let mut c = Command::new(exe);
-    c.current_dir(dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // Capture startup stderr instead of discarding the reason for an early exit.
+    // Truncate on each launch; the gateway's own logging remains authoritative.
+    let log = std::fs::File::create(dir.join("console-gateway-startup.log"))
+        .map_err(|e| format!("Cannot open gateway launch log: {e}"))?;
+    let stderr = log.try_clone().map_err(|e| e.to_string())?;
+    c.current_dir(dir).stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(stderr));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -96,12 +101,24 @@ Stop-Process -InputObject $target -Force -ErrorAction Stop
     // canonicalize may return an extended-length Windows path; Get-Process.Path does not.
     let path = path.to_string_lossy();
     let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
-    let out = Command::new("powershell.exe")
+    let mut cmd = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .env("HARBOR_CONSOLE_EXE", path)
         .env("HARBOR_CONSOLE_PORT", port.to_string())
         .creation_flags(0x0800_0000)
-        .output().map_err(|e| format!("Process identification failed: {e}"))?;
+        .stdout(Stdio::null()).stderr(Stdio::piped())
+        .spawn().map_err(|e| format!("Process identification failed: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        if cmd.try_wait().map_err(|e| e.to_string())?.is_some() { break; }
+        if Instant::now() >= deadline {
+            let _ = cmd.kill();
+            let _ = cmd.wait();
+            return Err("Process identification timed out; inspect Windows process status".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let out = cmd.wait_with_output().map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(format!("Stop refused: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
@@ -280,7 +297,7 @@ impl Svc {
                     self.child = None;
                     self.starting = None;
                     self.api_ok = false;
-                    let msg = format!("Gateway exited ({status}); inspect gateway logs");
+                    let msg = format!("Gateway exited ({status}); inspect console-gateway-startup.log");
                     self.last_exit = Some(msg.clone());
                     self.msg = Some(Err(msg));
                 }
@@ -290,7 +307,7 @@ impl Svc {
         }
         if self.starting.is_some_and(|t| t.elapsed() >= START_TIMEOUT) {
             self.starting = None;
-            self.msg = Some(Err("Gateway admin API did not become ready; inspect gateway logs".into()));
+            self.msg = Some(Err("Gateway admin API did not become ready; inspect console-gateway-startup.log".into()));
         }
         if let Some(rx) = self.probe_rx.as_ref() {
             match rx.try_recv() {

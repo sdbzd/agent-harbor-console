@@ -45,7 +45,7 @@ pub struct KeysUi {
     /// 列表模式的排序列（点表头切换；再点同列翻转向）
     pub sort: KeysSort,
     pub sort_asc: bool,
-    batch_check: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) batch_check: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// 列表模式可排序列。「操作」列不参与排序（用户 2026-12-02 裁决）。

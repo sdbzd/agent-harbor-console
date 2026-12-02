@@ -11,6 +11,19 @@ use egui::{
 };
 use egui_extras::{Column, TableBuilder};
 
+/// Freshness marker for independently cached data.
+pub fn fetch_freshness<T>(ui: &mut Ui, data: &crate::gateway::Fetcher<T>) {
+    ui.horizontal_wrapped(|ui| {
+        if data.loading { ui.spinner(); }
+        if let Some(t) = data.loaded_at {
+            muted(ui, &i18n::tf("上次成功读取：{} 秒前", &[&t.elapsed().as_secs()]));
+        }
+        if let Some(e) = data.err.as_deref() {
+            ui.colored_label(AMBER, i18n::t("读取失败")).on_hover_text(e);
+        }
+    });
+}
+
 // ── 开关 ─────────────────────────────────────────────────────────────
 
 /// 开关（toggle switch）：胶囊轨道 + 滑块。

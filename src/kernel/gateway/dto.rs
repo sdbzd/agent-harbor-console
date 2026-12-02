@@ -350,15 +350,7 @@ impl HeatRange {
 
 #[derive(Clone, Debug, Default)]
 pub struct UsageView {
-    pub days: Vec<DayView>,
-    pub hours: Vec<HourView>,
     pub life: LifeView,
-    /// 近 365 天（活跃天数 / 连续活跃天数用，固定窗口，不随热力图档位变化）
-    pub long_days: Vec<DayView>,
-    /// 热力图数据：按 `heat_range` 取。`Day` 档留空，改用 `hours`。
-    pub heat_days: Vec<DayView>,
-    /// 热力图当前时间尺度（年 / 月 / 7日 / 日）
-    pub heat_range: HeatRange,
     /// 汇总（/admin/metadata/usage 的 summary）
     pub summary: UsageSummary,
     /// 按模型用量（/admin/metadata/usage 的 usage[]，按总 token 降序）
@@ -393,21 +385,6 @@ pub struct ModelUsage {
     pub requests: u64,
     pub errors: u64,
     pub last_used_at: Option<i64>,
-}
-
-impl UsageView {
-    pub fn window_requests(&self) -> u64 {
-        self.days.iter().map(|d| d.requests).sum()
-    }
-    pub fn window_errors(&self) -> u64 {
-        self.days.iter().map(|d| d.errors).sum()
-    }
-    pub fn window_tokens(&self) -> u64 {
-        self.days.iter().map(|d| d.tokens()).sum()
-    }
-    pub fn today(&self) -> DayView {
-        self.days.last().cloned().unwrap_or_default()
-    }
 }
 
 // ── 可靠性 ───────────────────────────────────────────────────────────

@@ -38,6 +38,8 @@ pub struct TraceState {
     pub traces: Vec<RequestTrace>,
     pub total: usize,
     pub expanded: Option<String>,
+    /// Only one selected request survives rolling sample eviction.
+    selected_cache: Option<RequestTrace>,
     pub loading: bool,
     pub err: Option<String>,
     pub initialized: bool,
@@ -52,6 +54,38 @@ pub struct TraceState {
     pub diag: Option<serde_json::Value>,
     pub diag_loading: bool,
     pub diag_err: Option<String>,
+}
+
+impl TraceState {
+    pub fn apply_traces(&mut self, traces: Vec<RequestTrace>, total: usize) {
+        if !self.initialized {
+            self.expanded = traces.first().map(|t| t.request_id.clone());
+            self.initialized = !traces.is_empty();
+        }
+        self.traces = traces;
+        self.total = total;
+        self.last_success = Some(std::time::Instant::now());
+        self.err = None;
+        self.remember_selection();
+    }
+
+    fn remember_selection(&mut self) {
+        let Some(id) = self.expanded.as_deref() else {
+            self.selected_cache = None;
+            return;
+        };
+        if let Some(t) = self.traces.iter().find(|t| t.request_id == id) {
+            self.selected_cache = Some(t.clone());
+        } else if self.selected_cache.as_ref().is_some_and(|t| t.request_id != id) {
+            self.selected_cache = None;
+        }
+    }
+
+    fn selected_detail(&self, id: Option<&str>) -> Option<&RequestTrace> {
+        let id = id?;
+        self.traces.iter().find(|t| t.request_id == id)
+            .or_else(|| self.selected_cache.as_ref().filter(|t| t.request_id == id))
+    }
 }
 
 pub enum TraceAction {
@@ -190,7 +224,10 @@ pub fn show(ui: &mut Ui, st: &mut TraceState) -> TraceAction {
                     ui.columns(2, |cols| {
                         request_table(&mut cols[0], &rows, &mut selected, h);
                         egui::ScrollArea::vertical().id_salt("trace_detail").max_height(h).show(&mut cols[1], |ui| {
-                            if let Some(tr) = rows.iter().find(|r| Some(r.request_id.as_str()) == selected.as_deref()) {
+                            if let Some(tr) = st.selected_detail(selected.as_deref()) {
+                                if !rows.iter().any(|r| r.request_id == tr.request_id) {
+                                    widgets::muted(ui, i18n::t("固定请求：不在当前筛选或最新样本中"));
+                                }
                                 diagnose = detail(ui, tr, st.diag_loading);
                             } else { widgets::muted(ui, i18n::t("当前请求不在筛选结果中，请选择请求查看详情")); }
                         });
@@ -198,14 +235,20 @@ pub fn show(ui: &mut Ui, st: &mut TraceState) -> TraceAction {
                 } else {
                     request_table(ui, &rows, &mut selected, (h * 0.44).max(120.0));
                     egui::ScrollArea::vertical().id_salt("trace_detail_narrow").max_height((h * 0.52).max(120.0)).show(ui, |ui| {
-                        if let Some(tr) = rows.iter().find(|r| Some(r.request_id.as_str()) == selected.as_deref()) {
+                        if let Some(tr) = st.selected_detail(selected.as_deref()) {
+                                if !rows.iter().any(|r| r.request_id == tr.request_id) {
+                                    widgets::muted(ui, i18n::t("固定请求：不在当前筛选或最新样本中"));
+                                }
                             diagnose = detail(ui, tr, st.diag_loading);
                         } else {
                             widgets::muted(ui, i18n::t("当前请求不在筛选结果中，请选择请求查看详情"));
                         }
                     });
                 }
-                st.expanded = selected;
+                if st.expanded != selected {
+                    st.expanded = selected;
+                    st.remember_selection();
+                }
                 if let Some(m) = diagnose {
                     st.diag_model = m.clone();
                     st.tab = 2;
@@ -403,6 +446,20 @@ mod trace_tests {
         assert!(matches(&tr, 4, None, "same"));
         assert_eq!(aggregate(&[tr]).values().map(|(n, _)| n.total()).sum::<usize>(), 2);
     }
+    #[test]
+    fn selected_request_survives_sample_rotation_and_updates_when_seen_again() {
+        let mut st = TraceState::default();
+        let mut t = RequestTrace { request_id: "one".into(), ..Default::default() };
+        st.apply_traces(vec![t.clone()], 1);
+        st.apply_traces(vec![RequestTrace { request_id: "two".into(), ..Default::default() }], 1);
+        assert_eq!(st.expanded.as_deref(), Some("one"));
+        assert_eq!(st.selected_detail(Some("one")).unwrap().request_id, "one");
+        t.success = true;
+        st.apply_traces(vec![t], 1);
+        assert!(st.selected_detail(Some("one")).unwrap().success);
+        assert_eq!(st.traces.len(), 1);
+    }
+
     #[test]
     fn old_gateway_missing_fallback_is_unknown() {
         let node: AttemptNode = serde_json::from_str(r#"{"attempt_index":1,"provider":"p","model":"m","success":false}"#).unwrap();

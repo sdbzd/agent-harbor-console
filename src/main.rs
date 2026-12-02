@@ -163,6 +163,7 @@ struct App {
     usage_loaded_at: Option<Instant>,
     usage_loading: bool,
     usage_pending: bool,
+    usage_history: gateway::UsageHistory,
     fetch_attempts: HashMap<&'static str, Instant>,
     /// RTK 压缩累计统计（GET /admin/keys → rtk_totals）。harbor 0.3.0 起
     /// 持久化在 rtk_totals 表；旧网关端点 404 → None（仪表盘不画卡）。
@@ -178,7 +179,7 @@ struct App {
     logs_rx: Receiver<Result<gateway::LogsView, String>>,
     logs: logs_page::LogsState,
     trace: trace_page::TraceState,
-    snapshot: Option<Snapshot>,
+    snapshot: Option<std::sync::Arc<Snapshot>>,
     models: Option<Vec<ModelView>>,
     models_loading: bool,
     models_err: Option<String>,
@@ -357,6 +358,7 @@ impl App {
             usage_loaded_at: None,
             usage_loading: false,
             usage_pending: false,
+            usage_history: gateway::UsageHistory::new(repaint.clone()),
             fetch_attempts: HashMap::new(),
             rtk: Fetcher::with_repaint(repaint.clone()),
             dash_range: gateway::DashboardRange::default(),
@@ -461,7 +463,10 @@ impl App {
 
     fn refresh_analytics_tab(&mut self) {
         match self.aui.tab {
-            0 => self.spawn_usage(),
+            0 => {
+                self.spawn_usage();
+                self.usage_history.force_analytics(&self.base_url);
+            }
             1 => self.tasks.force(&self.base_url, gateway::fetch_tasks),
             _ => self.spawn_analytics(),
         }
@@ -559,8 +564,7 @@ impl App {
         let tx = self.usage_tx.clone();
         let base = self.base_url.clone();
         let range = self.dash_range;
-        let heat = self.heat_range;
-        self.spawn_read(tx, move || gateway::fetch_usage(&base, range, heat));
+        self.spawn_read(tx, move || gateway::fetch_usage(&base, range));
     }
 
     /// 拉取 RTK 压缩累计统计（/admin/keys → rtk_totals）。harbor 0.3.0 起有；
@@ -655,6 +659,7 @@ impl App {
     /// values, pending mutations, or the user's paused log/trace selections.
     fn refresh_after_reconnect(&mut self) {
         self.fetch_attempts.clear();
+        self.usage_history.retry_now();
         self.models_refreshed_at = None;
         self.fb.last_attempt = None;
         self.logs.last_attempt = None;
@@ -743,6 +748,7 @@ impl App {
         self.usage_loaded_at = None;
         self.usage_loading = false;
         self.usage_pending = false;
+        self.usage_history.clear();
         self.fetch_attempts.clear();
         self.logs.reset();
         self.logs.loading = false;
@@ -802,7 +808,7 @@ impl eframe::App for App {
             self.svc.observe_api(s.ok);
             if s.ok {
                 let recovered = !self.conn_ok;
-                self.snapshot = Some(s);
+                self.snapshot = Some(std::sync::Arc::new(s));
                 self.conn_ok = true;
                 self.conn_err = None;
                 self.last_ok_at = Some(Instant::now());
@@ -1048,6 +1054,7 @@ impl eframe::App for App {
             }
         }
         self.rtk.poll();
+        self.usage_history.poll();
         while let Ok(r) = self.logs_rx.try_recv() {
             self.logs.loading = false;
             if self.logs.pending_reset {
@@ -1065,15 +1072,7 @@ impl eframe::App for App {
             self.trace.loading = false;
             match r {
                 Ok((traces, total)) => {
-                    // Keep user choice across polling, including explicitly collapsed rows.
-                    if !self.trace.initialized {
-                        self.trace.expanded = traces.first().map(|t| t.request_id.clone());
-                        self.trace.initialized = !traces.is_empty();
-                    }
-                    self.trace.traces = traces;
-                    self.trace.total = total;
-                    self.trace.last_success = Some(Instant::now());
-                    self.trace.err = None;
+                    self.trace.apply_traces(traces, total);
                 }
                 Err(e) => self.trace.err = Some(e),
             }
@@ -1121,6 +1120,7 @@ impl eframe::App for App {
                     match self.aui.tab {
                         0 => {
                             if !self.usage_loading && self.fetch_due("usage", 30) { self.spawn_usage(); }
+                            self.usage_history.ensure_analytics(&self.base_url);
                         }
                         1 => { self.tasks.ensure(&self.base_url, gateway::fetch_tasks); }
                         _ => {
@@ -1137,6 +1137,7 @@ impl eframe::App for App {
                 Page::Dashboard => {
                     self.circ.ensure(&self.base_url, gateway::fetch_circuits);
                     if !self.usage_loading && self.fetch_due("usage", 30) { self.spawn_usage(); }
+                    self.usage_history.ensure_dashboard(&self.base_url, self.heat_range);
                 }
                 Page::Reliability => {
                     let base = self.base_url.clone();
@@ -1267,6 +1268,7 @@ impl eframe::App for App {
                             match self.page {
                                 Page::Dashboard => {
                                     self.spawn_usage();
+                                    self.usage_history.force_dashboard(&self.base_url, self.heat_range);
                                     self.spawn_rtk();
                                     self.circ.force(&self.base_url, gateway::fetch_circuits);
                                 }
@@ -1433,7 +1435,8 @@ impl eframe::App for App {
             if widgets::outline_button(ui, i18n::t("进入设置")).clicked() { self.page = Page::Settings; }
             return;
         }
-        let snap: Snapshot = self.snapshot.clone().unwrap_or_default();
+        // Share the immutable snapshot for a frame instead of deep-copying all keys.
+        let snap = self.snapshot.clone().unwrap_or_default();
 
         match self.page {
             Page::Radar => {
@@ -1478,10 +1481,11 @@ impl eframe::App for App {
                 if self.conn_ok {
                     self.rtk.ensure(&self.base_url, gateway::fetch_rtk);
                 }
-                let refresh = dashboard_page::show(
+                let (refresh, range_changed, heat_changed) = dashboard_page::show(
                     ui,
                     &snap,
                     self.usage.as_ref(),
+                    &self.usage_history,
                     self.usage_loading,
                     self.usage_err.as_deref(),
                     self.usage_loaded_at,
@@ -1491,9 +1495,14 @@ impl eframe::App for App {
                     &mut self.heat_range,
                     self.rtk.value.as_ref().and_then(|v| v.as_ref()),
                 );
+                if refresh || range_changed { self.spawn_usage(); }
                 if refresh {
-                    self.spawn_usage();
+                    let _ = self.cmd_tx.send(Cmd::Refresh);
+                    self.usage_history.force_dashboard(&self.base_url, self.heat_range);
                     self.spawn_rtk();
+                    self.circ.force(&self.base_url, gateway::fetch_circuits);
+                } else if heat_changed && self.conn_ok {
+                    self.usage_history.ensure_dashboard(&self.base_url, self.heat_range);
                 }
             }
             Page::Keys => {
@@ -1707,6 +1716,7 @@ impl eframe::App for App {
                     self.analytics.as_ref(),
                     self.tasks.value.as_ref(),
                     self.usage.as_ref(),
+                    &self.usage_history,
                     match self.aui.tab {
                         0 => self.usage_loading,
                         1 => self.tasks.loading,
@@ -1774,7 +1784,7 @@ impl eframe::App for App {
             Page::Settings => {
                 let act = settings_page::show(
                     ui,
-                    self.snapshot.as_ref(),
+                    self.snapshot.as_deref(),
                     self.conn_ok,
                     self.conn_err.as_deref(),
                     self.config.as_ref(),

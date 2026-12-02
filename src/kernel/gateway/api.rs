@@ -536,34 +536,18 @@ fn validate_usage_counts(v: &Value) -> Result<(), String> {
     Ok(())
 }
 
-pub fn fetch_usage(
-    base: &str,
-    range: DashboardRange,
-    heat_range: HeatRange,
-) -> Result<UsageView, String> {
+/// Only the summary and model distribution; histories refresh independently.
+pub fn fetch_usage(base: &str, range: DashboardRange) -> Result<UsageView, String> {
     let window = range.days();
-    // Do not publish an apparently successful all-zero snapshot when a required
-    // statistics endpoint failed. The caller keeps the last good snapshot.
-    fn days_from(v: Value) -> Result<Vec<DayView>, String> {
-        let rows = v["days"].as_array().ok_or_else(|| "Missing daily usage buckets".to_string())?;
-        for row in rows { validate_usage_counts(row)?; }
-        Ok(rows.iter().map(parse_day).collect())
-    }
-    let days = days_from(get_json(base, "/admin/metadata/usage/daily?days=7")?)?;
-    let hourly = get_json(base, "/admin/metadata/usage/hourly?hours=24")?;
-    let hourly_rows = hourly["hours"].as_array().ok_or_else(|| "Missing hourly usage buckets".to_string())?;
-    for row in hourly_rows { validate_usage_counts(row)?; }
-    let hours = hourly_rows.iter().map(|h| HourView {
-            hour: s(&h["hour"]),
-            requests: u(&h["total_requests"]),
-            errors: u(&h["total_errors"]),
-        }).collect();
     let meta = get_json(base, &format!("/admin/metadata/usage?days={window}"))?;
     if !meta["lifetime"].is_object() || !meta["summary"].is_object() {
         return Err("Usage summary or lifetime statistics unavailable".to_string());
     }
     validate_usage_counts(&meta["lifetime"])?;
     validate_usage_counts(&meta["summary"])?;
+    if meta["summary"]["window_days"].as_i64().is_some_and(|days| days != window) {
+        return Err("Gateway returned a different usage window".into());
+    }
     let life = parse_life(&meta["lifetime"]);
     let summary = parse_summary(&meta["summary"]);
     let model_rows = meta["usage"].as_array()
@@ -571,24 +555,40 @@ pub fn fetch_usage(
     for row in model_rows { validate_usage_counts(row)?; }
     let mut models: Vec<ModelUsage> = model_rows.iter().map(parse_model_usage).collect();
     models.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
-    let long_days = days_from(get_json(base, "/admin/metadata/usage/daily?days=365")?)?;
-    let heat_days = match heat_range {
-        HeatRange::Year => long_days.clone(),
-        HeatRange::Week => days.clone(),
-        HeatRange::Month => days_from(get_json(base, "/admin/metadata/usage/daily?days=30")?)?,
-        HeatRange::Day => Vec::new(),
-    };
-    Ok(UsageView {
-        days,
-        hours,
-        life,
-        long_days,
-        heat_days,
-        heat_range,
-        summary,
-        models,
-        range,
-    })
+    Ok(UsageView { life, summary, models, range })
+}
+
+fn fetch_usage_days(base: &str, days: u32) -> Result<Vec<DayView>, String> {
+    let v = get_json(base, &format!("/admin/metadata/usage/daily?days={days}"))?;
+    let rows = v["days"].as_array().ok_or_else(|| "Missing daily usage buckets".to_string())?;
+    for row in rows {
+        validate_usage_counts(row)?;
+        if row["date"].as_str().and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()).is_none() {
+            return Err("Missing or invalid daily usage date".into());
+        }
+    }
+    let mut out: Vec<_> = rows.iter().map(parse_day).collect();
+    out.sort_by(|a, b| a.date.cmp(&b.date));
+    Ok(out)
+}
+
+pub fn fetch_usage_week(base: &str) -> Result<Vec<DayView>, String> { fetch_usage_days(base, 7) }
+pub fn fetch_usage_year(base: &str) -> Result<Vec<DayView>, String> { fetch_usage_days(base, 365) }
+
+pub fn fetch_usage_hours(base: &str) -> Result<Vec<HourView>, String> {
+    let v = get_json(base, "/admin/metadata/usage/hourly?hours=24")?;
+    let rows = v["hours"].as_array().ok_or_else(|| "Missing hourly usage buckets".to_string())?;
+    for row in rows {
+        validate_usage_counts(row)?;
+        if !row["hour"].as_str().is_some_and(|h| !h.is_empty()) {
+            return Err("Missing hourly usage time".into());
+        }
+    }
+    Ok(rows.iter().map(|h| HourView {
+        hour: s(&h["hour"]),
+        requests: u(&h["total_requests"]),
+        errors: u(&h["total_errors"]),
+    }).collect())
 }
 
 // ── 可靠性 ───────────────────────────────────────────────────────────

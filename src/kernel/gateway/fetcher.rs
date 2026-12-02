@@ -217,7 +217,11 @@ impl<T: Send + 'static> Fetcher<T> {
     /// Retry at most once per 30 seconds after completion, including failures.
     /// Keep loaded_at as the timestamp of the last successful value.
     pub fn ensure(&mut self, base: &str, f: fn(&str) -> Result<T, String>) -> bool {
-        let stale = self.last_finished.map_or(true, |t| t.elapsed() >= Duration::from_secs(30));
+        self.ensure_every(base, f, Duration::from_secs(30))
+    }
+
+    pub fn ensure_every(&mut self, base: &str, f: fn(&str) -> Result<T, String>, interval: Duration) -> bool {
+        let stale = self.last_finished.map_or(true, |t| t.elapsed() >= interval);
         if stale && !self.loading {
             self.load(base, f);
             true
@@ -265,11 +269,91 @@ impl<T: Send + 'static> Fetcher<T> {
     }
 }
 
+/// Separate history caches: one failed or slow endpoint cannot block the summary.
+pub struct UsageHistory {
+    pub week: Fetcher<Vec<DayView>>,
+    pub year: Fetcher<Vec<DayView>>,
+    pub hours: Fetcher<Vec<HourView>>,
+}
+
+impl UsageHistory {
+    pub fn new(repaint: Repaint) -> Self {
+        Self {
+            week: Fetcher::with_repaint(repaint.clone()),
+            year: Fetcher::with_repaint(repaint.clone()),
+            hours: Fetcher::with_repaint(repaint),
+        }
+    }
+    pub fn poll(&mut self) {
+        self.week.poll();
+        self.year.poll();
+        self.hours.poll();
+    }
+    pub fn clear(&mut self) {
+        self.week.clear();
+        self.year.clear();
+        self.hours.clear();
+    }
+    pub fn retry_now(&mut self) {
+        self.week.retry_now();
+        self.year.retry_now();
+        self.hours.retry_now();
+    }
+    pub fn ensure_dashboard(&mut self, base: &str, heat: HeatRange) {
+        self.year.ensure_every(base, super::api::fetch_usage_year, Duration::from_secs(300));
+        match heat {
+            HeatRange::Week => { self.week.ensure(base, super::api::fetch_usage_week); }
+            HeatRange::Day => { self.hours.ensure(base, super::api::fetch_usage_hours); }
+            _ => {}
+        }
+    }
+    pub fn force_dashboard(&mut self, base: &str, heat: HeatRange) {
+        self.year.force(base, super::api::fetch_usage_year);
+        match heat {
+            HeatRange::Week => self.week.force(base, super::api::fetch_usage_week),
+            HeatRange::Day => self.hours.force(base, super::api::fetch_usage_hours),
+            _ => {}
+        }
+    }
+    pub fn ensure_analytics(&mut self, base: &str) {
+        self.week.ensure(base, super::api::fetch_usage_week);
+        self.hours.ensure(base, super::api::fetch_usage_hours);
+    }
+    pub fn force_analytics(&mut self, base: &str) {
+        self.week.force(base, super::api::fetch_usage_week);
+        self.hours.force(base, super::api::fetch_usage_hours);
+    }
+}
+
+/// Harbor's calendar buckets are sorted oldest first.
+pub fn last_days(days: &[DayView], count: usize) -> &[DayView] {
+    &days[days.len().saturating_sub(count)..]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn sample(_: &str) -> Result<u32, String> { Ok(7) }
+
+    #[test]
+    fn historical_cache_has_its_own_interval() {
+        let mut f = Fetcher::<u32>::default();
+        f.tx.send(Ok(1)).unwrap();
+        assert!(f.poll());
+        f.last_finished = Some(Instant::now() - Duration::from_secs(60));
+        assert!(!f.ensure_every("test", sample, Duration::from_secs(300)));
+        assert_eq!(f.value, Some(1));
+        assert!(f.ensure_every("test", sample, Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn month_reuses_recent_buckets() {
+        let rows: Vec<_> = (0..365).map(|n| DayView { requests: n, ..Default::default() }).collect();
+        assert_eq!(last_days(&rows, 30).len(), 30);
+        assert_eq!(last_days(&rows, 30)[0].requests, 335);
+        assert!(last_days(&[], 30).is_empty());
+    }
 
     #[test]
     fn recovery_backoff_is_bounded_and_first_retry_is_quick() {

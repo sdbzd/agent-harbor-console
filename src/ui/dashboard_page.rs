@@ -17,6 +17,7 @@ pub fn show(
     ui: &mut Ui,
     snap: &Snapshot,
     usage: Option<&UsageView>,
+    history: &crate::gateway::UsageHistory,
     loading: bool,
     usage_err: Option<&str>,
     usage_loaded_at: Option<std::time::Instant>,
@@ -25,7 +26,7 @@ pub fn show(
     range: &mut DashboardRange,
     heat: &mut HeatRange,
     rtk: Option<&RtkView>,
-) -> bool {
+) -> (bool, bool, bool) {
     let mut refresh = false;
     let mut range_changed = false;
     let mut heat_changed = false;
@@ -80,20 +81,22 @@ pub fn show(
                     if let Some(e) = usage_err {
                         ui.colored_label(AMBER, i18n::tf("用量读取失败：{}", &[&e]));
                     }
-                    metric_grid(ui, usage);
+                    metric_grid(ui, usage, history.year.value.as_deref());
+                    muted(ui, i18n::t("近365天活跃统计"));
+                    fetch_freshness(ui, &history.year);
                     if rtk.is_some() {
                         ui.add_space(10.0);
                         rtk_card(ui, rtk);
                     }
                     ui.add_space(12.0);
-                    if activity_card(ui, usage, heat) {
+                    if activity_card(ui, history, heat) {
                         heat_changed = true;
                     }
                     ui.add_space(12.0);
                     model_distribution(ui, usage);
                     ui.add_space(8.0);
     });
-    refresh || range_changed || heat_changed
+    (refresh, range_changed, heat_changed)
 }
 
 // ── ③ 统计范围 ───────────────────────────────────────────────────────
@@ -315,7 +318,7 @@ fn health_snapshot(ui: &mut Ui, snap: &Snapshot) {
 
 // ── ③ 用量指标 ───────────────────────────────────────────────────────
 
-fn metric_grid(ui: &mut Ui, usage: Option<&UsageView>) {
+fn metric_grid(ui: &mut Ui, usage: Option<&UsageView>, long_days: Option<&[DayView]>) {
     let Some(u) = usage else {
         card(ui, |ui| {
             muted(
@@ -326,8 +329,12 @@ fn metric_grid(ui: &mut Ui, usage: Option<&UsageView>) {
         return;
     };
     let s = &u.summary;
-    let active = u.long_days.iter().filter(|d| d.requests > 0).count();
-    let (cur, longest) = streak(&u.long_days);
+    let activity = long_days.map(|days| {
+        let active = days.iter().filter(|d| d.requests > 0).count();
+        let (cur, longest) = streak(days);
+        (active, cur, longest)
+    });
+    let display = |n: Option<usize>| n.map(|n| fmt_num(n as u64)).unwrap_or_else(|| "—".into());
     let rate = if s.requests > 0 {
         format!("{:.1}%", s.success as f64 / s.requests as f64 * 100.0)
     } else {
@@ -354,9 +361,9 @@ fn metric_grid(ui: &mut Ui, usage: Option<&UsageView>) {
             i18n::t("有调用记录").to_string(),
             TEXT,
         ),
-        (i18n::t("活跃天数"), fmt_num(active as u64), i18n::t("近365天").to_string(), TEXT),
-        (i18n::t("当前连续"), fmt_num(cur as u64), i18n::t("近365天").to_string(), AMBER),
-        (i18n::t("最长连续"), fmt_num(longest as u64), i18n::t("近365天").to_string(), GREEN),
+        (i18n::t("活跃天数"), display(activity.map(|v| v.0)), i18n::t("近365天").to_string(), TEXT),
+        (i18n::t("当前连续"), display(activity.map(|v| v.1)), i18n::t("近365天").to_string(), AMBER),
+        (i18n::t("最长连续"), display(activity.map(|v| v.2)), i18n::t("近365天").to_string(), GREEN),
     ];
     dashboard_cards(ui, &cards);
     ui.add_space(2.0);
@@ -396,83 +403,52 @@ fn streak(days: &[DayView]) -> (usize, usize) {
 /// 活跃度卡片。返回热力图档位是否被切换。
 ///
 /// 热力图档位（年 / 月 / 7日 / 日）是**独立**的，不受顶部「统计范围」影响。
-fn activity_card(ui: &mut Ui, usage: Option<&UsageView>, heat: &mut HeatRange) -> bool {
+fn activity_card(ui: &mut Ui, history: &crate::gateway::UsageHistory, heat: &mut HeatRange) -> bool {
     let mut changed = false;
-    let h = *heat;
     card(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(i18n::t("活跃度")).size(14.0).strong());
-            ui.add_space(8.0);
-            let idx = segmented(ui, &HeatRange::labels(), h.index());
-            if idx != h.index() {
+            let idx = segmented(ui, &HeatRange::labels(), heat.index());
+            if idx != heat.index() {
                 *heat = HeatRange::from_index(idx);
                 changed = true;
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                // 文案里带上「有数据的天数」：365 格热力图里只有 4 天有数据时，
-                // 用户会以为右侧大片空白是没画出来。如实说明「其中 N 天有请求」。
-                let active = usage
-                    .map(|u| {
-                        u.heat_days
-                            .iter()
-                            .filter(|d| d.requests > 0)
-                            .count()
-                    })
-                    .unwrap_or(0);
-                let displayed = usage.map(|u| u.heat_range).unwrap_or(h);
-                let caption = match displayed {
-                    HeatRange::Day => i18n::t("近 24 小时 · 每格一小时 · 颜色越深请求越多").to_string(),
-                    HeatRange::Week => {
-                        i18n::t("近 7 天 · 每格一天 · 颜色越深请求越多").to_string()
-                    }
-                    HeatRange::Month => {
-                        i18n::t("近 30 天 · 每格一天 · 颜色越深请求越多").to_string()
-                    }
-                    HeatRange::Year => {
-                        i18n::tf("近 365 天 · 每格一天 · 其中 {} 天有请求", &[&active])
-                    }
-                };
-                muted(ui, &caption);
-                if usage.is_some_and(|u| u.heat_range != *heat) {
-                    muted(ui, i18n::t("显示上次统计周期的数据"));
-                }
-            });
         });
-        ui.add_space(8.0);
-        let Some(u) = usage else {
-            muted(ui, i18n::t("暂无活跃数据"));
-            return;
+        let caption = match *heat {
+            HeatRange::Day => i18n::t("近 24 小时 · 每格一小时 · 颜色越深请求越多"),
+            HeatRange::Week => i18n::t("近 7 天 · 每格一天 · 颜色越深请求越多"),
+            HeatRange::Month => i18n::t("近 30 天 · 每格一天 · 颜色越深请求越多"),
+            HeatRange::Year => i18n::t("近 365 天"),
         };
-        let cells = heat_cells(u);
+        muted(ui, caption);
+        match *heat {
+            HeatRange::Day => fetch_freshness(ui, &history.hours),
+            HeatRange::Week => fetch_freshness(ui, &history.week),
+            _ => fetch_freshness(ui, &history.year),
+        }
+        let cells = match *heat {
+            HeatRange::Day => history.hours.value.as_deref().unwrap_or(&[]).iter()
+                .map(|h| (h.hour.get(5..16).unwrap_or(&h.hour).to_string(), h.requests)).collect::<Vec<_>>(),
+            mode => {
+                let days = if mode == HeatRange::Week {
+                    history.week.value.as_deref().unwrap_or(&[])
+                } else {
+                    history.year.value.as_deref().unwrap_or(&[])
+                };
+                let days = if mode == HeatRange::Month { crate::gateway::last_days(days, 30) } else { days };
+                days.iter().map(|d| (d.date.clone(), d.requests)).collect()
+            }
+        };
         if cells.is_empty() {
             muted(ui, i18n::t("暂无活跃数据"));
             return;
         }
+        ui.add_space(8.0);
         heatmap(ui, &cells);
         ui.add_space(8.0);
         heat_legend(ui);
     });
     changed
-}
-
-/// 把 UsageView 映射成热力图格子：日档用 24 小时桶，其余用天桶。
-fn heat_cells(u: &UsageView) -> Vec<(String, u64)> {
-    match u.heat_range {
-        HeatRange::Day => u
-            .hours
-            .iter()
-            .map(|h| {
-                // 小时桶原文是 "2026-11-10 20:00:00"，tooltip 里只留 "11-10 20:00"
-                let label = h.hour.get(5..16).unwrap_or(&h.hour).to_string();
-                (label, h.requests)
-            })
-            .collect(),
-        _ => u
-            .heat_days
-            .iter()
-            .map(|d| (d.date.clone(), d.requests))
-            .collect(),
-    }
 }
 
 /// 格子数 > 31 时用 7 行（周一→周日）× 周列，按首日星期对齐；

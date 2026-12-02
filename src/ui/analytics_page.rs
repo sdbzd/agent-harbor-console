@@ -20,6 +20,7 @@ pub fn show(
     analytics: Option<&AnalyticsView>,
     tasks: Option<&Vec<TaskView>>,
     usage: Option<&UsageView>,
+    history: &crate::gateway::UsageHistory,
     loading: bool,
     usage_err: Option<&str>,
     usage_loaded_at: Option<std::time::Instant>,
@@ -65,7 +66,7 @@ pub fn show(
                     egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
                 )
                 .show(ui, |ui| match aui.tab {
-                    0 => tab_usage(ui, usage),
+                    0 => tab_usage(ui, usage, history),
                     1 => tab_tasks(ui, tasks, aui),
                     2 => tab_models(ui, analytics),
                     _ => tab_meta(ui, snap, analytics),
@@ -76,7 +77,7 @@ pub fn show(
 
 // ── 用量 ─────────────────────────────────────────────────────────────
 
-fn tab_usage(ui: &mut Ui, usage: Option<&UsageView>) {
+fn tab_usage(ui: &mut Ui, usage: Option<&UsageView>, history: &crate::gateway::UsageHistory) {
     // 【准确显示 · 勿回退】这四张卡必须同源。
     // 旧实现用 `snap.total_requests` / `snap.total_errors`（网关进程内 `AtomicU64`，
     // 重启归零）配「累计 token」（`model_usage` 的**全生命周期**，365 天），
@@ -126,10 +127,10 @@ fn tab_usage(ui: &mut Ui, usage: Option<&UsageView>) {
         ui.set_width(ui.available_width());
         section_title(ui, i18n::t("近 7 天请求"), i18n::t("柱高 = 请求，红 = 错误"));
         ui.add_space(8.0);
-        let items: Vec<(String, f32, f32)> = usage
-            .map(|u| {
-                u.days
-                    .iter()
+        fetch_freshness(ui, &history.week);
+        let items: Vec<(String, f32, f32)> = history.week.value.as_ref()
+            .map(|days| {
+                days.iter()
                     .map(|d| {
                         (
                             d.date.get(5..).unwrap_or(&d.date).to_string(),
@@ -148,7 +149,7 @@ fn tab_usage(ui: &mut Ui, usage: Option<&UsageView>) {
         ui.set_width(ui.available_width());
         section_title(ui, i18n::t("每日明细"), i18n::t("请求 / 成功 / 错误 / token"));
         ui.add_space(8.0);
-        let days = usage.map(|u| u.days.as_slice()).unwrap_or(&[]);
+        let days = history.week.value.as_deref().unwrap_or(&[]);
         if days.is_empty() {
             muted(ui, i18n::t("暂无用量记录"));
             return;
@@ -184,14 +185,13 @@ fn tab_usage(ui: &mut Ui, usage: Option<&UsageView>) {
     });
     ui.add_space(14.0);
 
-    if let Some(u) = usage {
-        if !u.hours.is_empty() {
+    {
             card(ui, |ui| {
                 ui.set_width(ui.available_width());
                 section_title(ui, i18n::t("近 24 小时"), i18n::t("按小时聚合"));
                 ui.add_space(8.0);
-                let items: Vec<(String, f32, f32)> = u
-                    .hours
+                fetch_freshness(ui, &history.hours);
+                let items: Vec<(String, f32, f32)> = history.hours.value.as_deref().unwrap_or(&[])
                     .iter()
                     .map(|h| {
                         (
@@ -203,7 +203,6 @@ fn tab_usage(ui: &mut Ui, usage: Option<&UsageView>) {
                     .collect();
                 bar_chart(ui, &items, 200.0, BLUE, RED);
             });
-        }
     }
 }
 

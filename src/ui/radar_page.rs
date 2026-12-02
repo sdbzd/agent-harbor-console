@@ -1,8 +1,8 @@
-//! Read-only Radar management page. Discovery and verification belong to Gateway.
+//! Radar catalog and explicit navigation to the existing local management workflow.
 use crate::gateway::{self, Fetcher, RadarCatalog};
 use crate::kernel::i18n::{t, tf};
 use crate::theme::*;
-use crate::widgets::{page_header, primary_button};
+use crate::widgets::{page_header, primary_button, outline_button_enabled};
 use egui::{Frame, Margin, RichText, Ui};
 
 #[derive(Default)]
@@ -31,12 +31,22 @@ fn connection_label(status: &str) -> &'static str {
     }
 }
 
-pub fn show(ui: &mut Ui, state: &mut RadarUi) -> bool {
-    let mut refresh = false;
+pub enum RadarAction {
+    None,
+    Refresh,
+    Draft { id: String, adapter: String },
+    AddKey(String),
+    ManageKeys(String),
+    DiscoverModels(String),
+    ManageModels(String),
+}
+
+pub fn show(ui: &mut Ui, state: &mut RadarUi, connected: bool, busy: bool) -> RadarAction {
+    let mut action = RadarAction::None;
     Frame::new().inner_margin(Margin::symmetric(28, 14)).show(ui, |ui| {
         page_header(ui, t("资源雷达"), t("发现候选资源，复用网关的渠道和密钥管理"), |ui| {
             if ui.add_enabled_ui(!state.data.loading, |ui| primary_button(ui, t("刷新")).clicked()).inner {
-                refresh = true;
+                action = RadarAction::Refresh;
             }
             if state.data.loading { ui.spinner(); }
         });
@@ -108,8 +118,29 @@ pub fn show(ui: &mut Ui, state: &mut RadarUi) -> bool {
                     // v1 seed explicitly marks all quotas/policies unverified.
                     ui.label(tf("政策状态：{}", &[&resource.policy_status]));
                     ui.label(if resource.quota.is_none() { t("额度未知") } else { t("已返回额度元数据，仍需核实") });
+                    if resource.configured_channels.is_empty() {
+                        // Public metadata is a lead, not trusted routing configuration.
+                        if outline_button_enabled(ui, t("新建渠道草稿"), !busy).clicked() {
+                            action = RadarAction::Draft { id: resource.id.clone(), adapter: resource.adapter_hint.clone() };
+                        }
+                        ui.label(RichText::new(t("先核对官方文档、调用地址与收费政策，再手动填写 Key。")).small().color(TEXT_MUTED));
+                    }
                     for channel in &resource.configured_channels {
                         ui.label(tf("渠道 {} · {} · {} 个配置密钥", &[&channel.name, &if channel.enabled { t("已启用") } else { t("已停用") }, &channel.configured_key_count]));
+                        ui.horizontal_wrapped(|ui| {
+                            if outline_button_enabled(ui, t("添加密钥"), !busy).clicked() {
+                                action = RadarAction::AddKey(channel.name.clone());
+                            }
+                            if outline_button_enabled(ui, t("管理密钥"), !busy).clicked() {
+                                action = RadarAction::ManageKeys(channel.name.clone());
+                            }
+                            if outline_button_enabled(ui, t("刷新模型"), !busy && connected && channel.enabled && channel.configured_key_count > 0).clicked() {
+                                action = RadarAction::DiscoverModels(channel.name.clone());
+                            }
+                            if outline_button_enabled(ui, t("查看模型"), !busy && connected).clicked() {
+                                action = RadarAction::ManageModels(channel.name.clone());
+                            }
+                        });
                     }
                     for (label, url) in [(t("官方获取入口"), &resource.official_portal), (t("官方文档"), &resource.official_docs)] {
                         if gateway::public_https_link(url) {
@@ -122,5 +153,5 @@ pub fn show(ui: &mut Ui, state: &mut RadarUi) -> bool {
             if count == 0 { ui.label(t("没有匹配的候选资源")); }
         });
     });
-    refresh
+    action
 }

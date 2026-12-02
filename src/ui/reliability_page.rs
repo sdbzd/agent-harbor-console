@@ -165,68 +165,57 @@ fn tab_analysis(ui: &mut Ui, snap: &Snapshot, a: Option<&AnalysisView>) {
     });
     ui.add_space(14.0);
 
-    ui.horizontal_top(|ui| {
-        let left_w = (ui.available_width() * 0.60).max(320.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(left_w, 300.0),
-            Layout::top_down(Align::Min),
-            |ui| {
-                card(ui, |ui| {
-                    ui.set_width(left_w - 30.0);
-                    section_title(ui, i18n::t("错误分类"), i18n::t("按上游返回归类"));
-                    ui.add_space(8.0);
-                    match a {
-                        Some(a) if !a.top_error_categories.is_empty() => {
-                            let max = a
-                                .top_error_categories
-                                .iter()
-                                .map(|(_, n)| *n)
-                                .max()
-                                .unwrap_or(0) as f32;
-                            for (k, n) in &a.top_error_categories {
-                                hbar(ui, k, *n as f32, max, RED);
-                            }
-                        }
-                        _ => {
-                            muted(ui, i18n::t("暂无错误记录"));
-                        }
-                    }
-                });
-            },
-        );
-        ui.add_space(12.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(ui.available_width(), 300.0),
-            Layout::top_down(Align::Min),
-            |ui| {
-                card(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    section_title(ui, i18n::t("修复建议"), i18n::t("网关自动生成"));
-                    ui.add_space(8.0);
-                    match a {
-                        Some(a) if !a.recommendations.is_empty() => {
-                            for r in &a.recommendations {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new("•").small().color(AMBER));
-                                    ui.add(Label::new(RichText::new(r).small().color(TEXT)).wrap());
-                                });
-                            }
-                        }
-                        _ => {
-                            muted(ui, i18n::t("暂无建议"));
+    // Equal-height columns keep the hot-deployment table close to the overview.
+    let errors = |ui: &mut Ui| {
+        crate::widgets::section_card(ui, |ui| {
+            ui.set_min_height(316.0);
+            section_title(ui, i18n::t("错误分类"), i18n::t("按上游返回归类"));
+            ui.add_space(8.0);
+            match a {
+                Some(a) if !a.top_error_categories.is_empty() => {
+                    let max = a.top_error_categories.iter().map(|(_, n)| *n).max().unwrap_or(0) as f32;
+                    for (k, n) in &a.top_error_categories { hbar(ui, k, *n as f32, max, RED); }
+                }
+                _ => muted(ui, i18n::t("暂无错误记录")),
+            }
+        });
+    };
+    let recommendations = |ui: &mut Ui| {
+        crate::widgets::section_card(ui, |ui| {
+            ui.set_min_height(316.0);
+            section_title(ui, i18n::t("修复建议"), i18n::t("网关自动生成"));
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().id_salt("repair_recommendations")
+                .max_height(208.0).auto_shrink([false, false]).show(ui, |ui| {
+                match a {
+                    Some(a) if !a.recommendations.is_empty() => {
+                        for r in &a.recommendations {
+                            ui.horizontal_top(|ui| {
+                                ui.label(RichText::new("•").color(BLUE));
+                                ui.add(Label::new(RichText::new(r).size(12.0).color(TEXT)).wrap());
+                            });
+                            ui.add_space(3.0);
                         }
                     }
-                    ui.add_space(10.0);
-                    divider(ui);
-                    ui.add_space(8.0);
-                    section_title(ui, i18n::t("网关累计"), i18n::t("来自 /admin/status"));
-                    ui.add_space(4.0);
-                    kv(ui, i18n::t("总请求"), &fmt_num(snap.total_requests));
-                    kv(ui, i18n::t("总错误"), &fmt_num(snap.total_errors));
-                });
-            },
-        );
-    });
+                    _ => muted(ui, i18n::t("暂无建议")),
+                }
+            });
+            divider(ui);
+            ui.add_space(5.0);
+            section_title(ui, i18n::t("网关累计"), i18n::t("来自 /admin/status"));
+            ui.horizontal_wrapped(|ui| {
+                kv(ui, i18n::t("总请求"), &fmt_num(snap.total_requests));
+                kv(ui, i18n::t("总错误"), &fmt_num(snap.total_errors));
+            });
+        });
+    };
+    if ui.available_width() >= 740.0 {
+        ui.columns(2, |columns| { errors(&mut columns[0]); recommendations(&mut columns[1]); });
+    } else {
+        errors(ui);
+        ui.add_space(10.0);
+        recommendations(ui);
+    }
     ui.add_space(14.0);
 
     // ── 热点部署 ──
@@ -239,16 +228,17 @@ fn tab_analysis(ui: &mut Ui, snap: &Snapshot, a: Option<&AnalysisView>) {
             muted(ui, i18n::t("暂无热点部署"));
             return;
         }
+        let w = ui.available_width();
         data_table(
             ui,
             "rel_hot",
-            &[Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::remainder()],
+            &[Column::initial(w * 0.25), Column::initial(w * 0.12), Column::initial(w * 0.25), Column::initial(w * 0.07), Column::initial(w * 0.07), Column::remainder()],
             420.0,
         )
         .header(30.0, |mut h| {
             for t in [i18n::t("部署"), i18n::t("供应商"), i18n::t("模型"), i18n::t("尝试"), i18n::t("失败"), i18n::t("错误分类")] {
                 h.col(|ui| {
-                    ui.label(RichText::new(t).size(11.5).color(TEXT_MUTED));
+                    ui.label(RichText::new(t).size(12.0).strong().color(TEXT));
                 });
             }
         })
@@ -256,13 +246,13 @@ fn tab_analysis(ui: &mut Ui, snap: &Snapshot, a: Option<&AnalysisView>) {
             body.rows(30.0, hot.len(), |mut row| {
                 let h = &hot[row.index()];
                 row.col(|ui| {
-                    ui.add(Label::new(RichText::new(&h.deployment).size(12.0)).truncate());
+                    ui.add(Label::new(RichText::new(&h.deployment).size(12.0)).truncate()).on_hover_text(&h.deployment);
                 });
                 row.col(|ui| {
-                    ui.add(Label::new(RichText::new(&h.provider).size(11.5)).truncate());
+                    ui.add(Label::new(RichText::new(&h.provider).size(11.5)).truncate()).on_hover_text(&h.provider);
                 });
                 row.col(|ui| {
-                    ui.add(Label::new(RichText::new(&h.model_id).size(11.5)).truncate());
+                    ui.add(Label::new(RichText::new(&h.model_id).size(11.5)).truncate()).on_hover_text(&h.model_id);
                 });
                 row.col(|ui| muted(ui, &fmt_num(h.attempts)));
                 row.col(|ui| {
@@ -349,7 +339,7 @@ fn tab_circuits(ui: &mut Ui, circuits: Option<&Vec<CircuitView>>, act: &mut Opti
             .header(30.0, |mut h| {
                 for t in [i18n::t("键"), i18n::t("状态"), i18n::t("失败次数"), i18n::t("说明"), i18n::t("操作")] {
                     h.col(|ui| {
-                        ui.label(RichText::new(t).size(11.5).color(TEXT_MUTED));
+                        ui.label(RichText::new(t).size(12.0).strong().color(TEXT));
                     });
                 }
             })
@@ -452,7 +442,7 @@ fn tab_deployments(ui: &mut Ui, deployments: Option<&Vec<DeploymentView>>) {
                 i18n::t("最近成功"),
             ] {
                 h.col(|ui| {
-                    ui.label(RichText::new(t).size(11.5).color(TEXT_MUTED));
+                    ui.label(RichText::new(t).size(12.0).strong().color(TEXT));
                 });
             }
         })
@@ -547,7 +537,7 @@ fn tab_attempts(
                     .header(28.0, |mut h| {
                         for t in [i18n::t("分类"), i18n::t("供应商"), i18n::t("模型"), i18n::t("次数")] {
                             h.col(|ui| {
-                                ui.label(RichText::new(t).size(11.5).color(TEXT_MUTED));
+                                ui.label(RichText::new(t).size(12.0).strong().color(TEXT));
                             });
                         }
                     })
@@ -607,7 +597,7 @@ fn tab_attempts(
                 i18n::t("时间"),
             ] {
                 h.col(|ui| {
-                    ui.label(RichText::new(t).size(11.5).color(TEXT_MUTED));
+                    ui.label(RichText::new(t).size(12.0).strong().color(TEXT));
                 });
             }
         })

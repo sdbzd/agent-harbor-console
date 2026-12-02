@@ -772,8 +772,8 @@ impl eframe::App for App {
             self.fb.saving = false;
             match r {
                 Ok(()) => {
-                    self.fb.saved = Some(i18n::t("已保存(热生效)").into());
-                    self.toast = Some((i18n::t("兜底规则已保存").into(), theme::GREEN, Instant::now()));
+                    self.fb.saved = Some(i18n::t("运行态规则已回读确认").into());
+                    self.toast = Some((i18n::t("运行态规则已回读确认").into(), theme::GREEN, Instant::now()));
                     self.spawn_fallbacks();
                 }
                 Err(e) => {
@@ -1712,15 +1712,32 @@ impl eframe::App for App {
                     }
                     settings_page::Action::FetchRules => self.spawn_rules(),
                     settings_page::Action::PutRule { provider, rule_key, rule_value } => {
-                        let tx = self.act_tx.clone();
-                        let base = self.base_url.clone();
-                        std::thread::spawn(move || {
-                            let r = gateway::put_provider_rule(&base, &provider, &rule_key, &rule_value)
-                                .map(|_| format!("规则已保存：{provider} · {rule_key} = {rule_value}（下一同步周期生效）"));
-                            let _ = tx.send(r);
-                        });
-                        // 写后重拉，面板显示落库真值
-                        self.spawn_rules();
+                        if !self.sui.rules_loading {
+                            self.sui.rules_loading = true;
+                            let tx = self.act_tx.clone();
+                            let rules_tx = self.rules_tx.clone();
+                            let base = self.base_url.clone();
+                            let repaint = ctx.clone();
+                            std::thread::spawn(move || {
+                                match gateway::put_provider_rule(&base, &provider, &rule_key, &rule_value) {
+                                    Ok(_) => {
+                                        let r = gateway::fetch_provider_rules(&base);
+                                        let confirmed = r.as_ref().ok().and_then(|v| v["providers"].get(&provider))
+                                            .and_then(|v| v.as_array()).is_some_and(|rows| rows.iter().any(|row| {
+                                                row["rule_key"].as_str() == Some(rule_key.trim())
+                                                    && row["rule_value"].as_str() == Some(rule_value.trim())
+                                                    && row["source"].as_str() == Some("manual")
+                                            }));
+                                        let _ = tx.send(if confirmed {
+                                            Ok(i18n::tf("规则库已回读确认，待同步：{} / {}", &[&provider, &rule_key]))
+                                        } else { Err(i18n::t("规则写入已应答，但回读未确认").into()) });
+                                        let _ = rules_tx.send(r);
+                                    }
+                                    Err(e) => { let _ = rules_tx.send(Err(e)); }
+                                }
+                                repaint.request_repaint();
+                            });
+                        }
                     }
                 }
             }

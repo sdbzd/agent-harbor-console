@@ -25,6 +25,11 @@ pub struct Settings {
     /// 用户 2026-12-02 要求两种模式自由切换，偏好记住。
     #[serde(default)]
     pub keys_list_mode: Option<bool>,
+    /// Missing values keep backwards-compatible desktop defaults.
+    #[serde(default)]
+    pub auto_start_gateway: Option<bool>,
+    #[serde(default)]
+    pub close_to_tray: Option<bool>,
 }
 
 impl Settings {
@@ -112,5 +117,12 @@ pub fn save_poll_secs(v: u64) -> std::io::Result<()> {
 pub fn save_keys_list_mode(v: bool) -> std::io::Result<()> {
     let mut s = load();
     s.keys_list_mode = Some(v);
+    save(&s)
+}
+
+pub fn save_desktop(auto_start: bool, close_to_tray: bool) -> std::io::Result<()> {
+    let mut s = load();
+    s.auto_start_gateway = Some(auto_start);
+    s.close_to_tray = Some(close_to_tray);
     save(&s)
 }

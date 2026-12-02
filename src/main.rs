@@ -721,7 +721,11 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(if self.svc.busy() || self.svc.starting.is_some() { 200 } else { 1500 }));
         }
         if let Some(result) = self.svc.msg.take() {
-            let _ = self.cmd_tx.send(Cmd::Refresh);
+            // An outstanding status request may belong to the process before restart.
+            let repaint_ctx = ctx.clone();
+            let repaint = kernel::repaint::repaint_fn(move || repaint_ctx.request_repaint());
+            (self.cmd_tx, self.snap_rx) = gateway::spawn_poller(repaint, self.base_url.clone(), self.poll_secs);
+            self.invalidate();
             self.toast = Some(match result {
                 Ok(m) => (m, theme::AMBER, Instant::now()),
                 Err(e) => (e, theme::RED, Instant::now()),
@@ -1327,7 +1331,7 @@ impl eframe::App for App {
         // 所以不能被连接屏挡住；其余页面是纯 API 数据面，没连上就先给连接屏。
         if self.snapshot.is_none() && !self.page.file_backed() && self.page != Page::Radar {
             let sa = connection_screen(ui, &self.base_url, self.conn_err.as_deref(), &mut self.svc);
-            self.apply_svc(sa);
+            self.apply_svc(sa, &ctx);
             return;
         }
         if !self.conn_ok {
@@ -1651,7 +1655,7 @@ impl eframe::App for App {
                     &self.io,
                 );
                 match act {
-                    settings_page::Action::Svc(a) => self.apply_svc(a),
+                    settings_page::Action::Svc(a) => self.apply_svc(a, &ctx),
                     settings_page::Action::Note(result) => {
                         self.toast = Some(match result {
                             Ok(msg) => (msg, theme::AMBER, Instant::now()),
@@ -1819,7 +1823,7 @@ mod navigation_tests {
 
 impl App {
     /// 执行「后端服务」区块按钮的意图，并把结果打进状态栏
-    fn apply_svc(&mut self, a: gwsrv::SvcAction) {
+    fn apply_svc(&mut self, a: gwsrv::SvcAction, ctx: &egui::Context) {
         use gwsrv::SvcAction as A;
         let out = match a {
             A::None => None,
@@ -1848,7 +1852,8 @@ impl App {
                             }
                             self.svc.set_target(&self.base_url);
                             self.svc.rescan();
-                            let repaint = kernel::repaint::repaint_fn(|| {});
+                            let repaint_ctx = ctx.clone();
+                            let repaint = kernel::repaint::repaint_fn(move || repaint_ctx.request_repaint());
                             (self.cmd_tx, self.snap_rx) = gateway::spawn_poller(repaint, self.base_url.clone(), self.poll_secs);
                             self.invalidate();
                             Some((i18n::t("服务目录已更新，重启控制台仍生效").into(), theme::GREEN))

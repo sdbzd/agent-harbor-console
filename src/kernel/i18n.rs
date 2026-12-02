@@ -110,6 +110,11 @@ fn table() -> &'static HashMap<&'static str, &'static str> {
 ///
 /// 按页面分组，新增文案时把对应条目加到对应分组里。
 pub static EN: &[(&str, &str)] = &[
+    ("渠道状态、配额与密钥操作", "Channel health, quota and key operations"),
+    ("批量验证请求：{} 成功 / {} 失败", "Validation requests: {} succeeded / {} failed"),
+    ("正在批量验证…", "Validating keys…"),
+    ("候选资源", "Candidate resources"),
+    ("上次成功读取：{} 秒前", "Last successful read: {}s ago"),
     ("工作台", "Workspace"),
     ("资源管理", "Resources"),
     ("路由调度", "Routing"),

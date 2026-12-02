@@ -203,19 +203,23 @@ fn draw_workflow(ui: &mut egui::Ui, st: &mut TraceState, nodes: &[AttemptNode], 
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(100)); // 持续重绘驱动动画
     let avail = ui.available_width();
     let n = nodes.len().max(1);
-    let node_w = ((avail - 24.0) / n as f32).min(190.0).max(120.0);
-    let y0 = ui.cursor().top() + 26.0;
-    let painter = ui.painter();
+    let cols = (((avail - 24.0) / 180.0).floor() as usize).max(1).min(n);
+    let node_w = ((avail - 24.0) / cols as f32).clamp(40.0, 240.0);
+    let rows = n.div_ceil(cols);
+    let total_h = 16.0 + rows as f32 * 76.0;
+    let (canvas, _) = ui.allocate_exact_size(egui::vec2(avail, total_h), Sense::hover());
+    let painter = ui.painter().with_clip_rect(canvas.intersect(ui.clip_rect()));
     let mut hover_targets: Vec<(egui::Rect, Option<String>)> = Vec::new();
 
     for (i, node) in nodes.iter().enumerate() {
-        let x = 12.0 + i as f32 * node_w;
+        let x = canvas.left() + 12.0 + (i % cols) as f32 * node_w;
+        let y = canvas.top() + 8.0 + (i / cols) as f32 * 76.0;
         let rect = egui::Rect::from_min_size(
-            egui::Pos2::new(x, y0 - 18.0),
-            egui::vec2(node_w - 18.0, 52.0),
+            egui::Pos2::new(x, y),
+            egui::vec2(node_w - 18.0, 60.0),
         );
         // 连线（流动虚线）
-        if i + 1 < nodes.len() {
+        if i + 1 < nodes.len() && (i + 1) % cols != 0 {
             let a = rect.right_center();
             let b = egui::Pos2::new(a.x + 18.0, a.y);
             let phase = (st.anim_t * 2.0) % 1.0;
@@ -243,7 +247,8 @@ fn draw_workflow(ui: &mut egui::Ui, st: &mut TraceState, nodes: &[AttemptNode], 
         };
         painter.rect_filled(rect, 8.0, fill);
         painter.rect_stroke(rect, 8.0, Stroke::new(if node.success { 1.0_f32 } else { 2.0 }, stroke_col), egui::StrokeKind::Outside);
-        // 文本：provider/model/结果
+        // Text cannot overlap the next attempt or leave its card.
+        let painter = painter.with_clip_rect(rect.intersect(canvas));
         painter.text(
             rect.left_top() + egui::vec2(8.0, 6.0),
             egui::Align2::LEFT_TOP,
@@ -291,16 +296,14 @@ fn draw_workflow(ui: &mut egui::Ui, st: &mut TraceState, nodes: &[AttemptNode], 
         // 错误详情 hover:矩形入列,循环后统一处理(避免与 painter 借用冲突)
         hover_targets.push((rect, node.error_message.clone()));
     }
-    for (rect, msg) in hover_targets {
-        let hit = ui.allocate_rect(rect, Sense::hover());
+    for (index, (rect, msg)) in hover_targets.into_iter().enumerate() {
+        let hit = ui.interact(rect.intersect(canvas), ui.id().with(("attempt_hover", index)), Sense::hover());
         if hit.hovered() {
             if let Some(m) = msg {
                 hit.on_hover_text(RichText::new(m).small().monospace());
             }
         }
     }
-    let total_h = 52.0 + 24.0;
-    ui.allocate_space(egui::vec2(avail, total_h));
 }
 
 
@@ -311,11 +314,12 @@ fn draw_placeholder_pipeline(ui: &mut egui::Ui, anim_t: &mut f32) {
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
     let avail = ui.available_width();
     let n = stages.len();
-    let node_w = ((avail - 32.0) / n as f32).max(90.0);
-    let y0 = ui.cursor().top() + 26.0;
-    let painter = ui.painter();
+    let node_w = ((avail - 24.0) / n as f32).max(24.0);
+    let (canvas, _) = ui.allocate_exact_size(egui::vec2(avail, 70.0), Sense::hover());
+    let y0 = canvas.top() + 26.0;
+    let painter = ui.painter().with_clip_rect(canvas.intersect(ui.clip_rect()));
     for (i, name) in stages.iter().enumerate() {
-        let x = 16.0 + i as f32 * node_w;
+        let x = canvas.left() + 12.0 + i as f32 * node_w;
         let rect = egui::Rect::from_min_size(
             egui::Pos2::new(x, y0 - 16.0),
             egui::vec2(node_w - 20.0, 46.0),
@@ -354,7 +358,6 @@ fn draw_placeholder_pipeline(ui: &mut egui::Ui, anim_t: &mut f32) {
             theme::TEXT_MUTED,
         );
     }
-    ui.allocate_space(egui::vec2(avail, 70.0));
 }
 
 
@@ -445,9 +448,9 @@ fn flow_curve(
 /// 胶囊(椭圆)节点
 fn pill(ctx: &egui::Context, painter: &egui::Painter, cx: f32, cy: f32, w: f32, h: f32, name: &str, col: Color32, pulse: f32) -> egui::Rect {
     let rect = egui::Rect::from_center_size(egui::Pos2::new(cx, cy), egui::vec2(w, h));
-    let glow = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), (40.0 + 30.0 * pulse) as u8);
-    painter.rect_filled(rect, h * 0.5, glow);
-    painter.rect_stroke(rect, h * 0.5, Stroke::new(1.4_f32, col), egui::StrokeKind::Outside);
+    let glow = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), (20.0 + 18.0 * pulse) as u8);
+    painter.rect_filled(rect, 9.0, glow);
+    painter.rect_stroke(rect, 9.0, Stroke::new(1.2_f32, col), egui::StrokeKind::Inside);
     painter.text(rect.center(), egui::Align2::CENTER_CENTER, name,
         egui::TextStyle::Small.resolve(&ctx.global_style().clone()), theme::TEXT);
     rect
@@ -475,15 +478,17 @@ fn draw_topology(ui: &mut egui::Ui, anim_t: &mut f32, traces: &[RequestTrace]) {
     let avail = ui.available_width();
     let lanes = flows.len().max(1);
     let total_h = 90.0 + lanes as f32 * 34.0 + 30.0;
-    let top = ui.cursor().top();
-    let painter = ui.painter();
-    let mid_y = top + total_h * 0.42;
-
-    let x_req_end = 92.0;
-    let x_gw = avail * 0.26;
-    let x_pr = avail * 0.52;
-    let x_key = avail * 0.70;
-    let x_cloud = avail - 78.0;
+    let (canvas, _) = ui.allocate_exact_size(egui::vec2(avail, total_h), Sense::hover());
+    let top = canvas.top();
+    let left = canvas.left();
+    let painter = &ui.painter().with_clip_rect(canvas.intersect(ui.clip_rect()));
+    let mid_y = top + total_h * 0.50;
+    let request_center = left + 48.0;
+    let x_req_end = left + 88.0;
+    let x_gw = left + avail * 0.23;
+    let x_pr = left + avail * 0.43;
+    let x_key = left + avail * 0.65;
+    let x_cloud = canvas.right() - 48.0;
 
     let gw_p = 0.5 + 0.5 * (*anim_t * 1.4).sin();
     let gw_rect = pill(ui.ctx(), painter, x_gw, mid_y, 76.0, 34.0, i18n::t("网关"), theme::BLUE, gw_p);
@@ -496,16 +501,16 @@ fn draw_topology(ui: &mut egui::Ui, anim_t: &mut f32, traces: &[RequestTrace]) {
         let cy = top + 16.0 + frac * (total_h - 30.0);
         let col = if tr.success { theme::GREEN } else { theme::RED };
                 painter.rect_filled(
-            egui::Rect::from_center_size(egui::Pos2::new(x_req_end * 0.5, cy), egui::vec2(78.0, 20.0)),
+            egui::Rect::from_center_size(egui::Pos2::new(request_center, cy), egui::vec2(78.0, 20.0)),
             10.0,
             Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 36),
         );
         painter.rect_stroke(
-            egui::Rect::from_center_size(egui::Pos2::new(x_req_end * 0.5, cy), egui::vec2(78.0, 20.0)),
+            egui::Rect::from_center_size(egui::Pos2::new(request_center, cy), egui::vec2(78.0, 20.0)),
             10.0, Stroke::new(1.0_f32, col), egui::StrokeKind::Outside,
         );
-        painter.text(egui::Pos2::new(x_req_end * 0.5, cy), egui::Align2::CENTER_CENTER,
-            &tr.request_id[4..12], egui::TextStyle::Small.resolve(ui.style()),
+        painter.text(egui::Pos2::new(request_center, cy), egui::Align2::CENTER_CENTER,
+            tr.request_id.strip_prefix("req-").unwrap_or(&tr.request_id).chars().take(8).collect::<String>(), egui::TextStyle::Small.resolve(ui.style()),
             if tr.success { theme::TEXT } else { theme::RED });
         // 请求→网关(曲线)
         flow_curve(painter,
@@ -522,7 +527,7 @@ fn draw_topology(ui: &mut egui::Ui, anim_t: &mut f32, traces: &[RequestTrace]) {
         }
     }
     if traces.is_empty() {
-        painter.text(egui::Pos2::new(x_req_end * 0.5, mid_y), egui::Align2::CENTER_CENTER,
+        painter.text(egui::Pos2::new(request_center, mid_y), egui::Align2::CENTER_CENTER,
             i18n::t("等待请求…(ready)"), egui::TextStyle::Small.resolve(ui.style()), theme::TEXT_MUTED);
     }
 
@@ -541,7 +546,7 @@ fn draw_topology(ui: &mut egui::Ui, anim_t: &mut f32, traces: &[RequestTrace]) {
         let alert_txt = if !failed { theme::TEXT } else if *ek == 1 { theme::AMBER } else if *ek == 2 { theme::RED } else { Color32::from_rgb(0xC0, 0x26, 0xD3) };
         painter.text(egui::Pos2::new(x_pr + 2.0, cy), egui::Align2::LEFT_CENTER, pr,
             egui::TextStyle::Small.resolve(ui.style()), alert_txt);
-        let kshort: String = if key.len() > 9 { format!("key {}…", &key[..8]) } else { format!("key {}", key) };
+        let kshort: String = if key.chars().count() > 9 { format!("key {}…", key.chars().take(8).collect::<String>()) } else { format!("key {}", key) };
         flow_curve(painter,
             egui::Pos2::new(x_pr + 2.0 + 74.0, cy), egui::Pos2::new(x_key, cy),
             0.0, width * 0.6, theme::GRAY, i as f32 * 0.31, *anim_t, *ek, density, false);
@@ -571,7 +576,6 @@ fn draw_topology(ui: &mut egui::Ui, anim_t: &mut f32, traces: &[RequestTrace]) {
             i18n::t("暂无流量(ready)"), egui::TextStyle::Small.resolve(ui.style()), theme::TEXT_MUTED);
     }
 
-    ui.allocate_space(egui::vec2(avail, total_h));
 }
 
 /// 错误报警分级:1=429(琥珀) 2=5xx/网络(红) 3=其它4xx(紫)

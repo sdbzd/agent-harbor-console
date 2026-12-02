@@ -1049,19 +1049,50 @@ pub fn fetch_fallbacks(base: &str) -> Result<Vec<(String, Vec<FallbackAlias>)>, 
 }
 
 /// PUT /admin/routing/fallbacks → 整表替换(保存后热生效+落盘)
-pub fn put_fallbacks(base: &str, rows: &[(String, Vec<FallbackAlias>)]) -> Result<(), String> {
+fn fallback_map(rows: &[(String, Vec<FallbackAlias>)]) -> Result<serde_json::Map<String, Value>, String> {
     let mut map = serde_json::Map::new();
     for (trigger, chain) in rows {
-        if trigger.trim().is_empty() || chain.is_empty() {
-            continue; // 空行不提交(网关侧同规则:空候选链会被丢弃)
+        let trigger = trigger.trim();
+        if trigger.is_empty() || chain.is_empty() {
+            return Err("Incomplete fallback rule: choose a trigger and at least one candidate".into());
         }
-        map.insert(
-            trigger.trim().to_string(),
-            serde_json::to_value(chain).map_err(|e| e.to_string())?,
-        );
+        let mut seen = std::collections::HashSet::new();
+        let mut normalized = Vec::new();
+        for alias in chain {
+            let model = alias.model.trim();
+            if model.is_empty() || !seen.insert(model) {
+                return Err(format!("Empty or duplicate fallback model in rule {trigger}"));
+            }
+            normalized.push(FallbackAlias { provider: alias.provider.clone(), model: model.into() });
+        }
+        if map.insert(trigger.to_string(), serde_json::to_value(normalized).map_err(|e| e.to_string())?).is_some() {
+            return Err(format!("Duplicate fallback trigger: {trigger}"));
+        }
     }
-    put_json(base, "/admin/routing/fallbacks", serde_json::json!({ "fallbacks": map }))?;
+    Ok(map)
+}
+
+pub fn put_fallbacks(base: &str, rows: &[(String, Vec<FallbackAlias>)]) -> Result<(), String> {
+    let expected = fallback_map(rows)?;
+    put_json(base, "/admin/routing/fallbacks", serde_json::json!({ "fallbacks": expected.clone() }))?;
+    let actual = fallback_map(&fetch_fallbacks(base)?)?;
+    if actual != expected {
+        return Err("Fallback rules read-back differs; reload to inspect actual state".into());
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod fallback_confirmation_tests {
+    use super::*;
+    #[test]
+    fn invalid_drafts_cannot_replace_existing_rules() {
+        assert!(fallback_map(&[("x".into(), vec![])]).is_err());
+        let alias = FallbackAlias { provider: "p".into(), model: "m".into() };
+        assert!(fallback_map(&[("x".into(), vec![alias.clone(), alias.clone()])]).is_err());
+        assert!(fallback_map(&[("x".into(), vec![alias.clone()]), ("x".into(), vec![alias])]).is_err());
+        assert!(fallback_map(&[]).unwrap().is_empty());
+    }
 }
 
 /// GET /admin/routing/diagnostics/resolve?model=X → 决策链 JSON(原样透传,

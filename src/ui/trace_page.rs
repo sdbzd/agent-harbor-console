@@ -477,7 +477,7 @@ fn draw_topology(ui: &mut egui::Ui, anim_t: &mut f32, traces: &[RequestTrace]) {
 
     let avail = ui.available_width();
     let lanes = flows.len().max(1);
-    let total_h = 90.0 + lanes as f32 * 34.0 + 30.0;
+    let total_h = (120.0 + lanes as f32 * 42.0).max(38.0 + traces.len().min(8) as f32 * 26.0);
     let (canvas, _) = ui.allocate_exact_size(egui::vec2(avail, total_h), Sense::hover());
     let top = canvas.top();
     let left = canvas.left();
@@ -544,25 +544,35 @@ fn draw_topology(ui: &mut egui::Ui, anim_t: &mut f32, traces: &[RequestTrace]) {
             egui::Pos2::new(gw_rect.right(), mid_y), egui::Pos2::new(x_pr - 6.0, cy),
             sag, width, theme::BLUE, i as f32 * 0.21, *anim_t, *ek, density, false);
         let alert_txt = if !failed { theme::TEXT } else if *ek == 1 { theme::AMBER } else if *ek == 2 { theme::RED } else { Color32::from_rgb(0xC0, 0x26, 0xD3) };
-        painter.text(egui::Pos2::new(x_pr + 2.0, cy), egui::Align2::LEFT_CENTER, pr,
+        let provider_w = (x_key - x_pr - 28.0).clamp(32.0, 150.0);
+        let provider_rect = egui::Rect::from_min_size(egui::pos2(x_pr, cy - 15.0), egui::vec2(provider_w, 30.0));
+        let provider_tone = if failed { alert_txt } else { theme::BLUE };
+        painter.rect_filled(provider_rect, 7.0, Color32::from_rgba_unmultiplied(provider_tone.r(), provider_tone.g(), provider_tone.b(), 16));
+        painter.rect_stroke(provider_rect, 7.0, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
+        painter.with_clip_rect(provider_rect.intersect(canvas)).text(provider_rect.center(), egui::Align2::CENTER_CENTER, pr,
             egui::TextStyle::Small.resolve(ui.style()), alert_txt);
         let kshort: String = if key.chars().count() > 9 { format!("key {}…", key.chars().take(8).collect::<String>()) } else { format!("key {}", key) };
         flow_curve(painter,
-            egui::Pos2::new(x_pr + 2.0 + 74.0, cy), egui::Pos2::new(x_key, cy),
+            provider_rect.right_center(), egui::Pos2::new(x_key, cy),
             0.0, width * 0.6, theme::GRAY, i as f32 * 0.31, *anim_t, *ek, density, false);
-        painter.text(egui::Pos2::new(x_key + 2.0, cy), egui::Align2::LEFT_CENTER, &kshort,
-            egui::TextStyle::Small.resolve(ui.style()), theme::TEXT_MUTED);
+        let key_w = (cloud_rect.left() - x_key - 26.0).clamp(30.0, 190.0);
+        let key_rect = egui::Rect::from_min_size(egui::pos2(x_key, cy - 19.0), egui::vec2(key_w, 38.0));
+        painter.rect_filled(key_rect, 7.0, theme::SECONDARY);
+        painter.rect_stroke(key_rect, 7.0, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
+        let key_painter = painter.with_clip_rect(key_rect.intersect(canvas));
+        key_painter.text(egui::pos2(x_key + 7.0, cy - 7.0), egui::Align2::LEFT_CENTER, &kshort,
+            egui::TextStyle::Small.resolve(ui.style()), theme::TEXT);
         // 模型名(截断 22 字符,跟随该链路最近请求)
         let mshow = if model.chars().count() > 22 {
             format!("{}…", model.chars().take(22).collect::<String>())
         } else {
             model.clone()
         };
-        painter.text(egui::Pos2::new(x_key + 2.0, cy + 13.0), egui::Align2::LEFT_CENTER, &mshow,
+        key_painter.text(egui::pos2(x_key + 7.0, cy + 8.0), egui::Align2::LEFT_CENTER, &mshow,
             egui::TextStyle::Small.resolve(ui.style()),
             if failed { theme::RED } else { theme::TEXT_MUTED });
         flow_curve(painter,
-            egui::Pos2::new(x_key + 2.0 + 62.0, cy), egui::Pos2::new(cloud_rect.left(), mid_y),
+            key_rect.right_center(), egui::Pos2::new(cloud_rect.left(), mid_y),
             sag * 0.6, width * 0.6, theme::GREEN, i as f32 * 0.27, *anim_t, *ek, density, false);
         // 成功链回程:云→网关方向
         if !failed {

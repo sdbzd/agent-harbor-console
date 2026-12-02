@@ -26,4 +26,9 @@ cargo build --locked --release
 
 便携版不需要 Docker、外部数据库或安装程序；运行时仍需本机 Gateway 及其配置。升级时只替换程序文件，保留原有配置、密钥、数据库和日志，不要将实际凭据打包或上传。
 
-main 已包含首轮 UI、操作闭环、本机服务管理和资源联动改进；合并前 Windows CI 的锁定依赖检查与测试已通过。CI 产物不等同于正式发布，仍需验证 release 构建、Windows 实际启动、Gateway 联动、旧配置升级和真实用户操作。Cargo.toml 声明 MIT，正式公开分发前须确认完整许可证文本与归属。
+## RC3 发布验收
+
+- 参见 [CHANGELOG](CHANGELOG.md) 和 [Windows 验收清单](docs/rc3-validation.md)。
+- 请求详情可以跳转到关联日志，按结构化 request_id 精确匹配；兼容旧网关，每轮最多扫描返回的 1000 条近期日志，不能代替磁盘历史日志查询。
+- CI 产物不等同于正式发布。RC3 发布工作流仅允许 main 手动触发，须确认实际运行验收，且完整 LICENSE、CHANGELOG 与 README 存在；不会覆盖已有 RC2。
+- Cargo.toml 声明 MIT，但许可证文本及版权归属仍须由维护者确认。

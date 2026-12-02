@@ -11,6 +11,19 @@ use egui::{
 };
 use egui_extras::{Column, TableBuilder};
 
+/// Freshness marker for independently cached data.
+pub fn fetch_freshness<T>(ui: &mut Ui, data: &crate::gateway::Fetcher<T>) {
+    ui.horizontal_wrapped(|ui| {
+        if data.loading { ui.spinner(); }
+        if let Some(t) = data.loaded_at {
+            muted(ui, &i18n::tf("上次成功读取：{} 秒前", &[&t.elapsed().as_secs()]));
+        }
+        if let Some(e) = data.err.as_deref() {
+            ui.colored_label(AMBER, i18n::t("读取失败")).on_hover_text(e);
+        }
+    });
+}
+
 // ── 开关 ─────────────────────────────────────────────────────────────
 
 /// 开关（toggle switch）：胶囊轨道 + 滑块。
@@ -231,6 +244,21 @@ pub fn stat_card(ui: &mut Ui, width: f32, label: &str, value: &str, sub: &str, c
                 ui.label(RichText::new(sub).size(11.0).color(TEXT_MUTED));
             }
         });
+}
+
+/// Shared adaptive stat-card layout, based on logical content width.
+pub fn stat_grid(ui: &mut Ui, cards: &[(&str, String, String, Color32)]) {
+    let cols = if ui.available_width() >= 860.0 { 4 }
+        else if ui.available_width() >= 360.0 { 2 } else { 1 };
+    for row in cards.chunks(cols) {
+        ui.columns(cols, |columns| {
+            for (i, (label, value, sub, color)) in row.iter().enumerate() {
+                let width = columns[i].available_width();
+                stat_card(&mut columns[i], width, label, value, sub, *color);
+            }
+        });
+        ui.add_space(8.0);
+    }
 }
 
 /// 页头：大标题 + 副标题 + 右侧操作区

@@ -225,9 +225,8 @@ pub fn show(
     let mut action = ModelsAction::None;
 
     // ── 提供方下拉候选（全量模型，不受筛选影响）──
-    let mut providers: Vec<String> = models.iter().map(|m| m.provider.clone()).collect();
-    providers.sort();
-    providers.dedup();
+    let providers: Vec<String> = models.iter().map(|m| m.provider.as_str())
+        .collect::<std::collections::BTreeSet<_>>().into_iter().map(str::to_owned).collect();
     // 选中的提供方已不存在时回落到「全部」，避免空表
     if let Some(p) = &mui.provider {
         if !providers.contains(p) {
@@ -254,6 +253,16 @@ pub fn show(
 
     // ── 排序（稳定排序，同值保持原顺序）──
     rows.sort_by(|a, b| {
+        // Unknown data sorts last in both directions, never as a synthetic zero.
+        let missing = match mui.sort {
+            SortKey::SuccessRate => Some((a.0.requests_7d == 0, b.0.requests_7d == 0)),
+            SortKey::TokS => Some((a.0.tok_s.is_none(), b.0.tok_s.is_none())),
+            SortKey::Score => Some((a.1.is_none(), b.1.is_none())),
+            _ => None,
+        };
+        if let Some((a_missing, b_missing)) = missing {
+            if a_missing != b_missing { return a_missing.cmp(&b_missing); }
+        }
         let ord = match mui.sort {
             SortKey::Model => a.0.model.cmp(&b.0.model),
             SortKey::Provider => {

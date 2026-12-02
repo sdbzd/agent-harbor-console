@@ -49,7 +49,9 @@ pub fn admin_auth_hint(base: &str) -> &'static str {
 
 pub fn request(method: &str, url: &str) -> ureq::Request {
     // Never forward credentials across a redirect, even to a similar hostname.
-    let agent = ureq::AgentBuilder::new().redirects(0).build();
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    let agent = AGENT.get_or_init(|| ureq::AgentBuilder::new().redirects(0).build());
+    // Authorization stays per request and origin-scoped; no credential is stored in the pool.
     authorize(agent.request(method, url), url)
 }
 

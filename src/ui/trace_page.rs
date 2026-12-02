@@ -7,6 +7,8 @@ use egui_extras::Column;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub const TRACE_LIMIT: usize = 50;
+
 #[derive(Deserialize, Clone, Default)]
 pub struct AttemptNode {
     pub attempt_index: i64,
@@ -36,6 +38,8 @@ pub struct TraceState {
     pub traces: Vec<RequestTrace>,
     pub total: usize,
     pub expanded: Option<String>,
+    /// Only one selected request survives rolling sample eviction.
+    selected_cache: Option<RequestTrace>,
     pub loading: bool,
     pub err: Option<String>,
     pub initialized: bool,
@@ -46,16 +50,67 @@ pub struct TraceState {
     pub filter: usize,
     pub search: String,
     pub provider: Option<String>,
+    pub key: Option<String>,
+    pub failed_attempts_only: bool,
     pub diag_model: String,
     pub diag: Option<serde_json::Value>,
     pub diag_loading: bool,
     pub diag_err: Option<String>,
 }
 
+impl TraceState {
+    pub fn apply_traces(&mut self, traces: Vec<RequestTrace>, total: usize) {
+        if !self.initialized {
+            self.expanded = traces.first().map(|t| t.request_id.clone());
+            self.initialized = !traces.is_empty();
+        }
+        self.traces = traces;
+        self.total = total;
+        self.last_success = Some(std::time::Instant::now());
+        self.err = None;
+        self.remember_selection();
+    }
+
+    fn clear_filters(&mut self) {
+        self.filter = 0;
+        self.provider = None;
+        self.key = None;
+        self.failed_attempts_only = false;
+        self.search.clear();
+    }
+
+    fn apply_scope(&mut self, scope: TrafficScope) {
+        self.clear_filters();
+        self.provider = Some(scope.provider);
+        self.key = scope.key;
+        self.failed_attempts_only = scope.failed_only;
+        self.tab = 0;
+    }
+
+    fn remember_selection(&mut self) {
+        let Some(id) = self.expanded.as_deref() else {
+            self.selected_cache = None;
+            return;
+        };
+        if let Some(t) = self.traces.iter().find(|t| t.request_id == id) {
+            self.selected_cache = Some(t.clone());
+        } else if self.selected_cache.as_ref().is_some_and(|t| t.request_id != id) {
+            self.selected_cache = None;
+        }
+    }
+
+    fn selected_detail(&self, id: Option<&str>) -> Option<&RequestTrace> {
+        let id = id?;
+        self.traces.iter().find(|t| t.request_id == id)
+            .or_else(|| self.selected_cache.as_ref().filter(|t| t.request_id == id))
+    }
+}
+
 pub enum TraceAction {
     None,
     Poll,
     Diagnose(String),
+    ViewLogs(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,39 +153,60 @@ fn fmt_time(ts: i64) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
-fn matches(tr: &RequestTrace, filter: usize, provider: Option<&str>, query: &str) -> bool {
+/// Request outcome is a request-group filter. Channel, key, failure and text
+/// filters must refer to the same attempt (except request ID, which is group-wide).
+fn matches(tr: &RequestTrace, filter: usize, provider: Option<&str>, key: Option<&str>, failed_only: bool, query: &str) -> bool {
     let o = outcome(tr);
     let status = match filter {
         1 => o == Outcome::SingleSuccess,
         2 => o == Outcome::Recovered,
         3 => o == Outcome::NoSuccess,
         4 => observed_fallback(tr),
+        5 => o == Outcome::Unknown,
         _ => true,
     };
-    status && provider.is_none_or(|p| tr.attempts.iter().any(|a| a.provider == p))
-        && (query.is_empty() || tr.request_id.to_lowercase().contains(query)
-            || tr.attempts.iter().any(|a| [&a.provider, &a.model, &a.key_id].iter()
-                .any(|s| s.to_lowercase().contains(query))
-                || a.error_category.as_ref().is_some_and(|s| s.to_lowercase().contains(query))))
+    if !status { return false; }
+    let group_match = query.is_empty() || tr.request_id.to_lowercase().contains(query);
+    if provider.is_none() && key.is_none() && !failed_only && group_match { return true; }
+    tr.attempts.iter().any(|a| {
+        provider.is_none_or(|p| a.provider == p)
+            && key.is_none_or(|k| a.key_id == k)
+            && (!failed_only || !a.success)
+            && (group_match
+                || [&a.provider, &a.model, &a.key_id].iter().any(|s| s.to_lowercase().contains(query))
+                || a.error_category.as_ref().is_some_and(|s| s.to_lowercase().contains(query))
+                || a.error_message.as_ref().is_some_and(|s| s.to_lowercase().contains(query))
+                || a.http_status.is_some_and(|code| code.to_string() == query || format!("http {code}") == query))
+    })
+}
+
+struct TrafficScope {
+    provider: String,
+    key: Option<String>,
+    failed_only: bool,
 }
 
 pub fn show(ui: &mut Ui, st: &mut TraceState) -> TraceAction {
     let mut action = TraceAction::None;
     widgets::page_frame().show(ui, |ui| {
         widgets::page_header(ui, i18n::t("请求轨迹"),
-            i18n::t("最近30分钟的已记录尝试 · 不等同于最终请求状态"), |ui| {
-            if widgets::outline_button_enabled(ui, i18n::t("刷新"), !st.loading).clicked() {
+            i18n::t("近期已记录尝试 · 不等同于最终请求状态"), |ui| {
+            if widgets::outline_button_enabled(ui, i18n::t("刷新"), !st.loading && st.tab != 2).clicked() {
                 action = TraceAction::Poll;
             }
             if widgets::outline_button(ui, if st.paused { i18n::t("继续") } else { i18n::t("暂停") }).clicked() {
                 st.paused = !st.paused;
-                if !st.paused && !st.loading { action = TraceAction::Poll; }
+                if !st.paused && !st.loading && st.tab != 2 { action = TraceAction::Poll; }
             }
         });
         ui.horizontal_wrapped(|ui| {
             st.tab = widgets::segmented(ui, &[i18n::t("请求追踪"), i18n::t("流量拓扑"), i18n::t("路由诊断")], st.tab);
             if st.loading { ui.spinner(); }
             if st.paused { widgets::muted(ui, i18n::t("已暂停")); }
+            if st.tab != 2 {
+                // Backend total is the number of returned groups, not the database-wide count.
+                widgets::muted(ui, &i18n::tf("已载入 {} 条轨迹（最多 {} 条；非全量历史）", &[&st.traces.len(), &TRACE_LIMIT]));
+            }
             if let Some(t) = st.last_success {
                 widgets::muted(ui, &i18n::tf("上次成功读取：{} 秒前", &[&t.elapsed().as_secs()]));
             }
@@ -143,7 +219,9 @@ pub fn show(ui: &mut Ui, st: &mut TraceState) -> TraceAction {
         ui.add_space(8.0);
         match st.tab {
             1 => {
-                egui::ScrollArea::vertical().id_salt("trace_traffic").show(ui, |ui| traffic(ui, &st.traces));
+                let scope = egui::ScrollArea::vertical().id_salt("trace_traffic")
+                    .show(ui, |ui| traffic(ui, &st.traces)).inner;
+                if let Some(scope) = scope { st.apply_scope(scope); }
             }
             2 => {
                 egui::ScrollArea::vertical().id_salt("trace_diagnostics").show(ui, |ui| {
@@ -168,42 +246,64 @@ pub fn show(ui: &mut Ui, st: &mut TraceState) -> TraceAction {
                     ui.horizontal_wrapped(|ui| {
                         ui.add_sized([230.0, 28.0], egui::TextEdit::singleline(&mut st.search)
                             .hint_text(i18n::t("搜索请求ID、模型、渠道、Key或错误")));
+                        let previous = st.provider.clone();
                         widgets::select_opt(ui, "trace_provider", 120.0, &mut st.provider, &providers, i18n::t("全部渠道"));
-                        st.filter = widgets::segmented(ui, &[i18n::t("全部"), i18n::t("单次成功"), i18n::t("多次尝试有成功"), i18n::t("尚无成功记录"), i18n::t("兜底")], st.filter);
+                        if st.provider != previous { st.key = None; }
+                        if let Some(key) = &st.key {
+                            ui.label(RichText::new(format!("Key {key}")).monospace().small());
+                        }
+                        ui.checkbox(&mut st.failed_attempts_only, i18n::t("含匹配的失败尝试"));
+                        if widgets::outline_button(ui, i18n::t("清除筛选")).clicked() { st.clear_filters(); }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        st.filter = widgets::segmented(ui, &[i18n::t("全部"), i18n::t("单次成功"), i18n::t("多次尝试有成功"), i18n::t("尚无成功记录"), i18n::t("兜底"), i18n::t("未知")], st.filter);
                     });
                 });
                 let query = st.search.trim().to_lowercase();
-                let rows: Vec<_> = st.traces.iter().filter(|r| matches(r, st.filter, st.provider.as_deref(), &query)).collect();
+                let rows: Vec<_> = st.traces.iter().filter(|r| matches(r, st.filter, st.provider.as_deref(), st.key.as_deref(), st.failed_attempts_only, &query)).collect();
                 let mut selected = st.expanded.clone();
-                if !rows.iter().any(|r| Some(r.request_id.as_str()) == selected.as_deref()) {
-                    selected = rows.first().map(|r| r.request_id.clone());
-                }
+                // Keep the user's selection even when the recent sample or filter excludes it.
                 widgets::muted(ui, &i18n::tf("显示 {} / {} 条", &[&rows.len(), &st.traces.len()]));
                 let h = (ui.available_height() - 12.0).max(160.0);
                 let wide = ui.available_width() >= 760.0;
-                let mut diagnose = None;
+                let mut detail_action = TraceAction::None;
                 if wide {
                     ui.columns(2, |cols| {
                         request_table(&mut cols[0], &rows, &mut selected, h);
                         egui::ScrollArea::vertical().id_salt("trace_detail").max_height(h).show(&mut cols[1], |ui| {
-                            if let Some(tr) = rows.iter().find(|r| Some(r.request_id.as_str()) == selected.as_deref()) {
-                                diagnose = detail(ui, tr, st.diag_loading);
-                            } else { widgets::muted(ui, i18n::t("选择请求查看详情")); }
+                            if let Some(tr) = st.selected_detail(selected.as_deref()) {
+                                if !rows.iter().any(|r| r.request_id == tr.request_id) {
+                                    widgets::muted(ui, i18n::t("固定请求：不在当前筛选或最新样本中"));
+                                }
+                                detail_action = detail(ui, tr, st.diag_loading);
+                            } else { widgets::muted(ui, i18n::t("当前请求不在筛选结果中，请选择请求查看详情")); }
                         });
                     });
                 } else {
                     request_table(ui, &rows, &mut selected, (h * 0.44).max(120.0));
                     egui::ScrollArea::vertical().id_salt("trace_detail_narrow").max_height((h * 0.52).max(120.0)).show(ui, |ui| {
-                        if let Some(tr) = rows.iter().find(|r| Some(r.request_id.as_str()) == selected.as_deref()) {
-                            diagnose = detail(ui, tr, st.diag_loading);
+                        if let Some(tr) = st.selected_detail(selected.as_deref()) {
+                                if !rows.iter().any(|r| r.request_id == tr.request_id) {
+                                    widgets::muted(ui, i18n::t("固定请求：不在当前筛选或最新样本中"));
+                                }
+                            detail_action = detail(ui, tr, st.diag_loading);
+                        } else {
+                            widgets::muted(ui, i18n::t("当前请求不在筛选结果中，请选择请求查看详情"));
                         }
                     });
                 }
-                st.expanded = selected;
-                if let Some(m) = diagnose {
-                    st.diag_model = m.clone();
-                    st.tab = 2;
-                    action = TraceAction::Diagnose(m);
+                if st.expanded != selected {
+                    st.expanded = selected;
+                    st.remember_selection();
+                }
+                match detail_action {
+                    TraceAction::Diagnose(m) => {
+                        st.diag_model = m.clone();
+                        st.tab = 2;
+                        action = TraceAction::Diagnose(m);
+                    }
+                    TraceAction::ViewLogs(id) => action = TraceAction::ViewLogs(id),
+                    _ => {}
                 }
             }
         }
@@ -218,12 +318,10 @@ fn summary(ui: &mut Ui, traces: &[RequestTrace]) {
         (i18n::t("多次尝试有成功"), traces.iter().filter(|r| outcome(r) == Outcome::Recovered).count(), theme::AMBER),
         (i18n::t("尚无成功记录"), traces.iter().filter(|r| outcome(r) == Outcome::NoSuccess).count(), theme::RED),
     ];
-    ui.columns(4, |cols| {
-        for (i, (label, value, color)) in stats.iter().enumerate() {
-            let w = cols[i].available_width();
-            widgets::stat_card(&mut cols[i], w, label, &value.to_string(), "", *color);
-        }
-    });
+    let cards: Vec<_> = stats.iter().map(|(label, value, color)| (*label, value.to_string(), String::new(), *color)).collect();
+    widgets::stat_grid(ui, &cards);
+    let unknown = traces.iter().filter(|r| outcome(r) == Outcome::Unknown).count();
+    if unknown > 0 { widgets::muted(ui, &i18n::tf("{} 条请求结果未知", &[&unknown])); }
     ui.add_space(6.0);
 }
 
@@ -261,8 +359,8 @@ fn request_table(ui: &mut Ui, rows: &[&RequestTrace], selected: &mut Option<Stri
     if rows.is_empty() { widgets::muted(ui, i18n::t("没有匹配的请求记录")); }
 }
 
-fn detail(ui: &mut Ui, tr: &RequestTrace, diag_loading: bool) -> Option<String> {
-    let mut diagnose = None;
+fn detail(ui: &mut Ui, tr: &RequestTrace, diag_loading: bool) -> TraceAction {
+    let mut action = TraceAction::None;
     let nodes = ordered(tr);
     let (label, color) = outcome_label(outcome(tr));
     widgets::section_card(ui, |ui| {
@@ -275,55 +373,75 @@ fn detail(ui: &mut Ui, tr: &RequestTrace, diag_loading: bool) -> Option<String> 
             if widgets::outline_button(ui, i18n::t("复制请求ID")).clicked() {
                 ui.ctx().copy_text(tr.request_id.clone());
             }
-            if widgets::outline_button_enabled(ui, i18n::t("诊断首次观测模型"), !diag_loading && nodes.first().is_some_and(|n| !n.model.is_empty())).clicked() {
-                diagnose = nodes.first().map(|n| n.model.clone());
+            if widgets::outline_button_enabled(ui, i18n::t("关联日志"), !tr.request_id.is_empty()).clicked() {
+                action = TraceAction::ViewLogs(tr.request_id.clone());
             }
+            if widgets::outline_button_enabled(ui, i18n::t("诊断首次观测模型"), !diag_loading && nodes.first().is_some_and(|n| !n.model.is_empty())).clicked() {
+                if let Some(first) = nodes.first() {
+                    action = TraceAction::Diagnose(first.model.clone());
+                }
+            }
+        });
+        let succeeded = nodes.iter().filter(|n| n.success).count();
+        let failed = nodes.len() - succeeded;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(i18n::tf("{} 次尝试", &[&nodes.len()]));
+            ui.colored_label(theme::GREEN, i18n::tf("{} 成功", &[&succeeded]));
+            ui.colored_label(theme::RED, i18n::tf("{} 失败", &[&failed]));
         });
         widgets::muted(ui, i18n::t("按记账时间排列；同秒按尝试序号。未记录精确耗时。"));
         if let Some(first) = nodes.first() {
-            widgets::muted(ui, i18n::t("首次观测模型"));
-            ui.label(&first.model);
+            widgets::kv(ui, i18n::t("首次观测模型"), &first.model);
         }
         if let Some(last) = nodes.iter().rev().find(|n| n.success) {
-            widgets::muted(ui, i18n::t("最近成功尝试的模型"));
-            ui.label(RichText::new(&last.model).color(theme::GREEN).strong());
+            widgets::kv(ui, i18n::t("最近成功尝试的模型"), &last.model);
         }
     });
     ui.add_space(6.0);
-    for (index, n) in nodes.iter().enumerate() {
-        ui.push_id(index, |ui| {
-            widgets::section_card(ui, |ui| {
+    widgets::section_card(ui, |ui| {
+        widgets::section_title(ui, i18n::t("尝试记录"), "");
+        for (index, n) in nodes.iter().enumerate() {
+            if index > 0 { widgets::divider(ui); }
+            ui.push_id(index, |ui| {
                 let c = if n.success { theme::GREEN } else { theme::RED };
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(format!("#{} · {}", n.attempt_index, fmt_time(n.created_at))).monospace().color(theme::TEXT_MUTED));
                     ui.label(RichText::new(if n.success { i18n::t("成功") } else { i18n::t("失败") }).strong().color(c));
                     if n.fallback == Some(true) { ui.label(RichText::new(i18n::t("兜底")).color(theme::AMBER)); }
+                    if n.fallback.is_none() { widgets::muted(ui, i18n::t("兜底状态未知")); }
                     if let Some(code) = n.http_status { ui.label(format!("HTTP {code}")); }
                 });
-                ui.label(RichText::new(&n.provider).strong());
-                ui.label(&n.model);
-                if !n.key_id.is_empty() {
-                    ui.label(RichText::new(format!("Key {}", n.key_id)).monospace().small().color(theme::TEXT_MUTED));
-                }
-                if let Some(category) = &n.error_category { ui.colored_label(c, category); }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&n.provider).strong());
+                    ui.label(&n.model);
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if !n.key_id.is_empty() {
+                        ui.label(RichText::new(format!("Key {}", n.key_id)).monospace().small().color(theme::TEXT_MUTED));
+                    }
+                    if let Some(category) = &n.error_category { ui.colored_label(c, category); }
+                });
                 if let Some(message) = n.error_message.as_ref().filter(|m| !m.is_empty()) {
                     ui.collapsing(i18n::t("错误详情"), |ui| { ui.label(message); });
                 }
             });
-        });
-        if index + 1 < nodes.len() { ui.label(RichText::new("↓").color(theme::TEXT_MUTED)); }
-    }
-    diagnose
+        }
+    });
+    action
 }
 
 #[derive(Default)]
-struct TrafficCount { success: usize, failed: usize, fallback: usize }
+struct TrafficCount { success: usize, failed: usize, fallback: usize, fallback_unknown: usize }
 
 impl TrafficCount {
     fn total(&self) -> usize { self.success + self.failed }
     fn add(&mut self, n: &AttemptNode) {
         if n.success { self.success += 1; } else { self.failed += 1; }
-        if n.fallback == Some(true) { self.fallback += 1; }
+        match n.fallback {
+            Some(true) => self.fallback += 1,
+            None => self.fallback_unknown += 1,
+            Some(false) => {}
+        }
     }
 }
 
@@ -337,7 +455,8 @@ fn aggregate(traces: &[RequestTrace]) -> BTreeMap<String, (TrafficCount, BTreeMa
     groups
 }
 
-fn traffic(ui: &mut Ui, traces: &[RequestTrace]) {
+fn traffic(ui: &mut Ui, traces: &[RequestTrace]) -> Option<TrafficScope> {
+    let mut scope = None;
     let groups = aggregate(traces);
     let total = groups.values().map(|(n, _)| n.total()).sum::<usize>();
     widgets::section_card(ui, |ui| {
@@ -353,19 +472,38 @@ fn traffic(ui: &mut Ui, traces: &[RequestTrace]) {
         for (provider, (count, keys)) in sorted {
             ui.push_id(provider, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(provider).strong());
+                    if ui.link(RichText::new(provider).strong()).on_hover_text(i18n::t("查看此渠道的请求")).clicked() {
+                        scope = Some(TrafficScope { provider: provider.clone(), key: None, failed_only: false });
+                    }
                     ui.label(RichText::new(i18n::tf("{} 成功", &[&count.success])).color(theme::GREEN));
-                    ui.label(RichText::new(i18n::tf("{} 失败", &[&count.failed])).color(theme::RED));
+                    if count.failed > 0 {
+                        if ui.link(RichText::new(i18n::tf("{} 失败", &[&count.failed])).color(theme::RED)).clicked() {
+                            scope = Some(TrafficScope { provider: provider.clone(), key: None, failed_only: true });
+                        }
+                    } else { widgets::muted(ui, &i18n::tf("{} 失败", &[&count.failed])); }
                     ui.label(i18n::tf("{} 次兜底", &[&count.fallback]));
+                    if count.fallback_unknown > 0 {
+                        widgets::muted(ui, &i18n::tf("{} 次兜底状态未知", &[&count.fallback_unknown]));
+                    }
                 });
                 let fraction = count.total() as f32 / total.max(1) as f32;
                 ui.add(egui::ProgressBar::new(fraction).fill(theme::BLUE).text(format!("{}/{} · {:.1}%", count.total(), total, fraction * 100.0)));
                 ui.collapsing(i18n::t("Key 分布"), |ui| {
                     for (key, k) in keys {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(if key.is_empty() { "—" } else { key.as_str() }).monospace());
+                            if key.is_empty() {
+                                widgets::muted(ui, i18n::t("Key 未知"));
+                            } else if ui.link(RichText::new(key).monospace()).on_hover_text(i18n::t("查看此 Key 的请求")).clicked() {
+                                scope = Some(TrafficScope { provider: provider.clone(), key: Some(key.clone()), failed_only: false });
+                            }
                             ui.label(i18n::tf("{} 次尝试", &[&k.total()]));
-                            ui.label(RichText::new(i18n::tf("{} 失败", &[&k.failed])).color(theme::RED));
+                            if k.failed > 0 && !key.is_empty() {
+                                if ui.link(RichText::new(i18n::tf("{} 失败", &[&k.failed])).color(theme::RED)).clicked() {
+                                    scope = Some(TrafficScope { provider: provider.clone(), key: Some(key.clone()), failed_only: true });
+                                }
+                            } else {
+                                ui.label(i18n::tf("{} 失败", &[&k.failed]));
+                            }
                         });
                     }
                 });
@@ -374,6 +512,7 @@ fn traffic(ui: &mut Ui, traces: &[RequestTrace]) {
         }
         if total == 0 { widgets::muted(ui, i18n::t("暂无请求记录")); }
     });
+    scope
 }
 
 #[cfg(test)]
@@ -386,9 +525,38 @@ mod trace_tests {
         assert_eq!(outcome(&tr), Outcome::SingleSuccess);
         tr.attempts.push(AttemptNode { model: "other".into(), fallback: Some(false), ..Default::default() });
         assert_eq!(outcome(&tr), Outcome::Recovered);
-        assert!(matches(&tr, 4, None, "same"));
+        assert!(matches(&tr, 4, None, None, false, "same"));
         assert_eq!(aggregate(&[tr]).values().map(|(n, _)| n.total()).sum::<usize>(), 2);
     }
+    #[test]
+    fn scoped_filters_match_the_same_attempt_in_recovered_requests() {
+        let tr = RequestTrace { request_id: "req-1".into(), success: true, attempts: vec![
+            AttemptNode { provider: "p1".into(), key_id: "k1".into(), http_status: Some(429), error_message: Some("rate limit".into()), ..Default::default() },
+            AttemptNode { provider: "p2".into(), key_id: "k2".into(), success: true, ..Default::default() },
+        ] };
+        assert!(matches(&tr, 0, Some("p1"), Some("k1"), true, "http 429"));
+        assert!(matches(&tr, 2, Some("p1"), Some("k1"), true, "rate limit"));
+        assert!(!matches(&tr, 0, Some("p2"), Some("k2"), true, ""));
+        assert!(!matches(&tr, 0, Some("p1"), Some("k2"), false, ""));
+        assert!(!matches(&tr, 0, Some("p2"), None, false, "429"));
+        assert!(matches(&tr, 0, Some("p1"), None, true, "req-1"));
+        assert!(matches(&RequestTrace::default(), 5, None, None, false, ""));
+    }
+
+    #[test]
+    fn selected_request_survives_sample_rotation_and_updates_when_seen_again() {
+        let mut st = TraceState::default();
+        let mut t = RequestTrace { request_id: "one".into(), ..Default::default() };
+        st.apply_traces(vec![t.clone()], 1);
+        st.apply_traces(vec![RequestTrace { request_id: "two".into(), ..Default::default() }], 1);
+        assert_eq!(st.expanded.as_deref(), Some("one"));
+        assert_eq!(st.selected_detail(Some("one")).unwrap().request_id, "one");
+        t.success = true;
+        st.apply_traces(vec![t], 1);
+        assert!(st.selected_detail(Some("one")).unwrap().success);
+        assert_eq!(st.traces.len(), 1);
+    }
+
     #[test]
     fn old_gateway_missing_fallback_is_unknown() {
         let node: AttemptNode = serde_json::from_str(r#"{"attempt_index":1,"provider":"p","model":"m","success":false}"#).unwrap();

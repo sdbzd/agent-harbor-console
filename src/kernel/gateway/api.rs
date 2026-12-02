@@ -35,17 +35,27 @@ pub fn fetch_admin_snapshot(base: &str) -> Snapshot {
 /// The old backend ignores the query parameter; newer Harbor skips the unused
 /// historical SQL aggregate. Always validate the management response separately.
 fn fetch_status(base: &str) -> Snapshot {
+    fetch_status_with_timeout(base, Duration::from_secs(6))
+}
+
+fn fetch_status_with_timeout(base: &str, timeout: Duration) -> Snapshot {
     let url = format!("{}/admin/status?include_key_waste=false", base.trim_end_matches('/'));
-    match super::auth::request("GET", &url).timeout(Duration::from_secs(6)).call() {
-        Ok(resp) => match resp.into_json::<Value>() {
-            Ok(v) => match checked_json(v) {
-                Ok(v) if v["version"].as_str().is_some_and(|s| !s.is_empty())
-                    && v["providers"].is_array()
-                    && v["uptime_seconds"].is_u64() => parse_status(v),
-                Ok(_) => Snapshot::err("Invalid Gateway admin/status response"),
-                Err(e) => Snapshot::err(e),
-            },
-            Err(e) => Snapshot::err(format!("响应解析失败: {e}")),
+    match super::auth::request("GET", &url).timeout(timeout).call() {
+        Ok(resp) => {
+            let code = resp.status();
+            let mut snapshot = match resp.into_json::<Value>() {
+                Ok(v) => match checked_json(v) {
+                    Ok(v) if v["version"].as_str().is_some_and(|s| !s.is_empty())
+                        && v["providers"].is_array()
+                        && v["uptime_seconds"].is_u64() => parse_status(v),
+                    Ok(_) => Snapshot::err("Invalid Gateway admin/status response"),
+                    Err(e) => Snapshot::err(e),
+                },
+                Err(e) => Snapshot::err(format!("响应解析失败: {e}")),
+            };
+            // Keep the transport status even when the JSON contract is invalid.
+            snapshot.status_http = Some(code);
+            snapshot
         },
         Err(ureq::Error::Status(code, _)) => Snapshot {
             status_http: Some(code),
@@ -353,8 +363,9 @@ pub fn fetch_models(base: &str) -> Result<Vec<ModelView>, String> {
                         .filter_map(|e| {
                             let provider = e["provider"].as_str()?.to_string();
                             let model = e["model_id"].as_str()?.to_string();
-                            let req = e["total_requests"].as_u64().unwrap_or(0);
-                            let ok = e["total_success"].as_u64().unwrap_or(0);
+                            let req = e["total_requests"].as_u64()?;
+                            let ok = e["total_success"].as_u64()?;
+                            if ok > req { return None; }
                             Some(((provider, model), (req, ok)))
                         })
                         .collect::<HashMap<_, _>>()
@@ -400,12 +411,7 @@ pub fn fetch_models(base: &str) -> Result<Vec<ModelView>, String> {
         }
     }
 
-    out.sort_by(|a, b| {
-        a.model
-            .to_lowercase()
-            .cmp(&b.model.to_lowercase())
-            .then_with(|| a.provider.cmp(&b.provider))
-    });
+    out.sort_by_cached_key(|m| (m.model.to_lowercase(), m.provider.clone()));
     Ok(out)
 }
 
@@ -528,54 +534,67 @@ pub fn fetch_config(base: &str) -> Result<ConfigView, String> {
 /// 后台轮询线程：默认每 3s 拉一次 /admin/status，收到 Cmd 立即重拉。
 /// 数据经 channel 进 UI 线程；网络永不阻塞 UI。
 
-pub fn fetch_usage(
-    base: &str,
-    range: DashboardRange,
-    heat_range: HeatRange,
-) -> Result<UsageView, String> {
-    let window = range.days();
-    // Do not publish an apparently successful all-zero snapshot when a required
-    // statistics endpoint failed. The caller keeps the last good snapshot.
-    fn days_from(v: Value) -> Result<Vec<DayView>, String> {
-        let rows = v["days"].as_array().ok_or_else(|| "Missing daily usage buckets".to_string())?;
-        Ok(rows.iter().map(parse_day).collect())
+// Required accounting fields must be present and numeric; never turn malformed data into zero.
+fn validate_usage_counts(v: &Value) -> Result<(), String> {
+    for key in ["total_requests", "total_success", "total_errors"] {
+        if !v[key].is_u64() { return Err(format!("Missing or invalid usage field: {key}")); }
     }
-    let days = days_from(get_json(base, "/admin/metadata/usage/daily?days=7")?)?;
-    let hourly = get_json(base, "/admin/metadata/usage/hourly?hours=24")?;
-    let hours = hourly["hours"].as_array().ok_or_else(|| "Missing hourly usage buckets".to_string())?
-        .iter().map(|h| HourView {
-            hour: s(&h["hour"]),
-            requests: u(&h["total_requests"]),
-            errors: u(&h["total_errors"]),
-        }).collect();
+    Ok(())
+}
+
+/// Only the summary and model distribution; histories refresh independently.
+pub fn fetch_usage(base: &str, range: DashboardRange) -> Result<UsageView, String> {
+    let window = range.days();
     let meta = get_json(base, &format!("/admin/metadata/usage?days={window}"))?;
     if !meta["lifetime"].is_object() || !meta["summary"].is_object() {
         return Err("Usage summary or lifetime statistics unavailable".to_string());
     }
+    validate_usage_counts(&meta["lifetime"])?;
+    validate_usage_counts(&meta["summary"])?;
+    if meta["summary"]["window_days"].as_i64().is_some_and(|days| days != window) {
+        return Err("Gateway returned a different usage window".into());
+    }
     let life = parse_life(&meta["lifetime"]);
     let summary = parse_summary(&meta["summary"]);
-    let mut models: Vec<ModelUsage> = meta["usage"].as_array()
-        .ok_or_else(|| "Missing model usage records".to_string())?
-        .iter().map(parse_model_usage).collect();
+    let model_rows = meta["usage"].as_array()
+        .ok_or_else(|| "Missing model usage records".to_string())?;
+    for row in model_rows { validate_usage_counts(row)?; }
+    let mut models: Vec<ModelUsage> = model_rows.iter().map(parse_model_usage).collect();
     models.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
-    let long_days = days_from(get_json(base, "/admin/metadata/usage/daily?days=365")?)?;
-    let heat_days = match heat_range {
-        HeatRange::Year => long_days.clone(),
-        HeatRange::Week => days.clone(),
-        HeatRange::Month => days_from(get_json(base, "/admin/metadata/usage/daily?days=30")?)?,
-        HeatRange::Day => Vec::new(),
-    };
-    Ok(UsageView {
-        days,
-        hours,
-        life,
-        long_days,
-        heat_days,
-        heat_range,
-        summary,
-        models,
-        range,
-    })
+    Ok(UsageView { life, summary, models, range })
+}
+
+fn fetch_usage_days(base: &str, days: u32) -> Result<Vec<DayView>, String> {
+    let v = get_json(base, &format!("/admin/metadata/usage/daily?days={days}"))?;
+    let rows = v["days"].as_array().ok_or_else(|| "Missing daily usage buckets".to_string())?;
+    for row in rows {
+        validate_usage_counts(row)?;
+        if row["date"].as_str().and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()).is_none() {
+            return Err("Missing or invalid daily usage date".into());
+        }
+    }
+    let mut out: Vec<_> = rows.iter().map(parse_day).collect();
+    out.sort_by(|a, b| a.date.cmp(&b.date));
+    Ok(out)
+}
+
+pub fn fetch_usage_week(base: &str) -> Result<Vec<DayView>, String> { fetch_usage_days(base, 7) }
+pub fn fetch_usage_year(base: &str) -> Result<Vec<DayView>, String> { fetch_usage_days(base, 365) }
+
+pub fn fetch_usage_hours(base: &str) -> Result<Vec<HourView>, String> {
+    let v = get_json(base, "/admin/metadata/usage/hourly?hours=24")?;
+    let rows = v["hours"].as_array().ok_or_else(|| "Missing hourly usage buckets".to_string())?;
+    for row in rows {
+        validate_usage_counts(row)?;
+        if !row["hour"].as_str().is_some_and(|h| !h.is_empty()) {
+            return Err("Missing hourly usage time".into());
+        }
+    }
+    Ok(rows.iter().map(|h| HourView {
+        hour: s(&h["hour"]),
+        requests: u(&h["total_requests"]),
+        errors: u(&h["total_errors"]),
+    }).collect())
 }
 
 // ── 可靠性 ───────────────────────────────────────────────────────────
@@ -1031,7 +1050,10 @@ pub fn fetch_logs(base: &str, q: &LogQuery) -> Result<LogsView, String> {
             ureq::Error::Status(code, _) => format!("HTTP {code}"),
             other => truncate(&other.to_string(), 160),
         })?;
-    let v = resp.into_json::<Value>().map_err(|e| e.to_string())?;
+    let v = checked_json(resp.into_json::<Value>().map_err(|e| e.to_string())?)?;
+    if !v["entries"].is_array() || !v["nextId"].is_u64() {
+        return Err("Invalid Gateway log response".into());
+    }
 
     let mut entries = Vec::new();
     if let Some(arr) = v["entries"].as_array() {
@@ -1201,5 +1223,113 @@ mod response_contract_tests {
     fn normal_empty_data_is_not_an_error() {
         assert!(checked_json(serde_json::json!({"days":[],"total":0})).is_ok());
         assert!(checked_action_body(r#"{"success":true,"fallbacks":{}}"#.into()).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod usage_validation_tests {
+    use super::*;
+    #[test]
+    fn zero_is_valid_but_missing_and_wrong_type_are_not() {
+        assert!(validate_usage_counts(&serde_json::json!({"total_requests":0,"total_success":0,"total_errors":0})).is_ok());
+        assert!(validate_usage_counts(&serde_json::json!({"total_requests":0,"total_success":0})).is_err());
+        assert!(validate_usage_counts(&serde_json::json!({"total_requests":"0","total_success":0,"total_errors":0})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod connection_http_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Instant;
+
+    // A bounded, private loopback fixture. No real Gateway, keys, files or
+    // external network; ephemeral ports allow concurrent CI tests.
+    fn serve_once(status: &str, body: &str, delay: Duration) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        let worker = thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(3);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("loopback fixture accept: {e}"),
+                }
+            };
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            socket.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0; 1024];
+            while !request.windows(4).any(|s| s == b"\r\n\r\n") && request.len() < 16384 {
+                let n = socket.read(&mut buf).unwrap();
+                if n == 0 { break; }
+                request.extend_from_slice(&buf[..n]);
+            }
+            thread::sleep(delay);
+            // A timed-out client is expected to close before the delayed response.
+            let _ = socket.write_all(response.as_bytes());
+        });
+        (base, worker)
+    }
+
+    #[test]
+    fn healthy_management_snapshot_has_real_http_status() {
+        let (base, worker) = serve_once("200 OK", r#"{"version":"test","uptime_seconds":1,"providers":[]}"#, Duration::ZERO);
+        let snapshot = fetch_admin_snapshot(&base);
+        worker.join().unwrap();
+        assert!(snapshot.ok, "{:?}", snapshot.error);
+        assert_eq!(snapshot.status_http, Some(200));
+        assert_eq!(snapshot.live, Some(true));
+    }
+
+    #[test]
+    fn management_auth_failure_and_invalid_success_body_are_not_connected() {
+        for (status, body, code) in [
+            ("401 Unauthorized", r#"{"error":"unauthorized"}"#, 401),
+            ("403 Forbidden", r#"{"error":"forbidden"}"#, 403),
+            ("503 Service Unavailable", r#"{"error":"busy"}"#, 503),
+            ("200 OK", r#"{"status":"ok"}"#, 200),
+            ("200 OK", "not json", 200),
+        ] {
+            let (base, worker) = serve_once(status, body, Duration::ZERO);
+            let snapshot = fetch_admin_snapshot(&base);
+            worker.join().unwrap();
+            assert!(!snapshot.ok);
+            assert_eq!(snapshot.status_http, Some(code));
+            assert!(snapshot.error.is_some());
+        }
+    }
+
+    #[test]
+    fn public_heartbeat_does_not_claim_authentication_or_legacy_outage() {
+        let (base, worker) = serve_once("200 OK", r#"{"status":"ok"}"#, Duration::ZERO);
+        assert_eq!(probe_live(&base), (Some(true), None));
+        worker.join().unwrap();
+        let (base, worker) = serve_once("404 Not Found", "{}", Duration::ZERO);
+        let (live, error) = probe_live(&base);
+        worker.join().unwrap();
+        assert_eq!(live, None);
+        assert!(error.is_some());
+    }
+
+    #[test]
+    fn slow_management_request_times_out_and_next_request_recovers() {
+        let (base, worker) = serve_once("200 OK", "{}", Duration::from_millis(500));
+        let snapshot = fetch_status_with_timeout(&base, Duration::from_millis(150));
+        worker.join().unwrap();
+        assert!(!snapshot.ok);
+        assert_eq!(snapshot.status_http, None);
+        assert!(snapshot.error.is_some());
+        let (base, worker) = serve_once("200 OK", r#"{"version":"test","uptime_seconds":1,"providers":[]}"#, Duration::ZERO);
+        let recovered = fetch_admin_snapshot(&base);
+        worker.join().unwrap();
+        assert!(recovered.ok);
     }
 }

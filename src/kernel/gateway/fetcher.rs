@@ -65,23 +65,45 @@ pub fn spawn_poller(
             // Fast first retry, then bounded backoff; do not wait a large
             // configured dashboard interval to recover from an outage.
             let delay = if failures == 0 { poll } else { retry_delay(failures) };
-            match cmd_rx.recv_timeout(Duration::from_secs(delay)) {
-                Ok(Cmd::SetPoll(p)) => poll = p.max(1),
-                Ok(Cmd::Refresh) => {}
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-            loop {
-                match cmd_rx.try_recv() {
-                    Ok(Cmd::SetPoll(p)) => poll = p.max(1),
-                    Ok(Cmd::Refresh) => {}
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => return,
-                }
-            }
+            // A manual refresh may shorten normal polling/backoff, but cannot
+            // trigger a tight loop under repeated clicks or heartbeat events.
+            if !wait_for_poll(&cmd_rx, &mut poll, Duration::from_secs(delay),
+                Duration::from_secs(1)) { break; }
         }
     });
     (cmd_tx, rx, heartbeat_rx)
+}
+
+/// Wait for automatic polling or a coalesced explicit refresh. Respect a
+/// minimum quiet period after each request, and stop on session disconnect.
+fn wait_for_poll(rx: &mpsc::Receiver<Cmd>, poll: &mut u64, delay: Duration, minimum: Duration) -> bool {
+    let started = Instant::now();
+    let mut deadline = started + delay;
+    let earliest = started + minimum.min(delay);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { break; }
+        match rx.recv_timeout(remaining) {
+            Ok(Cmd::SetPoll(p)) => {
+                *poll = p.max(1);
+                deadline = earliest;
+            }
+            Ok(Cmd::Refresh) => deadline = earliest,
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+        }
+    }
+    // Drain a bounded burst, preserving the most recent configured interval.
+    // Never let a continuously producing sender starve the poll worker.
+    for _ in 0..256 {
+        match rx.try_recv() {
+            Ok(Cmd::SetPoll(p)) => *poll = p.max(1),
+            Ok(Cmd::Refresh) => {}
+            Err(mpsc::TryRecvError::Empty) => break,
+            Err(mpsc::TryRecvError::Disconnected) => return false,
+        }
+    }
+    true
 }
 
 fn retry_delay(failures: u32) -> u64 {
@@ -112,7 +134,7 @@ fn write_connection_log(message: &str) {
 
 fn error_class(err: Option<&str>, http: Option<u16>) -> &'static str {
     if let Some(code) = http {
-        return match code { 401 | 403 => "auth", 429 => "rate_limited", 500..=599 => "server_http", _ => "other_http" };
+        return match code { 200..=299 => if err.is_none() { "none" } else { "invalid_response" }, 401 | 403 => "auth", 429 => "rate_limited", 500..=599 => "server_http", _ => "other_http" };
     }
     let Some(err) = err else { return "none" };
     let e = err.to_ascii_lowercase();
@@ -169,6 +191,7 @@ pub struct Fetcher<T> {
     tx: mpsc::Sender<Result<T, String>>,
     rx: mpsc::Receiver<Result<T, String>>,
     pending: Option<(String, fn(&str) -> Result<T, String>)>,
+    repaint: Option<Repaint>,
     last_finished: Option<Instant>,
     pub value: Option<T>,
     pub loading: bool,
@@ -179,22 +202,33 @@ pub struct Fetcher<T> {
 impl<T> Default for Fetcher<T> {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { tx, rx, pending: None, last_finished: None, value: None,
+        Self { tx, rx, pending: None, repaint: None, last_finished: None, value: None,
             loading: false, err: None, loaded_at: None }
     }
 }
 
 impl<T: Send + 'static> Fetcher<T> {
+    pub fn with_repaint(repaint: Repaint) -> Self {
+        Self { repaint: Some(repaint), ..Self::default() }
+    }
+
+    pub fn set_repaint(&mut self, repaint: Repaint) {
+        self.repaint = Some(repaint);
+    }
+
     pub fn load(&mut self, base: &str, f: fn(&str) -> Result<T, String>) {
         if self.loading { return; }
         self.loading = true;
         self.err = None;
         let tx = self.tx.clone();
         let base = base.to_string();
+        let repaint = self.repaint.clone();
         if let Err(e) = std::thread::Builder::new().spawn(move || {
             let result = std::panic::catch_unwind(|| f(&base))
                 .unwrap_or_else(|_| Err("Background fetch failed".into()));
-            let _ = tx.send(result);
+            if tx.send(result).is_ok() {
+                if let Some(repaint) = repaint { repaint(); }
+            }
         }) {
             self.loading = false;
             self.last_finished = Some(Instant::now());
@@ -205,7 +239,11 @@ impl<T: Send + 'static> Fetcher<T> {
     /// Retry at most once per 30 seconds after completion, including failures.
     /// Keep loaded_at as the timestamp of the last successful value.
     pub fn ensure(&mut self, base: &str, f: fn(&str) -> Result<T, String>) -> bool {
-        let stale = self.last_finished.map_or(true, |t| t.elapsed() >= Duration::from_secs(30));
+        self.ensure_every(base, f, Duration::from_secs(30))
+    }
+
+    pub fn ensure_every(&mut self, base: &str, f: fn(&str) -> Result<T, String>, interval: Duration) -> bool {
+        let stale = self.last_finished.map_or(true, |t| t.elapsed() >= interval);
         if stale && !self.loading {
             self.load(base, f);
             true
@@ -247,8 +285,71 @@ impl<T: Send + 'static> Fetcher<T> {
 
     pub fn clear(&mut self) {
         // Disconnect in-flight senders rather than just resetting the visible fields.
+        let repaint = self.repaint.take();
         *self = Self::default();
+        self.repaint = repaint;
     }
+}
+
+/// Separate history caches: one failed or slow endpoint cannot block the summary.
+pub struct UsageHistory {
+    pub week: Fetcher<Vec<DayView>>,
+    pub year: Fetcher<Vec<DayView>>,
+    pub hours: Fetcher<Vec<HourView>>,
+}
+
+impl UsageHistory {
+    pub fn new(repaint: Repaint) -> Self {
+        Self {
+            week: Fetcher::with_repaint(repaint.clone()),
+            year: Fetcher::with_repaint(repaint.clone()),
+            hours: Fetcher::with_repaint(repaint),
+        }
+    }
+    pub fn poll(&mut self) {
+        self.week.poll();
+        self.year.poll();
+        self.hours.poll();
+    }
+    pub fn clear(&mut self) {
+        self.week.clear();
+        self.year.clear();
+        self.hours.clear();
+    }
+    pub fn retry_now(&mut self) {
+        self.week.retry_now();
+        self.year.retry_now();
+        self.hours.retry_now();
+    }
+    pub fn ensure_dashboard(&mut self, base: &str, heat: HeatRange) {
+        self.year.ensure_every(base, super::api::fetch_usage_year, Duration::from_secs(300));
+        match heat {
+            HeatRange::Week => { self.week.ensure(base, super::api::fetch_usage_week); }
+            HeatRange::Day => { self.hours.ensure(base, super::api::fetch_usage_hours); }
+            _ => {}
+        }
+    }
+    pub fn force_dashboard(&mut self, base: &str, heat: HeatRange) {
+        self.year.force(base, super::api::fetch_usage_year);
+        match heat {
+            HeatRange::Week => self.week.force(base, super::api::fetch_usage_week),
+            HeatRange::Day => self.hours.force(base, super::api::fetch_usage_hours),
+            _ => {}
+        }
+    }
+    pub fn ensure_analytics(&mut self, base: &str) {
+        self.week.ensure(base, super::api::fetch_usage_week);
+        self.hours.ensure(base, super::api::fetch_usage_hours);
+    }
+    pub fn force_analytics(&mut self, base: &str) {
+        self.week.force(base, super::api::fetch_usage_week);
+        self.hours.force(base, super::api::fetch_usage_hours);
+    }
+}
+
+/// Harbor's calendar buckets are sorted oldest first.
+pub fn last_days(days: &[DayView], count: usize) -> &[DayView] {
+    &days[days.len().saturating_sub(count)..]
 }
 
 #[cfg(test)]
@@ -256,6 +357,50 @@ mod tests {
     use super::*;
 
     fn sample(_: &str) -> Result<u32, String> { Ok(7) }
+
+    #[test]
+    fn historical_cache_has_its_own_interval() {
+        let mut f = Fetcher::<u32>::default();
+        f.tx.send(Ok(1)).unwrap();
+        assert!(f.poll());
+        f.last_finished = Some(Instant::now() - Duration::from_secs(60));
+        assert!(!f.ensure_every("test", sample, Duration::from_secs(300)));
+        assert_eq!(f.value, Some(1));
+        assert!(f.ensure_every("test", sample, Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn month_reuses_recent_buckets() {
+        let rows: Vec<_> = (0..365).map(|n| DayView { requests: n, ..Default::default() }).collect();
+        assert_eq!(last_days(&rows, 30).len(), 30);
+        assert_eq!(last_days(&rows, 30)[0].requests, 335);
+        assert!(last_days(&[], 30).is_empty());
+    }
+
+    #[test]
+    fn refresh_burst_is_coalesced_and_latest_poll_interval_wins() {
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..100 { tx.send(Cmd::Refresh).unwrap(); }
+        tx.send(Cmd::SetPoll(4)).unwrap();
+        tx.send(Cmd::SetPoll(7)).unwrap();
+        let mut poll = 3;
+        let started = Instant::now();
+        assert!(wait_for_poll(&rx, &mut poll, Duration::from_secs(5), Duration::from_millis(25)));
+        assert!(started.elapsed() >= Duration::from_millis(25));
+        assert_eq!(poll, 7);
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        drop(tx);
+        assert!(!wait_for_poll(&rx, &mut poll, Duration::from_secs(5), Duration::from_millis(25)));
+    }
+
+    #[test]
+    fn diagnostic_categories_distinguish_http_success_from_invalid_data() {
+        assert_eq!(error_class(None, Some(200)), "none");
+        assert_eq!(error_class(Some("invalid"), Some(200)), "invalid_response");
+        assert_eq!(error_class(Some("HTTP 401"), Some(401)), "auth");
+        assert_eq!(error_class(Some("HTTP 503"), Some(503)), "server_http");
+        assert_eq!(error_class(Some("timed out"), None), "timeout");
+    }
 
     #[test]
     fn recovery_backoff_is_bounded_and_first_retry_is_quick() {

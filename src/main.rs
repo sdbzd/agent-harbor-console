@@ -716,12 +716,20 @@ impl eframe::App for App {
 
         // 后端服务存活：本地端口探测很便宜，但内部按 1.5s 节流，别每帧连一次
         self.svc.scan(false);
-        if let Some(m) = self.svc.msg.take() {
-            self.toast = Some((m, theme::AMBER, Instant::now()));
+        if self.svc.local {
+            ctx.request_repaint_after(Duration::from_millis(if self.svc.busy() || self.svc.starting.is_some() { 200 } else { 1500 }));
+        }
+        if let Some(result) = self.svc.msg.take() {
+            let _ = self.cmd_tx.send(Cmd::Refresh);
+            self.toast = Some(match result {
+                Ok(m) => (m, theme::AMBER, Instant::now()),
+                Err(e) => (e, theme::RED, Instant::now()),
+            });
         }
 
         // ── 数据落地 ──
         while let Ok(s) = self.snap_rx.try_recv() {
+            self.svc.observe_api(s.ok);
             if s.ok {
                 self.snapshot = Some(s);
                 self.conn_ok = true;
@@ -1319,7 +1327,6 @@ impl eframe::App for App {
         if self.snapshot.is_none() && !self.page.file_backed() && self.page != Page::Radar {
             let sa = connection_screen(ui, &self.base_url, self.conn_err.as_deref(), &mut self.svc);
             self.apply_svc(sa);
-            self.svc.scan(true);
             return;
         }
         if !self.conn_ok {
@@ -1652,6 +1659,10 @@ impl eframe::App for App {
                     }
                     settings_page::Action::None => {}
                     settings_page::Action::ApplyUrl(u) => {
+                        if self.svc.busy() || self.svc.starting.is_some() {
+                            self.toast = Some((i18n::t("服务操作进行中，请稍后修改地址").into(), theme::AMBER, Instant::now()));
+                            return;
+                        }
                         self.base_url = u.clone();
                         self.sui.url_draft = u.clone();
                         // Disconnect the previous poller's receiver. It may finish
@@ -1813,49 +1824,39 @@ impl App {
             A::None => None,
             A::Rescan => {
                 self.svc.rescan();
+                let _ = self.cmd_tx.send(Cmd::Refresh);
                 None
             }
             A::SetDir(dir) => {
                 let path = std::path::PathBuf::from(&dir);
-                if !path.is_dir() {
+                if self.svc.busy() || self.svc.starting.is_some() {
+                    Some((i18n::t("服务操作进行中，请稍后修改目录").into(), theme::AMBER))
+                } else if !path.is_dir() {
                     Some((format!("目录不存在：{dir}"), theme::RED))
+                } else if !path.join("config.yaml").is_file() {
+                    Some((i18n::t("所选目录缺少 config.yaml").into(), theme::RED))
                 } else {
-                    self.svc.dir = path;
-                    self.svc.dir_draft = dir.clone();
-                    self.svc.rescan();
-                    let _ = crate::kernel::store::settings::save_svc_dir(Some(dir));
-                    Some((i18n::t("服务目录已更新，重启控制台仍生效").to_string(), theme::GREEN))
+                    match crate::kernel::store::settings::save_svc_dir(Some(dir.clone())) {
+                        Ok(()) => {
+                            self.svc.set_dir(path);
+                            self.svc.dir_draft = dir;
+                            self.svc.set_target(&self.base_url);
+                            self.svc.rescan();
+                            Some((i18n::t("服务目录已更新，重启控制台仍生效").into(), theme::GREEN))
+                        }
+                        Err(e) => Some((format!("服务目录保存失败：{e}"), theme::RED)),
+                    }
                 }
             }
-            A::Start => match (self.svc.exe.clone(), self.svc.dir.clone()) {
-                (Some(exe), dir) => match gwsrv::start(&exe, &dir) {
-                    Ok(()) => {
-                        self.svc.starting = Some(Instant::now());
-                        Some((
-                            i18n::tf("已拉起网关进程，等 127.0.0.1:{} 开始监听", &[&self.svc.port]),
-                            theme::GREEN,
-                        ))
-                    }
+            A::Start | A::Stop | A::Restart => {
+                match self.svc.begin(a) {
+                    Ok(()) => Some((i18n::t("正在执行本机服务操作…").into(), theme::AMBER)),
                     Err(e) => Some((e, theme::RED)),
-                },
-                (None, _) => Some((i18n::t("没找到网关程序").to_string(), theme::RED)),
-            },
-            A::Stop => match gwsrv::stop() {
-                Ok(true) => {
-                    self.svc.running = false;
-                    self.svc.starting = None;
-                    Some((i18n::t("已强制停止网关进程（网关只支持 Ctrl+C 优雅退出）").to_string(), theme::AMBER))
                 }
-                Ok(false) => Some((i18n::t("没有运行中的网关进程").to_string(), theme::TEXT_MUTED)),
-                Err(e) => Some((e, theme::RED)),
-            },
+            }
         };
         if let Some((msg, col)) = out {
             self.toast = Some((msg, col, Instant::now()));
-        }
-        // 控件自己攒下的提示（如「端口迟迟不监听」）也走状态栏
-        if let Some(m) = self.svc.msg.take() {
-            self.toast = Some((m, theme::AMBER, Instant::now()));
         }
     }
 }

@@ -110,6 +110,19 @@ fn table() -> &'static HashMap<&'static str, &'static str> {
 ///
 /// 按页面分组，新增文案时把对应条目加到对应分组里。
 pub static EN: &[(&str, &str)] = &[
+    ("停止中…", "Stopping…"),
+    ("重启中…", "Restarting…"),
+    ("管理 API 正常", "Admin API responding"),
+    ("端口已监听，管理 API 未就绪", "Listening, admin API not ready"),
+    ("进程存在，服务未就绪", "Process exists, service not ready"),
+    ("检测中…", "Checking…"),
+    ("未检测到监听服务", "No listening service detected"),
+    ("重启后端", "Restart gateway"),
+    ("停止和重启使用强制结束；外部启动的进程须匹配所选程序路径及监听端口。", "Stop and restart force termination; externally launched processes must match the selected executable and listening port."),
+    ("服务操作进行中，请稍后修改地址", "Service operation in progress; address cannot be changed yet"),
+    ("请先停止当前服务，再修改部署目录", "Stop the current service before changing the deployment directory"),
+    ("所选目录缺少 config.yaml", "Selected directory does not contain config.yaml"),
+    ("正在执行本机服务操作…", "Local service operation in progress…"),
     ("正在确认模型放行状态…", "Confirming model gate state…"),
     ("尚未取得全局模型放行清单", "Global model allowlist unavailable"),
     ("已确认模型放行状态：{} / {} · {}", "Confirmed model gate: {} / {} · {}"),

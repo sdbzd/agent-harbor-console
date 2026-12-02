@@ -238,7 +238,7 @@ impl AddProvider {
 }
 
 /// 连接断开横幅（保留最后已知数据继续显示）
-pub fn offline_banner(ui: &mut egui::Ui, err: &str, last_age_secs: Option<u64>) {
+pub fn offline_banner(ui: &mut egui::Ui, label: &str, err: &str, last_age_secs: Option<u64>) {
     let id = ui.id().with("offline_error_expanded");
     let mut expanded = ui.data_mut(|d| d.get_temp::<bool>(id).unwrap_or(false));
     Frame::new()
@@ -250,7 +250,7 @@ pub fn offline_banner(ui: &mut egui::Ui, err: &str, last_age_secs: Option<u64>) 
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 theme::dot(ui, AMBER, 4.0);
-                ui.label(RichText::new(i18n::t("网关未连接")).strong().color(TEXT));
+                ui.label(RichText::new(label).strong().color(TEXT));
                 let summary = match last_age_secs {
                     Some(age) => i18n::tf("缓存数据 · 上次连接 {} 秒前", &[&age]),
                     None => i18n::t("尚未获取运行数据").to_string(),

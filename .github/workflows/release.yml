@@ -1,0 +1,63 @@
+name: Publish Windows portable candidate
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: console-release-v0.1.0-rc.1
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable
+      - run: cargo +stable test --locked --all-targets
+      - run: cargo +stable build --locked --release
+      - name: Stage standalone EXE and checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item target/release/fag-console.exe dist/
+          Get-FileHash dist/fag-console.exe -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLowerInvariant())  fag-console.exe" } |
+            Set-Content -Encoding ascii dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: console-release-exe
+          path: dist/
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: console-release-exe
+          path: dist
+      - name: Verify checksum and publish candidate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --check SHA256SUMS.txt)
+          tag=v0.1.0-rc.1
+          if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to replace assets."
+            exit 1
+          fi
+          gh release create "$tag" dist/fag-console.exe dist/SHA256SUMS.txt \
+            --repo "$GH_REPO" --target "$GITHUB_SHA" --prerelease \
+            --title "Agent Harbor Console v0.1.0-rc.1" \
+            --notes "Windows x64 standalone portable EXE; no installer. Includes updated navigation, local service management, operation confirmation and Radar onboarding. Requires a compatible local Agent Harbor Gateway. Automated Rust tests and release build run before publication. Real Windows GUI and end-to-end Gateway validation remain pending; full license text and attribution should be confirmed before stable distribution. Preserve existing configuration and data when upgrading."

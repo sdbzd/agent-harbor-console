@@ -60,6 +60,10 @@ pub fn port_of(base_url: &str, dir: &Path) -> u16 {
 }
 
 fn start(exe: &Path, dir: &Path, port: u16) -> Result<Child, String> {
+    // Serialize launches of the same local listening port across Console
+    // processes. Keep the guard until the listener appears or startup fails.
+    #[cfg(windows)]
+    let _launch_guard = LaunchGuard::acquire(port)?;
     if port_from_config(dir) != port {
         return Err(format!("Selected port {port} differs from config.yaml server.port; check settings"));
     }
@@ -80,7 +84,50 @@ fn start(exe: &Path, dir: &Path, port: u16) -> Result<Child, String> {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0000_0008 | 0x0000_0200);
     }
-    c.spawn().map_err(|e| format!("Gateway launch failed: {e}"))
+    let child = c.spawn().map_err(|e| format!("Gateway launch failed: {e}"))?;
+    // Ownership of the guard moves to Svc via Operation. It remains held
+    // through the initial readiness interval, not merely through spawn().
+    #[cfg(windows)]
+    {
+        let guard = _launch_guard;
+        let _ = std::thread::Builder::new().name("gateway-launch-guard".into()).spawn(move || {
+            let deadline = Instant::now() + START_TIMEOUT;
+            while Instant::now() < deadline && !port_open(port) {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            drop(guard);
+        });
+    }
+    Ok(child)
+}
+
+#[cfg(windows)]
+struct LaunchGuard(isize);
+
+#[cfg(windows)]
+impl LaunchGuard {
+    fn acquire(port: u16) -> Result<Self, String> {
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+        let name: Vec<u16> = format!("Local\\AgentHarbor.GatewayLaunch.{port}")
+            .encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+            if handle.is_null() { return Err("Unable to acquire Gateway launch guard".into()); }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(handle);
+                return Err("Another Console is already launching this Gateway port".into());
+            }
+            Ok(Self(handle as isize))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for LaunchGuard {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0 as _); }
+    }
 }
 
 /// Stop an externally started gateway only when the selected executable owns
@@ -355,6 +402,18 @@ mod tests {
         assert!(is_local("http://localhost:9000"));
         assert!(!is_local("http://127.example.org:9000"));
     }
+    #[cfg(windows)]
+    #[test]
+    fn duplicate_console_launch_guard_is_exclusive_and_reusable() {
+        // No process or network activity. Use a port selected by the OS.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let first = LaunchGuard::acquire(port).unwrap();
+        assert!(LaunchGuard::acquire(port).is_err());
+        drop(first);
+        assert!(LaunchGuard::acquire(port).is_ok());
+    }
+
     #[test]
     fn auto_start_requires_local_checked_idle_target() {
         let root = std::env::temp_dir().join(format!("harbor-auto-start-test-{}", std::process::id()));

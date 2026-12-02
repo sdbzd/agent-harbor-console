@@ -43,6 +43,9 @@ pub fn spawn_poller(
                     Err(_) => return,
                 }
             }
+            // Coalesce queued mode transitions before starting another HTTP request.
+            while let Ok(next) = mode_rx.try_recv() { mode = next; }
+            if !mode.foreground() { continue; }
             let started = Instant::now();
             let (live, error) = probe_live(&heartbeat_base);
             let state = (live, error_class(error.as_deref(), None));
@@ -93,56 +96,54 @@ fn wait_for_poll(
     rx: &mpsc::Receiver<Cmd>, poll: &mut u64, mode: &mut PollMode,
     heartbeat: &mpsc::Sender<PollMode>, failures: u32, minimum: Duration,
 ) -> bool {
-    let started = Instant::now();
-    let earliest = started + minimum;
+    let mut started = Instant::now();
     let mut deadline = started + Duration::from_secs(mode.status_delay(*poll, failures));
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() { break; }
-        match rx.recv_timeout(remaining) {
-            Ok(Cmd::SetPoll(p)) => {
-                *poll = p.max(1);
-                if mode.foreground() { deadline = earliest; }
+        let command = if remaining.is_zero() {
+            // Read a bounded batch at the deadline, then let the worker proceed.
+            match rx.try_recv() {
+                Ok(c) => Some(c),
+                Err(mpsc::TryRecvError::Empty) => return true,
+                Err(mpsc::TryRecvError::Disconnected) => return false,
             }
-            Ok(Cmd::Refresh) => {
-                if mode.foreground() { deadline = earliest; }
+        } else {
+            match rx.recv_timeout(remaining) {
+                Ok(c) => Some(c),
+                Err(mpsc::RecvTimeoutError::Timeout) => return true,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
             }
-            Ok(Cmd::SetMode(next)) => {
-                if next != *mode {
-                    *mode = next;
-                    let _ = heartbeat.send(next);
-                    deadline = if next.foreground() { earliest } else {
-                        started + Duration::from_secs(next.status_delay(*poll, failures))
-                    };
-                }
+        };
+        let mut refresh = false;
+        let mut latest = *mode;
+        let mut consume = |cmd| match cmd {
+            Cmd::SetPoll(p) => { *poll = p.max(1); refresh = true; }
+            Cmd::Refresh => refresh = true,
+            Cmd::SetMode(next) => latest = next,
+        };
+        if let Some(cmd) = command { consume(cmd); }
+        for _ in 0..255 {
+            match rx.try_recv() {
+                Ok(cmd) => consume(cmd),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return false,
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => break,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
         }
-    }
-    // Bounded drain; keep the latest interval and mode without spinning.
-    // If the last command hides the window, re-enter the timed wait rather
-    // than immediately issuing a background request.
-    let mut changed_mode = false;
-    for _ in 0..256 {
-        match rx.try_recv() {
-            Ok(Cmd::SetPoll(p)) => *poll = p.max(1),
-            Ok(Cmd::SetMode(next)) => {
-                if next != *mode {
-                    *mode = next;
-                    let _ = heartbeat.send(next);
-                    changed_mode = true;
-                }
-            }
-            Ok(Cmd::Refresh) => {}
-            Err(mpsc::TryRecvError::Empty) => break,
-            Err(mpsc::TryRecvError::Disconnected) => return false,
+        drop(consume);
+        if latest != *mode {
+            *mode = latest;
+            let _ = heartbeat.send(latest);
+            started = Instant::now();
+            deadline = started + if latest.foreground() {
+                minimum
+            } else {
+                Duration::from_secs(latest.status_delay(*poll, failures))
+            };
+        } else if refresh && mode.foreground() {
+            deadline = deadline.min(started + minimum);
         }
+        if Instant::now() >= deadline { return true; }
     }
-    if changed_mode && !mode.foreground() {
-        return wait_for_poll(rx, poll, mode, heartbeat, failures, minimum);
-    }
-    true
 }
 
 fn retry_delay(failures: u32) -> u64 {

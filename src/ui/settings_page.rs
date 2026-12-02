@@ -119,14 +119,14 @@ pub fn show(
                         ui.set_width(ui.available_width());
                         section_title(ui, i18n::t("连接"), i18n::t("网关地址与轮询频率"));
                         ui.add_space(8.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(i18n::t("网关地址")).small().color(TEXT_MUTED));
-                            ui.add_sized(
+                            let address = ui.add_sized(
                                 [320.0, 26.0],
                                 TextEdit::singleline(&mut sui.url_draft)
                                     .font(egui::TextStyle::Monospace),
                             );
-                            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let enter = address.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                             if ui
                                 .add_enabled(
                                     sui.url_draft.trim() != base,
@@ -145,7 +145,7 @@ pub fn show(
                             }
                         });
                         ui.add_space(6.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(i18n::t("轮询间隔")).small().color(TEXT_MUTED));
                             let old = sui.poll;
                             let idx = match sui.poll {

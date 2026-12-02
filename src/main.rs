@@ -119,6 +119,7 @@ struct App {
     titled: Option<Page>,
     nav_collapsed: bool,
     snap_rx: Receiver<Snapshot>,
+    heartbeat_rx: Receiver<gateway::Heartbeat>,
     cmd_tx: Sender<Cmd>,
     act_tx: Sender<Result<String, String>>,
     act_rx: Receiver<Result<String, String>>,
@@ -284,7 +285,7 @@ impl App {
         // 轮询间隔：读本地 settings.json（settings 页改过会落盘），没改过用默认 3s。
         // 2026-12-02 前这里是写死的 DEFAULT_POLL，用户改的间隔重启即丢。
         let poll0 = stt.poll_secs.unwrap_or(DEFAULT_POLL);
-        let (cmd_tx, snap_rx) = gateway::spawn_poller(repaint, base_url.clone(), poll0);
+        let (cmd_tx, snap_rx, heartbeat_rx) = gateway::spawn_poller(repaint, base_url.clone(), poll0);
         let (act_tx, act_rx) = std::sync::mpsc::channel();
         let (copy_tx, copy_rx) = std::sync::mpsc::channel();
         let (export_tx, export_rx) = std::sync::mpsc::channel();
@@ -313,6 +314,7 @@ impl App {
             titled: None,
             nav_collapsed: false,
             snap_rx,
+            heartbeat_rx,
             cmd_tx,
             act_tx,
             act_rx,
@@ -624,6 +626,31 @@ impl App {
         });
     }
 
+    /// Revalidate visible data after an interruption, without losing cached
+    /// values, pending mutations, or the user's paused log/trace selections.
+    fn refresh_after_reconnect(&mut self) {
+        self.fetch_attempts.clear();
+        self.models_refreshed_at = None;
+        self.fb.last_attempt = None;
+        self.logs.last_attempt = None;
+        self.trace.last_poll = None;
+        self.en.retry_now();
+        self.tasks.retry_now();
+        self.rtk.retry_now();
+        self.radar.data.retry_now();
+        self.ana.retry_now();
+        self.circ.retry_now();
+        self.depl.retry_now();
+        self.att.retry_now();
+        self.errs.retry_now();
+        self.rt.retry_now();
+        self.rtg.retry_now();
+        self.hot.retry_now();
+        self.mdm.retry_now();
+        self.mds.retry_now();
+        self.mdf.retry_now();
+    }
+
     /// 换地址后清空所有缓存
     fn invalidate(&mut self) {
         // A response already in flight for the previous gateway must never
@@ -719,16 +746,23 @@ impl eframe::App for App {
         playground_page::tick(&ctx, &mut self.pui);
 
         // 后端服务存活：本地端口探测很便宜，但内部按 1.5s 节流，别每帧连一次
+        let service_was_busy = self.svc.busy();
         self.svc.scan(false);
         if self.svc.local {
             ctx.request_repaint_after(Duration::from_millis(if self.svc.busy() || self.svc.starting.is_some() { 200 } else { 1500 }));
         }
         if let Some(result) = self.svc.msg.take() {
             // An outstanding status request may belong to the process before restart.
-            let repaint_ctx = ctx.clone();
-            let repaint = kernel::repaint::repaint_fn(move || repaint_ctx.request_repaint());
-            (self.cmd_tx, self.snap_rx) = gateway::spawn_poller(repaint, self.base_url.clone(), self.poll_secs);
-            self.invalidate();
+            if service_was_busy && result.is_ok() {
+                let repaint_ctx = ctx.clone();
+                let repaint = kernel::repaint::repaint_fn(move || repaint_ctx.request_repaint());
+                (self.cmd_tx, self.snap_rx, self.heartbeat_rx) = gateway::spawn_poller(repaint, self.base_url.clone(), self.poll_secs);
+                self.invalidate();
+            } else {
+                // A readiness warning or failed operation is not an address change.
+                // Retain the last valid runtime snapshot while rechecking.
+                let _ = self.cmd_tx.send(Cmd::Refresh);
+            }
             self.toast = Some(match result {
                 Ok(m) => (m, theme::AMBER, Instant::now()),
                 Err(e) => (e, theme::RED, Instant::now()),
@@ -740,13 +774,33 @@ impl eframe::App for App {
             self.connection.observe(&s);
             self.svc.observe_api(s.ok);
             if s.ok {
+                let recovered = !self.conn_ok;
                 self.snapshot = Some(s);
                 self.conn_ok = true;
                 self.conn_err = None;
                 self.last_ok_at = Some(Instant::now());
+                if recovered { self.refresh_after_reconnect(); }
             } else {
                 self.conn_ok = false;
                 self.conn_err = s.error.clone();
+            }
+        }
+        while let Ok(h) = self.heartbeat_rx.try_recv() {
+            // An older heartbeat failure must not override a newer valid status.
+            if self.last_ok_at.is_some_and(|t| t > h.started) && h.live != Some(true) {
+                continue;
+            }
+            let previous_live = self.connection.live;
+            if self.connection.observe_heartbeat(&h) {
+                if self.conn_ok {
+                    self.conn_ok = false;
+                    self.conn_err = Some(i18n::t("网关心跳未响应").into());
+                    self.svc.observe_api(false);
+                    let _ = self.cmd_tx.send(Cmd::Refresh);
+                }
+            } else if h.live == Some(true) && previous_live != Some(true) && !self.conn_ok {
+                // HTTP recovered, but authentication must still be confirmed.
+                let _ = self.cmd_tx.send(Cmd::Refresh);
             }
         }
         while let Ok(r) = self.strategy_rx.try_recv() {
@@ -1725,7 +1779,7 @@ impl eframe::App for App {
                         // one in-flight request, but cannot publish into this session.
                         let repaint_ctx = ctx.clone();
                         let repaint = kernel::repaint::repaint_fn(move || repaint_ctx.request_repaint());
-                        (self.cmd_tx, self.snap_rx) =
+                        (self.cmd_tx, self.snap_rx, self.heartbeat_rx) =
                             gateway::spawn_poller(repaint, u, self.poll_secs);
                         self.invalidate();
                         // New poller targets the selected gateway.
@@ -1932,7 +1986,7 @@ impl App {
                             self.svc.rescan();
                             let repaint_ctx = ctx.clone();
                             let repaint = kernel::repaint::repaint_fn(move || repaint_ctx.request_repaint());
-                            (self.cmd_tx, self.snap_rx) = gateway::spawn_poller(repaint, self.base_url.clone(), self.poll_secs);
+                            (self.cmd_tx, self.snap_rx, self.heartbeat_rx) = gateway::spawn_poller(repaint, self.base_url.clone(), self.poll_secs);
                             self.invalidate();
                             Some((i18n::t("服务目录已更新，重启控制台仍生效").into(), theme::GREEN))
                         }
@@ -1961,6 +2015,8 @@ struct ConnectionNotice {
     open: bool,
     notified: bool,
     failures: u32,
+    heartbeat_failures: u32,
+    heartbeat_ms: Option<u64>,
     live: Option<bool>,
     status_http: Option<u16>,
     status_ms: u64,
@@ -1969,22 +2025,27 @@ struct ConnectionNotice {
 
 impl Default for ConnectionNotice {
     fn default() -> Self {
-        Self { open: true, notified: true, failures: 0, live: None,
+        Self { open: true, notified: true, failures: 0, heartbeat_failures: 0, heartbeat_ms: None, live: None,
             status_http: None, status_ms: 0, live_error: None }
     }
 }
 
 impl ConnectionNotice {
     fn observe(&mut self, s: &Snapshot) {
-        self.live = s.live;
         self.status_http = s.status_http;
         self.status_ms = s.status_ms;
-        self.live_error = s.live_error.clone();
         if s.ok {
+            self.live = Some(true);
+            self.heartbeat_failures = 0;
+            self.live_error = None;
             self.open = false;
             self.notified = false;
             self.failures = 0;
             return;
+        }
+        if s.live.is_some() {
+            self.live = s.live;
+            self.live_error = s.live_error.clone();
         }
         self.failures = self.failures.saturating_add(1);
         // Avoid flashing on a single transient failure. Auth failures are explicit.
@@ -1994,14 +2055,31 @@ impl ConnectionNotice {
         }
     }
 
+    fn observe_heartbeat(&mut self, h: &gateway::Heartbeat) -> bool {
+        self.live = h.live;
+        self.live_error = h.error.clone();
+        self.heartbeat_ms = Some(h.elapsed_ms);
+        self.heartbeat_failures = if h.live == Some(false) {
+            self.heartbeat_failures.saturating_add(1)
+        } else { 0 };
+        if self.heartbeat_failures >= 2 {
+            if !self.notified {
+                self.open = true;
+                self.notified = true;
+            }
+            return true;
+        }
+        false
+    }
+
     fn label(&self) -> (&'static str, Color32) {
-        if self.failures == 0 { return (i18n::t("正在连接网关"), theme::BLUE); }
+        if self.failures == 0 && self.heartbeat_failures < 2 { return (i18n::t("正在连接网关"), theme::BLUE); }
         if matches!(self.status_http, Some(401 | 403)) {
             return (i18n::t("管理接口鉴权失败"), theme::AMBER);
         }
         match self.live {
             Some(true) => (i18n::t("网关在线，状态读取异常"), theme::AMBER),
-            Some(false) if self.failures >= 2 => (i18n::t("网关心跳未响应"), theme::RED),
+            Some(false) if self.heartbeat_failures >= 2 || self.failures >= 2 => (i18n::t("网关心跳未响应"), theme::RED),
             _ => (i18n::t("连接待确认"), theme::AMBER),
         }
     }
@@ -2029,9 +2107,12 @@ fn connection_overlay(ctx: &egui::Context, notice: &mut ConnectionNotice, base: 
                 ui.label(RichText::new(label).size(23.0).strong().color(color));
                 ui.label(RichText::new(base).monospace().color(theme::TEXT_MUTED));
                 ui.label(RichText::new(i18n::t("后台持续检测，连接恢复后自动关闭")).small().color(theme::TEXT_MUTED));
-                if notice.failures > 0 {
+                if notice.failures > 0 || notice.heartbeat_failures > 0 {
                     ui.collapsing(i18n::t("错误详情"), |ui| {
                         ui.label(i18n::tf("状态接口耗时：{} ms", &[&notice.status_ms]));
+                        if let Some(ms) = notice.heartbeat_ms {
+                            ui.label(i18n::tf("心跳耗时：{} ms", &[&ms]));
+                        }
                         if let Some(e) = err { ui.label(e); }
                         if let Some(e) = &notice.live_error { ui.label(e); }
                     });
@@ -2050,6 +2131,24 @@ fn connection_overlay(ctx: &egui::Context, notice: &mut ConnectionNotice, base: 
 #[cfg(test)]
 mod connection_notice_tests {
     use super::*;
+    #[test]
+    fn heartbeat_cannot_authorize_management_or_reopen_dismissed_notice() {
+        let mut n = ConnectionNotice::default();
+        let beat = |live| gateway::Heartbeat { live, error: None, elapsed_ms: 1, started: Instant::now() };
+        assert!(!n.observe_heartbeat(&beat(Some(true))));
+        assert!(n.open); // public heartbeat is not authenticated status
+        n.observe(&Snapshot { ok: true, ..Default::default() });
+        assert!(!n.observe_heartbeat(&beat(Some(false))));
+        assert!(n.observe_heartbeat(&beat(Some(false))));
+        assert!(n.open);
+        n.open = false;
+        n.observe_heartbeat(&beat(Some(false)));
+        assert!(!n.open);
+        n.observe_heartbeat(&beat(Some(true)));
+        assert!(!n.open);
+        assert!(!n.observe_heartbeat(&beat(None))); // older backend, unknown
+    }
+
     #[test]
     fn startup_and_interruption_close_only_on_recovery_or_user_choice() {
         let mut n = ConnectionNotice::default();

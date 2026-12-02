@@ -110,6 +110,8 @@ fn table() -> &'static HashMap<&'static str, &'static str> {
 ///
 /// 按页面分组，新增文案时把对应条目加到对应分组里。
 pub static EN: &[(&str, &str)] = &[
+    ("管理接口连接成功：{} ms", "Management API connected: {} ms"),
+    ("网关心跳正常，但管理接口异常：{}", "Gateway heartbeat OK, management API failed: {}"),
     ("正在连接网关", "Connecting to gateway"),
     ("管理接口鉴权失败", "Management API authentication failed"),
     ("网关在线，状态读取异常", "Gateway alive; status read failed"),

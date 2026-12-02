@@ -2019,21 +2019,21 @@ struct ConnectionNotice {
     heartbeat_ms: Option<u64>,
     live: Option<bool>,
     status_http: Option<u16>,
-    status_ms: u64,
+    status_ms: Option<u64>,
     live_error: Option<String>,
 }
 
 impl Default for ConnectionNotice {
     fn default() -> Self {
         Self { open: true, notified: true, failures: 0, heartbeat_failures: 0, heartbeat_ms: None, live: None,
-            status_http: None, status_ms: 0, live_error: None }
+            status_http: None, status_ms: None, live_error: None }
     }
 }
 
 impl ConnectionNotice {
     fn observe(&mut self, s: &Snapshot) {
         self.status_http = s.status_http;
-        self.status_ms = s.status_ms;
+        self.status_ms = Some(s.status_ms);
         if s.ok {
             self.live = Some(true);
             self.heartbeat_failures = 0;
@@ -2079,7 +2079,7 @@ impl ConnectionNotice {
         }
         match self.live {
             Some(true) => (i18n::t("网关在线，状态读取异常"), theme::AMBER),
-            Some(false) if self.heartbeat_failures >= 2 || self.failures >= 2 => (i18n::t("网关心跳未响应"), theme::RED),
+            Some(false) if self.heartbeat_failures >= 2 => (i18n::t("网关心跳未响应"), theme::RED),
             _ => (i18n::t("连接待确认"), theme::AMBER),
         }
     }
@@ -2109,7 +2109,15 @@ fn connection_overlay(ctx: &egui::Context, notice: &mut ConnectionNotice, base: 
                 ui.label(RichText::new(i18n::t("后台持续检测，连接恢复后自动关闭")).small().color(theme::TEXT_MUTED));
                 if notice.failures > 0 || notice.heartbeat_failures > 0 {
                     ui.collapsing(i18n::t("错误详情"), |ui| {
-                        ui.label(i18n::tf("状态接口耗时：{} ms", &[&notice.status_ms]));
+                        if let Some(ms) = notice.status_ms {
+                            ui.label(i18n::tf("状态接口耗时：{} ms", &[&ms]));
+                        }
+                        if let Some(code) = notice.status_http {
+                            ui.label(format!("HTTP {code}"));
+                            if matches!(code, 401 | 403) {
+                                ui.label(i18n::t(gateway::auth::admin_auth_hint(base)));
+                            }
+                        }
                         if let Some(ms) = notice.heartbeat_ms {
                             ui.label(i18n::tf("心跳耗时：{} ms", &[&ms]));
                         }

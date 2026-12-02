@@ -45,6 +45,7 @@ pub struct KeysUi {
     /// 列表模式的排序列（点表头切换；再点同列翻转向）
     pub sort: KeysSort,
     pub sort_asc: bool,
+    batch_check: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// 列表模式可排序列。「操作」列不参与排序（用户 2026-12-02 裁决）。
@@ -111,6 +112,7 @@ impl Default for KeysUi {
             list_mode: false,
             sort: KeysSort::Provider,
             sort_asc: true,
+            batch_check: None,
             picker: None,
         }
     }
@@ -119,6 +121,7 @@ impl Default for KeysUi {
 impl KeysUi {
     /// 从文件重读启停状态。失败保留旧值并记错误，不静默清空。
     pub fn reload(&mut self) {
+        self.io_error = None;
         match self.io.read_enabled() {
             Ok(v) => self.prov_enabled = v,
             Err(e) => self.io_error = Some(e),
@@ -288,25 +291,8 @@ pub fn show(
             egui::ScrollArea::vertical()
                 .scroll_bar_visibility(ScrollBarVisibility::AlwaysVisible)
                 .show(ui, |ui| {
-                // ── 页头：标题 + 描述 + 行动按钮（检查全部 / 导出 / ＋添加密钥） ──
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(i18n::t("密钥")).size(24.0).strong());
-                        ui.label(
-                            RichText::new(
-                                i18n::t("各提供方的凭据：健康状态与操作（状态源 /admin/status，启停源 config.yaml / keys.yaml 直读）"),
-                            )
-                            .small()
-                            .color(TEXT_MUTED),
-                        );
-                        ui.label(
-                            RichText::new(i18n::tf("配置文件目录 {}", &[&kui.io.dir().display()]))
-                            .monospace()
-                            .size(10.5)
-                            .color(TEXT_MUTED),
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                crate::widgets::page_header(ui, i18n::t("密钥"),
+                    i18n::t("渠道状态、配额与密钥操作"), |ui| {
                         if primary_button(ui, i18n::t("＋ 添加密钥")).clicked() {
                             let first = visible.first().map(|(p, _)| p.name.clone()).unwrap_or_default();
                             kui.adding = Some(AddKey { provider: first, key: String::new(), tier_paid: false });
@@ -314,44 +300,56 @@ pub fn show(
                         if outline_button(ui, i18n::t("＋ 添加渠道")).clicked() {
                             kui.add_provider = Some(AddProvider::new());
                         }
-                        if outline_button(ui, i18n::t("导出")).clicked() {
-                            let items: Vec<(String, String, String)> = visible
-                                .iter()
-                                .flat_map(|(p, keys)| {
-                                    keys.iter().map(move |k| (p.name.clone(), k.key_id.clone(), k.masked.clone()))
-                                })
-                                .collect();
-                            kui.exporting = Some(ExportState::new(items.clone()));
-                            crate::dialogs::spawn_export_fetch(base.to_string(), items, export_tx.clone());
-                        }
-                        if outline_button(ui, i18n::t("检查全部")).clicked() {
-                            let mut n = 0usize;
-                            for (p, keys) in &visible {
-                                for k in keys.iter() {
-                                    let b = base.to_string();
-                                    let prov = p.name.clone();
-                                    let kid = k.key_id.clone();
-                                    let act = act_tx.clone();
-                                    let cmd = cmd_tx.clone();
-                                    let delay = std::time::Duration::from_millis(150 * n as u64);
-                                    std::thread::spawn(move || {
-                                        std::thread::sleep(delay);
-                                        let r = crate::gateway::post_url(
-                                            &b,
-                                            &format!("/admin/providers/{prov}/keys/{kid}/validate"),
-                                        )
-                                        .map(|_| i18n::t("批量验证已触发").to_string());
-                                        let _ = act.send(r);
-                                        let _ = cmd.send(Cmd::Refresh);
-                                    });
-                                    n += 1;
+                    });
+                ui.label(RichText::new(i18n::tf("配置文件目录 {}", &[&kui.io.dir().display()]))
+                    .monospace().size(10.5).color(TEXT_MUTED));
+                ui.horizontal_wrapped(|ui| {
+                    let busy = kui.batch_check.as_ref().is_some_and(|flag|
+                        flag.load(std::sync::atomic::Ordering::Acquire));
+                    if ui.add_enabled_ui(!busy && n_keys > 0, |ui| outline_button(ui, i18n::t("检查全部"))).inner.clicked() {
+                        let items: Vec<_> = visible.iter().flat_map(|(p, keys)| keys.iter()
+                            .map(move |k| (p.name.clone(), k.key_id.clone()))).collect();
+                        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+                        kui.batch_check = Some(flag.clone());
+                        let base = base.to_string();
+                        let act = act_tx.clone();
+                        let cmd = cmd_tx.clone();
+                        let ctx = ui.ctx().clone();
+                        let worker_flag = flag.clone();
+                        if let Err(e) = std::thread::Builder::new().spawn(move || {
+                            struct Finish(std::sync::Arc<std::sync::atomic::AtomicBool>, egui::Context);
+                            impl Drop for Finish {
+                                fn drop(&mut self) {
+                                    self.0.store(false, std::sync::atomic::Ordering::Release);
+                                    self.1.request_repaint();
                                 }
                             }
-                            if n > 0 {
-                                let _ = act_tx.send(Ok(i18n::tf("已触发 {} 把密钥的验证", &[&n])));
+                            let _finish = Finish(worker_flag, ctx);
+                            let total = items.len();
+                            let mut ok = 0usize;
+                            for (p, k) in items {
+                                let path = format!("/admin/providers/{}/keys/{}/validate",
+                                    crate::gateway::enc_segment(&p), crate::gateway::enc_segment(&k));
+                                if crate::gateway::post_url(&base, &path).is_ok() { ok += 1; }
                             }
+                            let msg = i18n::tf("批量验证请求：{} 成功 / {} 失败", &[&ok, &(total-ok)]);
+                            let _ = act.send(if ok == total { Ok(msg) } else { Err(msg) });
+                            let _ = cmd.send(Cmd::Refresh);
+                        }) {
+                            flag.store(false, std::sync::atomic::Ordering::Release);
+                            let _ = act_tx.send(Err(e.to_string()));
                         }
-                    });
+                    }
+                    if busy {
+                        ui.spinner();
+                        ui.label(i18n::t("正在批量验证…"));
+                    }
+                    if outline_button(ui, i18n::t("导出")).clicked() {
+                        let items: Vec<(String, String, String)> = visible.iter().flat_map(|(p, keys)|
+                            keys.iter().map(move |k| (p.name.clone(), k.key_id.clone(), k.masked.clone()))).collect();
+                        kui.exporting = Some(ExportState::new(items.clone()));
+                        crate::dialogs::spawn_export_fetch(base.to_string(), items, export_tx.clone());
+                    }
                 });
                 ui.add_space(10.0);
 
@@ -404,7 +402,7 @@ pub fn show(
                 ui.add_space(14.0);
 
                 // ── 筛选行 ──
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.add_sized([250.0, 26.0], egui::TextEdit::singleline(&mut kui.search).hint_text(i18n::t("筛选提供方或密钥…")));
                     ui.add_space(6.0);
                     kui.filter = segmented_flat(ui, &[i18n::t("全部"), i18n::t("健康"), i18n::t("有问题"), i18n::t("已禁用")], kui.filter);

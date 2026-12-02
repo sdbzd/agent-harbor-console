@@ -43,6 +43,7 @@ pub struct LogsState {
     pub events: Vec<String>,
     pub last_poll: Option<Instant>,
     pub last_attempt: Option<Instant>,
+    pub pending_reset: bool,
 }
 
 impl Default for LogsState {
@@ -64,6 +65,7 @@ impl Default for LogsState {
             events: Vec::new(),
             last_poll: None,
             last_attempt: None,
+            pending_reset: false,
         }
     }
 }
@@ -229,7 +231,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
                 if small_button(ui, i18n::t("刷新"), theme::SECONDARY).clicked() {
                     action = LogsAction::Poll;
                 }
-                if small_button(ui, i18n::t("清空本地"), theme::SECONDARY).clicked() {
+                if ui.add_enabled_ui(!state.loading, |ui| small_button(ui, i18n::t("清空本地"), theme::SECONDARY)).inner.clicked() {
                     state.entries.clear();
                     state.expanded = None;
                 }

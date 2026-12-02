@@ -110,6 +110,15 @@ fn table() -> &'static HashMap<&'static str, &'static str> {
 ///
 /// 按页面分组，新增文案时把对应条目加到对应分组里。
 pub static EN: &[(&str, &str)] = &[
+    ("新建渠道草稿", "New channel draft"),
+    ("先核对官方文档、调用地址与收费政策，再手动填写 Key。", "Check official docs, endpoint and pricing before entering a key manually."),
+    ("管理密钥", "Manage keys"),
+    ("查看模型", "View models"),
+    ("渠道尚未出现在本地配置，请核对部署目录", "Channel is missing from local configuration; check deployment directory"),
+    ("新增密钥继承渠道的计费分级；请在添加前核对实际收费政策。", "New keys inherit the channel billing tier; verify pricing before adding."),
+    ("该渠道已配置这把密钥", "This key is already configured for the channel"),
+    ("已写入密钥配置：{}，待热加载后手动验证", "Key configuration written: {}; validate after hot reload"),
+    ("已写入渠道配置：{}，待热加载后手动验证", "Channel configuration written: {}; validate after hot reload"),
     ("停止中…", "Stopping…"),
     ("重启中…", "Restarting…"),
     ("管理 API 正常", "Admin API responding"),

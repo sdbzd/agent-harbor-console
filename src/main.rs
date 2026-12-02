@@ -515,13 +515,13 @@ impl App {
     fn spawn_logs(&mut self, reset: bool) {
         if reset {
             self.logs.reset();
-            // Detach any response issued with the previous filter/cursor.
-            (self.logs_tx, self.logs_rx) = std::sync::mpsc::channel();
-            self.logs.loading = false;
+            // Coalesce changing filters while an older request is in flight.
+            self.logs.pending_reset = self.logs.loading;
         }
         if self.logs.loading {
             return;
         }
+        self.logs.pending_reset = false;
         self.logs.loading = true;
         self.logs.last_attempt = Some(Instant::now());
         let q = self.logs.query();
@@ -656,6 +656,9 @@ impl App {
         self.usage_loading = false;
         self.logs.reset();
         self.logs.loading = false;
+        self.logs.pending_reset = false;
+        self.logs.last_attempt = None;
+        self.logs.last_poll = None;
         self.logs.err = None;
         self.logs.counts = [0; 4];
         self.logs.capacity = 0;
@@ -893,6 +896,12 @@ impl eframe::App for App {
         self.rtk.poll();
         while let Ok(r) = self.logs_rx.try_recv() {
             self.logs.loading = false;
+            if self.logs.pending_reset {
+                // Ignore the previous filter's result and request the latest filter once.
+                self.logs.pending_reset = false;
+                self.spawn_logs(false);
+                continue;
+            }
             match r {
                 Ok(v) => self.logs.apply(v),
                 Err(e) => self.logs.err = Some(e),

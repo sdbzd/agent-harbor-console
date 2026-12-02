@@ -42,6 +42,7 @@ pub struct LogsState {
     pub providers: Vec<String>,
     pub events: Vec<String>,
     pub last_poll: Option<Instant>,
+    pub last_attempt: Option<Instant>,
 }
 
 impl Default for LogsState {
@@ -62,6 +63,7 @@ impl Default for LogsState {
             providers: Vec::new(),
             events: Vec::new(),
             last_poll: None,
+            last_attempt: None,
         }
     }
 }
@@ -221,7 +223,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
             i18n::t("日志"),
             i18n::t("网关 tracing 事件流 · 环形缓冲最近 2000 条 · 每 2 秒增量拉取"),
             |ui| {
-                if small_button(ui, i18n::t("暂停"), theme::SECONDARY).clicked() {
+                if small_button(ui, if state.paused { i18n::t("继续") } else { i18n::t("暂停") }, theme::SECONDARY).clicked() {
                     state.paused = !state.paused;
                 }
                 if small_button(ui, i18n::t("刷新"), theme::SECONDARY).clicked() {
@@ -237,12 +239,16 @@ pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
 
         // ── 筛选条 ──
         let mut changed = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for (i, level) in LOG_LEVELS.iter().enumerate() {
                 let text = format!("{} {}", level_label(level), widgets::fmt_num(state.counts[i]));
                 if widgets::chip(ui, &text, state.active[i]).clicked() {
-                    state.active[i] = !state.active[i];
-                    changed = true;
+                    // The server interprets an empty levels list as its default filter.
+                    // Keep at least one level selected so UI and request agree.
+                    if !state.active[i] || state.active.iter().filter(|&&v| v).count() > 1 {
+                        state.active[i] = !state.active[i];
+                        changed = true;
+                    }
                 }
             }
             ui.add_space(10.0);
@@ -282,7 +288,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
         }
 
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let mut parts = vec![
                 i18n::tf("本地 {} 条", &[&state.entries.len()]),
                 i18n::tf("网关缓冲 {} 条", &[&state.capacity]),

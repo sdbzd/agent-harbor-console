@@ -119,7 +119,6 @@ impl Snapshot {
 #[derive(Debug)]
 pub enum Cmd {
     Refresh,
-    SetUrl(String),
     SetPoll(u64),
 }
 

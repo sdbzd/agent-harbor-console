@@ -110,6 +110,10 @@ fn table() -> &'static HashMap<&'static str, &'static str> {
 ///
 /// 按页面分组，新增文案时把对应条目加到对应分组里。
 pub static EN: &[(&str, &str)] = &[
+    ("关联日志", "Related logs"),
+    ("清除请求关联", "Clear request filter"),
+    ("按结构化请求ID精确匹配；每次最多扫描网关返回的1000条近期日志，不含磁盘历史。", "Exact structured request ID match; scan at most 1,000 recent returned logs per read, excluding disk history."),
+    ("当前返回范围内无关联日志；不代表该请求没有产生过日志。", "No matching log in the returned window; this does not prove no logs were produced."),
     ("含匹配的失败尝试", "Matching failed attempt"),
     ("清除筛选", "Clear filters"),
     ("{} 条请求结果未知", "{} requests with unknown outcome"),

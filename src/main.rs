@@ -1064,6 +1064,11 @@ impl eframe::App for App {
                 continue;
             }
             match r {
+                Ok(v) if self.logs.next_id > 0 && v.next_id < self.logs.next_id => {
+                    // A restarted gateway may have returned no rows for the old
+                    // cursor. Re-read from zero rather than skipping new startup logs.
+                    self.spawn_logs(true);
+                }
                 Ok(v) => self.logs.apply(v),
                 Err(e) => self.logs.err = Some(e),
             }
@@ -1735,6 +1740,11 @@ impl eframe::App for App {
                     trace_page::TraceAction::None => {}
                     trace_page::TraceAction::Poll => self.spawn_traces(),
                     trace_page::TraceAction::Diagnose(m) => self.spawn_diagnostics(m),
+                    trace_page::TraceAction::ViewLogs(id) => {
+                        self.logs.focus_request(id);
+                        self.page = Page::Logs;
+                        self.spawn_logs(true);
+                    }
                 }
             }
             Page::Logs => {

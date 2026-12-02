@@ -1,22 +1,31 @@
 name: Publish Windows portable candidate
 on:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/release.yml'
   workflow_dispatch:
+    inputs:
+      runtime_verified:
+        description: 'Windows/Gateway smoke test and sustained-run checklist completed'
+        type: boolean
+        required: true
+        default: false
 permissions:
   contents: read
 concurrency:
-  group: console-release-v0.1.0-rc.2
+  group: console-release-v0.1.0-rc.3
   cancel-in-progress: false
 jobs:
   build:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && inputs.runtime_verified == true
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - name: Verify release documentation and license
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($file in @('LICENSE', 'CHANGELOG.md', 'README.md')) {
+            if (-not (Test-Path $file -PathType Leaf)) { throw "Missing release file: $file" }
+          }
       - run: rustup update stable
       - run: cargo +stable test --locked --all-targets
       - run: cargo +stable build --locked --release
@@ -26,6 +35,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           Copy-Item target/release/fag-console.exe dist/
+          Copy-Item README.md, CHANGELOG.md, LICENSE dist/
           Get-FileHash dist/fag-console.exe -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLowerInvariant())  fag-console.exe" } |
             Set-Content -Encoding ascii dist/SHA256SUMS.txt
@@ -52,12 +62,12 @@ jobs:
         run: |
           set -euo pipefail
           (cd dist && sha256sum --check SHA256SUMS.txt)
-          tag=v0.1.0-rc.2
+          tag=v0.1.0-rc.3
           if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
             echo "Release already exists; refusing to replace assets."
             exit 1
           fi
-          gh release create "$tag" dist/fag-console.exe dist/SHA256SUMS.txt \
+          gh release create "$tag" dist/fag-console.exe dist/SHA256SUMS.txt dist/README.md dist/CHANGELOG.md dist/LICENSE \
             --repo "$GH_REPO" --target "$GITHUB_SHA" --prerelease \
-            --title "Agent Harbor Console v0.1.0-rc.2" \
-            --notes "Windows x64 standalone portable EXE; no installer. RC2 includes the screenshot-driven UI polish, redesigned request inspector and channel/key traffic aggregation, animated connection overlay with automatic dismissal on recovery, independent heartbeat and management polling, bounded reconnect backoff, cached data retention and connection diagnostics. Compatible with the previous Gateway; the separate lightweight status optimization requires a newer Harbor build. Trace timing and fallback flags depend on the Gateway data; exact waterfall and backend fallback accounting are not part of this release. Automated tests and release build are required before publication. Real Windows GUI and sustained integration testing remain pending. Preserve existing configuration and data when replacing the EXE."
+            --title "Agent Harbor Console v0.1.0-rc.3" \
+            --notes-file dist/CHANGELOG.md

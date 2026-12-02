@@ -110,6 +110,7 @@ pub enum TraceAction {
     None,
     Poll,
     Diagnose(String),
+    ViewLogs(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,7 +266,7 @@ pub fn show(ui: &mut Ui, st: &mut TraceState) -> TraceAction {
                 widgets::muted(ui, &i18n::tf("显示 {} / {} 条", &[&rows.len(), &st.traces.len()]));
                 let h = (ui.available_height() - 12.0).max(160.0);
                 let wide = ui.available_width() >= 760.0;
-                let mut diagnose = None;
+                let mut detail_action = TraceAction::None;
                 if wide {
                     ui.columns(2, |cols| {
                         request_table(&mut cols[0], &rows, &mut selected, h);
@@ -274,7 +275,7 @@ pub fn show(ui: &mut Ui, st: &mut TraceState) -> TraceAction {
                                 if !rows.iter().any(|r| r.request_id == tr.request_id) {
                                     widgets::muted(ui, i18n::t("固定请求：不在当前筛选或最新样本中"));
                                 }
-                                diagnose = detail(ui, tr, st.diag_loading);
+                                detail_action = detail(ui, tr, st.diag_loading);
                             } else { widgets::muted(ui, i18n::t("当前请求不在筛选结果中，请选择请求查看详情")); }
                         });
                     });
@@ -285,7 +286,7 @@ pub fn show(ui: &mut Ui, st: &mut TraceState) -> TraceAction {
                                 if !rows.iter().any(|r| r.request_id == tr.request_id) {
                                     widgets::muted(ui, i18n::t("固定请求：不在当前筛选或最新样本中"));
                                 }
-                            diagnose = detail(ui, tr, st.diag_loading);
+                            detail_action = detail(ui, tr, st.diag_loading);
                         } else {
                             widgets::muted(ui, i18n::t("当前请求不在筛选结果中，请选择请求查看详情"));
                         }
@@ -295,10 +296,14 @@ pub fn show(ui: &mut Ui, st: &mut TraceState) -> TraceAction {
                     st.expanded = selected;
                     st.remember_selection();
                 }
-                if let Some(m) = diagnose {
-                    st.diag_model = m.clone();
-                    st.tab = 2;
-                    action = TraceAction::Diagnose(m);
+                match detail_action {
+                    TraceAction::Diagnose(m) => {
+                        st.diag_model = m.clone();
+                        st.tab = 2;
+                        action = TraceAction::Diagnose(m);
+                    }
+                    TraceAction::ViewLogs(id) => action = TraceAction::ViewLogs(id),
+                    _ => {}
                 }
             }
         }
@@ -354,8 +359,8 @@ fn request_table(ui: &mut Ui, rows: &[&RequestTrace], selected: &mut Option<Stri
     if rows.is_empty() { widgets::muted(ui, i18n::t("没有匹配的请求记录")); }
 }
 
-fn detail(ui: &mut Ui, tr: &RequestTrace, diag_loading: bool) -> Option<String> {
-    let mut diagnose = None;
+fn detail(ui: &mut Ui, tr: &RequestTrace, diag_loading: bool) -> TraceAction {
+    let mut action = TraceAction::None;
     let nodes = ordered(tr);
     let (label, color) = outcome_label(outcome(tr));
     widgets::section_card(ui, |ui| {
@@ -368,8 +373,13 @@ fn detail(ui: &mut Ui, tr: &RequestTrace, diag_loading: bool) -> Option<String> 
             if widgets::outline_button(ui, i18n::t("复制请求ID")).clicked() {
                 ui.ctx().copy_text(tr.request_id.clone());
             }
+            if widgets::outline_button_enabled(ui, i18n::t("关联日志"), !tr.request_id.is_empty()).clicked() {
+                action = TraceAction::ViewLogs(tr.request_id.clone());
+            }
             if widgets::outline_button_enabled(ui, i18n::t("诊断首次观测模型"), !diag_loading && nodes.first().is_some_and(|n| !n.model.is_empty())).clicked() {
-                diagnose = nodes.first().map(|n| n.model.clone());
+                if let Some(first) = nodes.first() {
+                    action = TraceAction::Diagnose(first.model.clone());
+                }
             }
         });
         let succeeded = nodes.iter().filter(|n| n.success).count();
@@ -417,7 +427,7 @@ fn detail(ui: &mut Ui, tr: &RequestTrace, diag_loading: bool) -> Option<String> 
             });
         }
     });
-    diagnose
+    action
 }
 
 #[derive(Default)]

@@ -27,6 +27,7 @@ pub struct LogsState {
     /// 四个级别是否参与筛选（debug / info / warn / error，下标与 `LOG_LEVELS` 对齐）
     pub active: [bool; 4],
     pub q: String,
+    pub request_id: Option<String>,
     pub provider: Option<String>,
     pub event: Option<String>,
     pub entries: Vec<LogEntryView>,
@@ -51,6 +52,7 @@ impl Default for LogsState {
         Self {
             active: [false, true, true, true],
             q: String::new(),
+            request_id: None,
             provider: None,
             event: None,
             entries: Vec::new(),
@@ -89,8 +91,21 @@ impl LogsState {
             provider: self.provider.clone().unwrap_or_default(),
             event: self.event.clone().unwrap_or_default(),
             since_id: self.next_id,
-            limit: POLL_LIMIT,
+            // The existing Gateway returns newest-N matching rows, not all history.
+            // Scan a larger bounded page for structured request-ID correlation.
+            limit: if self.request_id.is_some() { 1000 } else { POLL_LIMIT },
         }
+    }
+
+    pub fn focus_request(&mut self, request_id: String) {
+        self.request_id = Some(request_id);
+        self.q.clear();
+        self.provider = None;
+        self.event = None;
+        self.active = [true; 4];
+        self.paused = false;
+        self.err = None;
+        self.last_poll = None;
     }
 
     /// 筛选条件变化：清游标与缓冲，下一次从头取。
@@ -102,11 +117,13 @@ impl LogsState {
 
     /// 落地一轮响应。`next_id` 回退说明网关重启过，旧游标作废，整表重来。
     pub fn apply(&mut self, v: LogsView) {
+        let entries = v.entries.into_iter().filter(|e| self.request_id.as_deref()
+            .is_none_or(|id| e.fields.get("request_id").and_then(|v| v.as_str()) == Some(id)));
         if self.next_id == 0 || v.next_id < self.next_id {
-            self.entries = v.entries;
+            self.entries = entries.collect();
         } else {
             let last = self.entries.last().map(|e| e.id).unwrap_or(0);
-            for e in v.entries {
+            for e in entries {
                 if e.id > last {
                     self.entries.push(e);
                 }
@@ -292,6 +309,17 @@ pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
             action = LogsAction::Reset;
         }
 
+        if let Some(id) = state.request_id.clone() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("request_id: {id}")).monospace().small());
+                if widgets::outline_button(ui, i18n::t("清除请求关联")).clicked() {
+                    state.request_id = None;
+                    action = LogsAction::Reset;
+                }
+            });
+            widgets::muted(ui, i18n::t("按结构化请求ID精确匹配；每次最多扫描网关返回的1000条近期日志，不含磁盘历史。"));
+        }
+
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             let mut parts = vec![
@@ -321,7 +349,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
             widgets::empty_state(
                 ui,
                 i18n::t("暂无日志"),
-                i18n::t("网关启动后的事件会出现在这里；若刚启动，等下一轮轮询（2 秒）"),
+                if state.request_id.is_some() {
+                    i18n::t("当前返回范围内无关联日志；不代表该请求没有产生过日志。")
+                } else {
+                    i18n::t("网关启动后的事件会出现在这里；若刚启动，等下一轮轮询（2 秒）")
+                },
             );
             return;
         }
@@ -439,4 +471,34 @@ pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
     });
 
     action
+}
+
+#[cfg(test)]
+mod request_correlation_tests {
+    use super::*;
+
+    #[test]
+    fn correlation_is_exact_and_cursor_advances_over_nonmatching_rows() {
+        let mut state = LogsState::default();
+        state.focus_request("req-1".into());
+        assert_eq!(state.query().limit, 1000);
+        assert!(state.query().q.is_empty());
+        assert_eq!(state.levels().len(), 4);
+        let entry = |id, request_id: Option<&str>| {
+            let mut e = LogEntryView { id, message: "req-1".into(), ..Default::default() };
+            if let Some(request_id) = request_id {
+                e.fields.insert("request_id".into(), serde_json::json!(request_id));
+            }
+            e
+        };
+        state.apply(LogsView { entries: vec![entry(1, Some("req-1")), entry(2, Some("req-10")), entry(3, None)],
+            next_id: 3, ..Default::default() });
+        assert_eq!(state.entries.iter().map(|e| e.id).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(state.next_id, 3);
+        state.apply(LogsView { entries: vec![entry(4, Some("other"))], next_id: 4, ..Default::default() });
+        assert_eq!(state.entries.len(), 1);
+        assert_eq!(state.next_id, 4);
+        state.apply(LogsView { entries: vec![entry(5, Some("req-1"))], next_id: 5, ..Default::default() });
+        assert_eq!(state.entries.len(), 2);
+    }
 }

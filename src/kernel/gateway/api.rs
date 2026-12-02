@@ -1050,7 +1050,10 @@ pub fn fetch_logs(base: &str, q: &LogQuery) -> Result<LogsView, String> {
             ureq::Error::Status(code, _) => format!("HTTP {code}"),
             other => truncate(&other.to_string(), 160),
         })?;
-    let v = resp.into_json::<Value>().map_err(|e| e.to_string())?;
+    let v = checked_json(resp.into_json::<Value>().map_err(|e| e.to_string())?)?;
+    if !v["entries"].is_array() || !v["nextId"].is_u64() {
+        return Err("Invalid Gateway log response".into());
+    }
 
     let mut entries = Vec::new();
     if let Some(arr) = v["entries"].as_array() {

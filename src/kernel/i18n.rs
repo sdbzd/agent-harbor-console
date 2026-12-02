@@ -113,7 +113,6 @@ pub static EN: &[(&str, &str)] = &[
     ("含匹配的失败尝试", "Matching failed attempt"),
     ("清除筛选", "Clear filters"),
     ("{} 条请求结果未知", "{} requests with unknown outcome"),
-    ("尝试记录", "Recorded attempts"),
     ("查看此渠道的请求", "Inspect requests for this channel"),
     ("查看此 Key 的请求", "Inspect requests for this key"),
     ("Key 未知", "Unknown key"),

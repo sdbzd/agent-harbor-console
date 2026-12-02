@@ -35,17 +35,27 @@ pub fn fetch_admin_snapshot(base: &str) -> Snapshot {
 /// The old backend ignores the query parameter; newer Harbor skips the unused
 /// historical SQL aggregate. Always validate the management response separately.
 fn fetch_status(base: &str) -> Snapshot {
+    fetch_status_with_timeout(base, Duration::from_secs(6))
+}
+
+fn fetch_status_with_timeout(base: &str, timeout: Duration) -> Snapshot {
     let url = format!("{}/admin/status?include_key_waste=false", base.trim_end_matches('/'));
-    match super::auth::request("GET", &url).timeout(Duration::from_secs(6)).call() {
-        Ok(resp) => match resp.into_json::<Value>() {
-            Ok(v) => match checked_json(v) {
-                Ok(v) if v["version"].as_str().is_some_and(|s| !s.is_empty())
-                    && v["providers"].is_array()
-                    && v["uptime_seconds"].is_u64() => parse_status(v),
-                Ok(_) => Snapshot::err("Invalid Gateway admin/status response"),
-                Err(e) => Snapshot::err(e),
-            },
-            Err(e) => Snapshot::err(format!("响应解析失败: {e}")),
+    match super::auth::request("GET", &url).timeout(timeout).call() {
+        Ok(resp) => {
+            let code = resp.status();
+            let mut snapshot = match resp.into_json::<Value>() {
+                Ok(v) => match checked_json(v) {
+                    Ok(v) if v["version"].as_str().is_some_and(|s| !s.is_empty())
+                        && v["providers"].is_array()
+                        && v["uptime_seconds"].is_u64() => parse_status(v),
+                    Ok(_) => Snapshot::err("Invalid Gateway admin/status response"),
+                    Err(e) => Snapshot::err(e),
+                },
+                Err(e) => Snapshot::err(format!("响应解析失败: {e}")),
+            };
+            // Keep the transport status even when the JSON contract is invalid.
+            snapshot.status_http = Some(code);
+            snapshot
         },
         Err(ureq::Error::Status(code, _)) => Snapshot {
             status_http: Some(code),
@@ -1221,5 +1231,102 @@ mod usage_validation_tests {
         assert!(validate_usage_counts(&serde_json::json!({"total_requests":0,"total_success":0,"total_errors":0})).is_ok());
         assert!(validate_usage_counts(&serde_json::json!({"total_requests":0,"total_success":0})).is_err());
         assert!(validate_usage_counts(&serde_json::json!({"total_requests":"0","total_success":0,"total_errors":0})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod connection_http_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Instant;
+
+    // A bounded, private loopback fixture. No real Gateway, keys, files or
+    // external network; ephemeral ports allow concurrent CI tests.
+    fn serve_once(status: &str, body: &str, delay: Duration) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        let worker = thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(3);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("loopback fixture accept: {e}"),
+                }
+            };
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            socket.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0; 1024];
+            while !request.windows(4).any(|s| s == b"\r\n\r\n") && request.len() < 16384 {
+                let n = socket.read(&mut buf).unwrap();
+                if n == 0 { break; }
+                request.extend_from_slice(&buf[..n]);
+            }
+            thread::sleep(delay);
+            // A timed-out client is expected to close before the delayed response.
+            let _ = socket.write_all(response.as_bytes());
+        });
+        (base, worker)
+    }
+
+    #[test]
+    fn healthy_management_snapshot_has_real_http_status() {
+        let (base, worker) = serve_once("200 OK", r#"{"version":"test","uptime_seconds":1,"providers":[]}"#, Duration::ZERO);
+        let snapshot = fetch_admin_snapshot(&base);
+        worker.join().unwrap();
+        assert!(snapshot.ok, "{:?}", snapshot.error);
+        assert_eq!(snapshot.status_http, Some(200));
+        assert_eq!(snapshot.live, Some(true));
+    }
+
+    #[test]
+    fn management_auth_failure_and_invalid_success_body_are_not_connected() {
+        for (status, body, code) in [
+            ("401 Unauthorized", r#"{"error":"unauthorized"}"#, 401),
+            ("403 Forbidden", r#"{"error":"forbidden"}"#, 403),
+            ("503 Service Unavailable", r#"{"error":"busy"}"#, 503),
+            ("200 OK", r#"{"status":"ok"}"#, 200),
+            ("200 OK", "not json", 200),
+        ] {
+            let (base, worker) = serve_once(status, body, Duration::ZERO);
+            let snapshot = fetch_admin_snapshot(&base);
+            worker.join().unwrap();
+            assert!(!snapshot.ok);
+            assert_eq!(snapshot.status_http, Some(code));
+            assert!(snapshot.error.is_some());
+        }
+    }
+
+    #[test]
+    fn public_heartbeat_does_not_claim_authentication_or_legacy_outage() {
+        let (base, worker) = serve_once("200 OK", r#"{"status":"ok"}"#, Duration::ZERO);
+        assert_eq!(probe_live(&base), (Some(true), None));
+        worker.join().unwrap();
+        let (base, worker) = serve_once("404 Not Found", "{}", Duration::ZERO);
+        let (live, error) = probe_live(&base);
+        worker.join().unwrap();
+        assert_eq!(live, None);
+        assert!(error.is_some());
+    }
+
+    #[test]
+    fn slow_management_request_times_out_and_next_request_recovers() {
+        let (base, worker) = serve_once("200 OK", "{}", Duration::from_millis(500));
+        let snapshot = fetch_status_with_timeout(&base, Duration::from_millis(150));
+        worker.join().unwrap();
+        assert!(!snapshot.ok);
+        assert_eq!(snapshot.status_http, None);
+        assert!(snapshot.error.is_some());
+        let (base, worker) = serve_once("200 OK", r#"{"version":"test","uptime_seconds":1,"providers":[]}"#, Duration::ZERO);
+        let recovered = fetch_admin_snapshot(&base);
+        worker.join().unwrap();
+        assert!(recovered.ok);
     }
 }

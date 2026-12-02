@@ -2192,6 +2192,30 @@ mod connection_notice_tests {
     }
 
     #[test]
+    fn live_heartbeat_does_not_close_auth_failure_or_slow_management_notice() {
+        let mut n = ConnectionNotice::default();
+        let beat = gateway::Heartbeat { live: Some(true), error: None, elapsed_ms: 5, started: Instant::now() };
+        n.observe(&Snapshot { ok: true, status_http: Some(200), ..Default::default() });
+        let timeout = Snapshot::err("timeout");
+        n.observe(&timeout);
+        n.observe_heartbeat(&beat);
+        assert!(!n.open);
+        n.observe(&timeout);
+        n.observe_heartbeat(&beat);
+        assert!(n.open);
+        assert_eq!(n.label().1, theme::AMBER);
+        n.observe(&Snapshot { ok: true, status_http: Some(200), ..Default::default() });
+        assert!(!n.open);
+        n.observe(&Snapshot { status_http: Some(403), ..Snapshot::err("HTTP 403") });
+        n.observe_heartbeat(&beat);
+        assert!(n.open);
+        assert_eq!(n.status_http, Some(403));
+        assert_eq!(n.label().1, theme::AMBER);
+        n.observe(&Snapshot { ok: true, status_http: Some(200), ..Default::default() });
+        assert!(!n.open);
+    }
+
+    #[test]
     fn startup_and_interruption_close_only_on_recovery_or_user_choice() {
         let mut n = ConnectionNotice::default();
         assert!(n.open);

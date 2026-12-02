@@ -65,23 +65,45 @@ pub fn spawn_poller(
             // Fast first retry, then bounded backoff; do not wait a large
             // configured dashboard interval to recover from an outage.
             let delay = if failures == 0 { poll } else { retry_delay(failures) };
-            match cmd_rx.recv_timeout(Duration::from_secs(delay)) {
-                Ok(Cmd::SetPoll(p)) => poll = p.max(1),
-                Ok(Cmd::Refresh) => {}
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-            loop {
-                match cmd_rx.try_recv() {
-                    Ok(Cmd::SetPoll(p)) => poll = p.max(1),
-                    Ok(Cmd::Refresh) => {}
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => return,
-                }
-            }
+            // A manual refresh may shorten normal polling/backoff, but cannot
+            // trigger a tight loop under repeated clicks or heartbeat events.
+            if !wait_for_poll(&cmd_rx, &mut poll, Duration::from_secs(delay),
+                Duration::from_secs(1)) { break; }
         }
     });
     (cmd_tx, rx, heartbeat_rx)
+}
+
+/// Wait for automatic polling or a coalesced explicit refresh. Respect a
+/// minimum quiet period after each request, and stop on session disconnect.
+fn wait_for_poll(rx: &mpsc::Receiver<Cmd>, poll: &mut u64, delay: Duration, minimum: Duration) -> bool {
+    let started = Instant::now();
+    let mut deadline = started + delay;
+    let earliest = started + minimum.min(delay);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { break; }
+        match rx.recv_timeout(remaining) {
+            Ok(Cmd::SetPoll(p)) => {
+                *poll = p.max(1);
+                deadline = earliest;
+            }
+            Ok(Cmd::Refresh) => deadline = earliest,
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+        }
+    }
+    // Drain a bounded burst, preserving the most recent configured interval.
+    // Never let a continuously producing sender starve the poll worker.
+    for _ in 0..256 {
+        match rx.try_recv() {
+            Ok(Cmd::SetPoll(p)) => *poll = p.max(1),
+            Ok(Cmd::Refresh) => {}
+            Err(mpsc::TryRecvError::Empty) => break,
+            Err(mpsc::TryRecvError::Disconnected) => return false,
+        }
+    }
+    true
 }
 
 fn retry_delay(failures: u32) -> u64 {
@@ -353,6 +375,31 @@ mod tests {
         assert_eq!(last_days(&rows, 30).len(), 30);
         assert_eq!(last_days(&rows, 30)[0].requests, 335);
         assert!(last_days(&[], 30).is_empty());
+    }
+
+    #[test]
+    fn refresh_burst_is_coalesced_and_latest_poll_interval_wins() {
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..100 { tx.send(Cmd::Refresh).unwrap(); }
+        tx.send(Cmd::SetPoll(4)).unwrap();
+        tx.send(Cmd::SetPoll(7)).unwrap();
+        let mut poll = 3;
+        let started = Instant::now();
+        assert!(wait_for_poll(&rx, &mut poll, Duration::from_secs(5), Duration::from_millis(25)));
+        assert!(started.elapsed() >= Duration::from_millis(25));
+        assert_eq!(poll, 7);
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        drop(tx);
+        assert!(!wait_for_poll(&rx, &mut poll, Duration::from_secs(5), Duration::from_millis(25)));
+    }
+
+    #[test]
+    fn diagnostic_categories_distinguish_http_success_from_invalid_data() {
+        assert_eq!(error_class(None, Some(200)), "none");
+        assert_eq!(error_class(Some("invalid"), Some(200)), "invalid_response");
+        assert_eq!(error_class(Some("HTTP 401"), Some(401)), "auth");
+        assert_eq!(error_class(Some("HTTP 503"), Some(503)), "server_http");
+        assert_eq!(error_class(Some("timed out"), None), "timeout");
     }
 
     #[test]

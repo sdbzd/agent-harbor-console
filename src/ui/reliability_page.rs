@@ -117,6 +117,7 @@ fn tab_analysis(ui: &mut Ui, snap: &Snapshot, a: Option<&AnalysisView>) {
     let cols = if ui.available_width() >= 720.0 { 4.0 } else { 2.0 };
     let w = ((ui.available_width() - 12.0 * (cols - 1.0)) / cols).max(120.0);
     // 行内间距归零：卡片间距由 add_space 精确控制，避免 item_spacing 叠加
+    let previous_spacing = ui.spacing().item_spacing.x;
     ui.spacing_mut().item_spacing.x = 0.0;
     ui.horizontal_wrapped(|ui| match a {
         Some(a) => {
@@ -163,6 +164,7 @@ fn tab_analysis(ui: &mut Ui, snap: &Snapshot, a: Option<&AnalysisView>) {
             stat_card(ui, w, i18n::t("回退率"), "—", "", TEXT_MUTED);
         }
     });
+    ui.spacing_mut().item_spacing.x = previous_spacing;
     ui.add_space(14.0);
 
     // Equal-height columns keep the hot-deployment table close to the overview.

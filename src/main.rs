@@ -156,9 +156,7 @@ struct App {
     usage_loading: bool,
     /// RTK 压缩累计统计（GET /admin/keys → rtk_totals）。harbor 0.3.0 起
     /// 持久化在 rtk_totals 表；旧网关端点 404 → None（仪表盘不画卡）。
-    rtk_tx: Sender<Result<Option<gateway::RtkView>, String>>,
-    rtk_rx: Receiver<Result<Option<gateway::RtkView>, String>>,
-    rtk: Option<gateway::RtkView>,
+    rtk: Fetcher<Option<gateway::RtkView>>,
     /// 仪表盘统计范围（每年 / 每月 / 7天）。切换后重新拉取 usage。
     dash_range: gateway::DashboardRange,
     /// 活跃度热力图档位（年 / 月 / 7日 / 日），与顶部「统计范围」独立。
@@ -296,7 +294,6 @@ impl App {
         let (fb_put_tx, fb_put_rx) = std::sync::mpsc::channel();
         let (diag_tx, diag_rx) = std::sync::mpsc::channel();
         let (usage_tx, usage_rx) = std::sync::mpsc::channel();
-        let (rtk_tx, rtk_rx) = std::sync::mpsc::channel();
         let (logs_tx, logs_rx) = std::sync::mpsc::channel();
         let (trace_tx, trace_rx) = std::sync::mpsc::channel();
         let (rules_tx, rules_rx) = std::sync::mpsc::channel::<Result<serde_json::Value, String>>();
@@ -341,9 +338,7 @@ impl App {
             usage_rx,
             usage: None,
             usage_loading: false,
-            rtk_tx,
-            rtk_rx,
-            rtk: None,
+            rtk: Fetcher::default(),
             dash_range: gateway::DashboardRange::default(),
             heat_range: gateway::HeatRange::default(),
             logs_tx,
@@ -511,11 +506,7 @@ impl App {
     /// 拉取 RTK 压缩累计统计（/admin/keys → rtk_totals）。harbor 0.3.0 起有；
     /// 旧网关 404/缺字段 → Ok(None)，仪表盘不画卡。
     fn spawn_rtk(&mut self) {
-        let tx = self.rtk_tx.clone();
-        let base = self.base_url.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(gateway::fetch_rtk(&base));
-        });
+        self.rtk.force(&self.base_url, gateway::fetch_rtk);
     }
 
     /// 拉一轮日志。`reset` 为真时先清游标（从头取）。
@@ -616,7 +607,6 @@ impl App {
         (self.fb_put_tx, self.fb_put_rx) = std::sync::mpsc::channel();
         (self.diag_tx, self.diag_rx) = std::sync::mpsc::channel();
         (self.usage_tx, self.usage_rx) = std::sync::mpsc::channel();
-        (self.rtk_tx, self.rtk_rx) = std::sync::mpsc::channel();
         (self.logs_tx, self.logs_rx) = std::sync::mpsc::channel();
         (self.trace_tx, self.trace_rx) = std::sync::mpsc::channel();
         (self.rules_tx, self.rules_rx) = std::sync::mpsc::channel();
@@ -624,7 +614,7 @@ impl App {
         self.conn_ok = false;
         self.conn_err = None;
         self.last_ok_at = None;
-        self.rtk = None;
+        self.rtk.clear();
         self.trace = trace_page::TraceState::default();
         self.fb = strategy_page::FallbacksState::default();
         self.en.clear();
@@ -887,11 +877,7 @@ impl eframe::App for App {
                 self.usage = Some(v);
             }
         }
-        while let Ok(r) = self.rtk_rx.try_recv() {
-            if let Ok(v) = r {
-                self.rtk = v;
-            }
-        }
+        self.rtk.poll();
         while let Ok(r) = self.logs_rx.try_recv() {
             self.logs.loading = false;
             match r {
@@ -1264,8 +1250,8 @@ impl eframe::App for App {
             }
             Page::Dashboard => {
                 // RTK 统计只在进页第一次拉（计数累计慢变，随快照轮询刷新足够）
-                if self.rtk.is_none() {
-                    self.spawn_rtk();
+                if self.conn_ok {
+                    self.rtk.ensure(&self.base_url, gateway::fetch_rtk);
                 }
                 let refresh = dashboard_page::show(
                     ui,
@@ -1276,7 +1262,7 @@ impl eframe::App for App {
                     self.circ.value.as_ref(),
                     &mut self.dash_range,
                     &mut self.heat_range,
-                    self.rtk.as_ref(),
+                    self.rtk.value.as_ref().and_then(|v| v.as_ref()),
                 );
                 if refresh {
                     self.spawn_usage();

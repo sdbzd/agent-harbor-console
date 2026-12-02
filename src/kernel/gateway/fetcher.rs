@@ -18,8 +18,15 @@ pub fn spawn_poller(
     std::thread::spawn(move || {
         let mut base = base;
         let mut poll = poll_secs.max(1);
+        let mut previous = None;
         loop {
             let snap = fetch(&base);
+            // Record transitions, not request content, URLs, API keys or response bodies.
+            let state = (snap.ok, snap.live, snap.status_http);
+            if previous != Some(state) {
+                log_connection(&snap);
+                previous = Some(state);
+            }
             let alive = tx.send(snap).is_ok();
             repaint();
             if !alive {
@@ -32,13 +39,39 @@ pub fn spawn_poller(
                 Ok(Cmd::SetPoll(p)) => {
                     poll = p.max(1);
                 }
-                Ok(Cmd::Refresh) => {} // 立即进入下一轮 fetch
+                Ok(Cmd::Refresh) => {}
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            // Collapse queued refreshes after a slow snapshot instead of issuing
+            // a burst of redundant requests. Keep the newest settings.
+            loop {
+                match cmd_rx.try_recv() {
+                    Ok(Cmd::SetUrl(u)) => { base = u; previous = None; }
+                    Ok(Cmd::SetPoll(p)) => poll = p.max(1),
+                    Ok(Cmd::Refresh) => {}
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => return,
+                }
             }
         }
     });
     (cmd_tx, rx)
+}
+
+/// Small bounded local diagnostic file alongside settings.json.
+fn log_connection(s: &Snapshot) {
+    use std::io::Write;
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_guard) = LOCK.lock() else { return; };
+    let path = crate::kernel::store::settings::path().with_file_name("console-connection.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() >= 256 * 1024) {
+        let _ = std::fs::rename(&path, path.with_extension("log.old"));
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{} admin_ok={} liveness={:?} http={:?} status_ms={}",
+            chrono::Local::now().to_rfc3339(), s.ok, s.live, s.status_http, s.status_ms);
+    }
 }
 
 // ── 用量 ─────────────────────────────────────────────────────────────

@@ -39,6 +39,7 @@ pub struct KeysUi {
     pub add_provider: Option<AddProvider>, // 添加自定义渠道弹窗
     pub editing: Option<EditKey>,          // 编辑密钥弹窗
     pub exporting: Option<ExportState>, // 导出弹窗
+    pub picker_applying: bool,
     pub picker: Option<ModelPicker>,       // 刷新模型弹窗（多选启用）
     /// 视图模式：false=分组（渠道分区卡片，默认）/ true=列表（全渠道平铺表格）
     pub list_mode: bool,
@@ -74,6 +75,7 @@ pub struct PickerRow {
 /// 密钥页「刷新模型」弹窗状态
 pub struct ModelPicker {
     pub provider: String,
+    pub request_id: u64,
     pub loading: bool,
     pub err: Option<String>,
     pub note: String, // 刷新摘要（模型数 / 新发现数）
@@ -84,7 +86,7 @@ pub struct ModelPicker {
 /// 弹窗后台任务的回传
 pub enum PickerMsg {
     /// 刷新 + 拉取完成
-    Rows(Result<Value, String>),
+    Rows(u64, Result<Value, String>),
     /// 应用（toggle）完成
     Applied(Result<String, String>),
 }
@@ -114,11 +116,18 @@ impl Default for KeysUi {
             sort_asc: true,
             batch_check: None,
             picker: None,
+            picker_applying: false,
         }
     }
 }
 
 impl KeysUi {
+    pub fn focus_provider(&mut self, name: &str) {
+        self.search = name.to_string();
+        self.filter = 0;
+        self.open.insert(name.to_string(), true);
+    }
+
     /// 从文件重读启停状态。失败保留旧值并记错误，不静默清空。
     pub fn reload(&mut self) {
         self.io_error = None;
@@ -195,6 +204,19 @@ pub struct AddProvider {
 }
 
 impl AddProvider {
+    /// Metadata only pre-fills the name and an exact supported adapter hint.
+    /// No endpoint, credentials, verified price, or automatic enablement is inferred.
+    pub fn radar_draft(id: &str, adapter: &str) -> Self {
+        let mut draft = Self::new();
+        if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            draft.name = id.to_string();
+        }
+        draft.kind = provider_kinds().iter().position(|(kind, _)| *kind == adapter).unwrap_or(0);
+        draft.enabled = false;
+        draft.paid = true;
+        draft
+    }
+
     pub fn new() -> Self {
         Self {
             name: String::new(),
@@ -454,9 +476,13 @@ pub fn show(
 }
 
 /// 打开「刷新模型」弹窗：后台跑渠道刷新 + 拉取该渠道模型清单，结果经 picker_tx 回传。
-fn open_picker(kui: &mut KeysUi, base: &str, name: &str, picker_tx: &Sender<PickerMsg>) {
+pub fn open_picker(kui: &mut KeysUi, base: &str, name: &str, picker_tx: &Sender<PickerMsg>) {
+    if kui.picker.is_some() || kui.picker_applying { return; }
+    static NEXT_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let request_id = NEXT_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     kui.picker = Some(ModelPicker {
         provider: name.to_string(),
+        request_id,
         loading: true,
         err: None,
         note: String::new(),
@@ -468,7 +494,7 @@ fn open_picker(kui: &mut KeysUi, base: &str, name: &str, picker_tx: &Sender<Pick
     let ptx = picker_tx.clone();
     std::thread::spawn(move || {
         let r = crate::gateway::refresh_provider_models(&b, &pname);
-        let _ = ptx.send(PickerMsg::Rows(r));
+        let _ = ptx.send(PickerMsg::Rows(request_id, r));
     });
 }
 
@@ -1226,5 +1252,20 @@ fn brief(body: &str) -> String {
         i18n::t("成功").to_string()
     } else {
         short(body, 60)
+    }
+}
+
+#[cfg(test)]
+mod radar_draft_tests {
+    use super::*;
+    #[test]
+    fn radar_draft_does_not_infer_endpoint_price_or_activation() {
+        let draft = AddProvider::radar_draft("nvidia", "nvidia");
+        assert_eq!(draft.name, "nvidia");
+        assert_eq!(provider_kinds()[draft.kind].0, "nvidia");
+        assert!(draft.base_url.is_empty() && draft.key.is_empty());
+        assert!(!draft.enabled && draft.paid);
+        let unknown = AddProvider::radar_draft("bad/name", "requires_review");
+        assert!(unknown.name.is_empty() && unknown.base_url.is_empty() && !unknown.enabled);
     }
 }

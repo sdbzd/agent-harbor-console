@@ -27,13 +27,33 @@ fn url_of(base: &str, path: &str) -> String {
     format!("{}{}", base.trim_end_matches('/'), path)
 }
 
+/// Some Gateway handlers report application failures inside HTTP 200 JSON.
+fn checked_json(v: Value) -> Result<Value, String> {
+    let error = v.get("error").filter(|e| !e.is_null() && e.as_str() != Some(""));
+    if error.is_some() || v.get("success").and_then(Value::as_bool) == Some(false) {
+        let detail = error.and_then(Value::as_str)
+            .or_else(|| error.and_then(|e| e.get("message")).and_then(Value::as_str))
+            .or_else(|| v.get("message").and_then(Value::as_str))
+            .unwrap_or("Gateway reported an unsuccessful operation");
+        return Err(truncate(detail, 160));
+    }
+    Ok(v)
+}
+
+fn checked_action_body(body: String) -> Result<String, String> {
+    if let Ok(v) = serde_json::from_str::<Value>(&body) {
+        checked_json(v)?;
+    }
+    Ok(body)
+}
+
 /// POST 动作（validate / restore / refresh）。provider 名与 key_id（指纹）均为 URL 安全字符。
 pub fn post_url(base: &str, path: &str) -> Result<String, String> {
     match super::auth::request("POST", &url_of(base, path))
         .timeout(Duration::from_secs(30))
         .call()
     {
-        Ok(resp) => resp.into_string().map_err(|e| e.to_string()),
+        Ok(resp) => resp.into_string().map_err(|e| e.to_string()).and_then(checked_action_body),
         Err(ureq::Error::Status(code, resp)) => {
             let body = resp.into_string().unwrap_or_default();
             Err(format!("HTTP {code} {}", truncate(&body, 120)))
@@ -48,7 +68,7 @@ pub fn post_json(base: &str, path: &str, body: Value) -> Result<String, String> 
         .timeout(Duration::from_secs(30))
         .send_json(body)
     {
-        Ok(resp) => resp.into_string().map_err(|e| e.to_string()),
+        Ok(resp) => resp.into_string().map_err(|e| e.to_string()).and_then(checked_action_body),
         Err(ureq::Error::Status(code, resp)) => {
             let body = resp.into_string().unwrap_or_default();
             Err(format!("HTTP {code} {}", truncate(&body, 160)))
@@ -63,7 +83,7 @@ pub fn put_json(base: &str, path: &str, body: Value) -> Result<String, String> {
         .timeout(Duration::from_secs(30))
         .send_json(body)
     {
-        Ok(resp) => resp.into_string().map_err(|e| e.to_string()),
+        Ok(resp) => resp.into_string().map_err(|e| e.to_string()).and_then(checked_action_body),
         Err(ureq::Error::Status(code, resp)) => {
             let body = resp.into_string().unwrap_or_default();
             Err(format!("HTTP {code} {}", truncate(&body, 160)))
@@ -78,7 +98,7 @@ pub fn delete_url(base: &str, path: &str) -> Result<String, String> {
         .timeout(Duration::from_secs(30))
         .call()
     {
-        Ok(resp) => resp.into_string().map_err(|e| e.to_string()),
+        Ok(resp) => resp.into_string().map_err(|e| e.to_string()).and_then(checked_action_body),
         Err(ureq::Error::Status(code, resp)) => {
             let body = resp.into_string().unwrap_or_default();
             Err(format!("HTTP {code} {}", truncate(&body, 160)))
@@ -93,7 +113,7 @@ pub fn get_json(base: &str, path: &str) -> Result<Value, String> {
         .timeout(Duration::from_secs(15))
         .call()
     {
-        Ok(resp) => resp.into_json::<Value>().map_err(|e| e.to_string()),
+        Ok(resp) => resp.into_json::<Value>().map_err(|e| e.to_string()).and_then(checked_json),
         Err(ureq::Error::Status(code, _)) => Err(format!("HTTP {code}")),
         Err(e) => Err(truncate(&e.to_string(), 160)),
     }
@@ -865,7 +885,7 @@ pub fn put_strategy(base: &str, body: Value) -> Result<Value, String> {
         .timeout(Duration::from_secs(15))
         .send_json(body)
     {
-        Ok(resp) => resp.into_json::<Value>().map_err(|e| e.to_string()),
+        Ok(resp) => resp.into_json::<Value>().map_err(|e| e.to_string()).and_then(checked_json),
         Err(ureq::Error::Status(code, resp)) => Err(format!(
             "HTTP {code} {}",
             truncate(&resp.into_string().unwrap_or_default(), 160)
@@ -1009,17 +1029,10 @@ pub fn fetch_fallbacks(base: &str) -> Result<Vec<(String, Vec<FallbackAlias>)>, 
         .timeout(Duration::from_secs(10))
         .call()
         .map_err(|e| truncate(&e.to_string(), 160))?;
-    let v: Value = resp.into_json().map_err(|e| truncate(&e.to_string(), 160))?;
-    let mut rows: Vec<(String, Vec<FallbackAlias>)> = v
-        .get("fallbacks")
-        .and_then(|f| serde_json::from_value::<std::collections::HashMap<
-            String,
-            Vec<FallbackAlias>,
-        >>(f.clone())
-        .ok())
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
+    let v: Value = checked_json(resp.into_json().map_err(|e| truncate(&e.to_string(), 160))?)?;
+    let mut rows: Vec<(String, Vec<FallbackAlias>)> = serde_json::from_value::<std::collections::HashMap<String, Vec<FallbackAlias>>>(
+        v.get("fallbacks").cloned().ok_or_else(|| "Missing fallbacks object".to_string())?
+    ).map_err(|e| format!("Invalid fallbacks response: {e}"))?.into_iter().collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(rows)
 }
@@ -1088,4 +1101,20 @@ pub fn put_provider_rule(
             "rule_value": rule_value,
         }),
     )
+}
+
+#[cfg(test)]
+mod response_contract_tests {
+    use super::*;
+    #[test]
+    fn application_error_is_not_http_success() {
+        assert!(checked_action_body(r#"{"error":"unknown provider in fallback chain"}"#.into()).is_err());
+        assert!(checked_json(serde_json::json!({"success":false,"message":"not saved"})).is_err());
+        assert!(checked_json(serde_json::json!({"error":{"message":"DB failure"}})).is_err());
+    }
+    #[test]
+    fn normal_empty_data_is_not_an_error() {
+        assert!(checked_json(serde_json::json!({"days":[],"total":0})).is_ok());
+        assert!(checked_action_body(r#"{"success":true,"fallbacks":{}}"#.into()).is_ok());
+    }
 }

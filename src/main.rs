@@ -1757,14 +1757,17 @@ impl eframe::App for App {
                         let tx = self.act_tx.clone();
                         let base = self.base_url.clone();
                         std::thread::spawn(move || {
-                            let r =
-                                match gateway::auth::request("GET", &format!("{}/health", base.trim_end_matches('/')))
-                                    .timeout(Duration::from_secs(5))
-                                    .call()
-                                {
-                                    Ok(_) => Ok(i18n::t("连接成功：/health 返回 200").to_string()),
-                                    Err(e) => Err(i18n::tf("连接失败：{}", &[&e])),
-                                };
+                            let snapshot = gateway::fetch(&base);
+                            let r = if snapshot.ok {
+                                Ok(i18n::tf("管理接口连接成功：{} ms", &[&snapshot.status_ms]))
+                            } else {
+                                let error = snapshot.error.as_deref().unwrap_or("Unknown error");
+                                if snapshot.live == Some(true) {
+                                    Err(i18n::tf("网关心跳正常，但管理接口异常：{}", &[&error]))
+                                } else {
+                                    Err(i18n::tf("连接失败：{}", &[&error]))
+                                }
+                            };
                             let _ = tx.send(r);
                         });
                     }
@@ -2015,9 +2018,10 @@ fn connection_overlay(ctx: &egui::Context, notice: &mut ConnectionNotice, base: 
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .fixed_size([420.0, 250.0])
+        .default_width(420.0)
         .show(ctx, |ui| {
             ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                ui.set_width(420.0);
                 ui.add_space(12.0);
                 // Native spinner: no animation runtime and no fake percentage.
                 ui.add(egui::Spinner::new().size(68.0).color(color));

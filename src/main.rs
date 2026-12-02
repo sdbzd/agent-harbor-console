@@ -600,6 +600,45 @@ impl App {
 
     /// 换地址后清空所有缓存
     fn invalidate(&mut self) {
+        // A response already in flight for the previous gateway must never
+        // populate the current gateway's state or clipboard.
+        (self.act_tx, self.act_rx) = std::sync::mpsc::channel();
+        (self.copy_tx, self.copy_rx) = std::sync::mpsc::channel();
+        (self.export_tx, self.export_rx) = std::sync::mpsc::channel();
+        (self.detail_tx, self.detail_rx) = std::sync::mpsc::channel();
+        (self.picker_tx, self.picker_rx) = std::sync::mpsc::channel();
+        (self.models_tx, self.models_rx) = std::sync::mpsc::channel();
+        (self.analytics_tx, self.analytics_rx) = std::sync::mpsc::channel();
+        (self.config_tx, self.config_rx) = std::sync::mpsc::channel();
+        (self.strategy_tx, self.strategy_rx) = std::sync::mpsc::channel();
+        (self.strategy_put_tx, self.strategy_put_rx) = std::sync::mpsc::channel();
+        (self.fb_tx, self.fb_rx) = std::sync::mpsc::channel();
+        (self.fb_put_tx, self.fb_put_rx) = std::sync::mpsc::channel();
+        (self.diag_tx, self.diag_rx) = std::sync::mpsc::channel();
+        (self.usage_tx, self.usage_rx) = std::sync::mpsc::channel();
+        (self.rtk_tx, self.rtk_rx) = std::sync::mpsc::channel();
+        (self.logs_tx, self.logs_rx) = std::sync::mpsc::channel();
+        (self.trace_tx, self.trace_rx) = std::sync::mpsc::channel();
+        (self.rules_tx, self.rules_rx) = std::sync::mpsc::channel();
+        self.snapshot = None;
+        self.conn_ok = false;
+        self.conn_err = None;
+        self.last_ok_at = None;
+        self.rtk = None;
+        self.trace = trace_page::TraceState::default();
+        self.fb = strategy_page::FallbacksState::default();
+        self.en.clear();
+        self.tasks.clear();
+        self.en_dirty = false;
+        self.sui.rules = None;
+        self.sui.rules_draft.clear();
+        self.sui.rules_loading = false;
+        self.kui = KeysUi {
+            io: self.io.clone(),
+            list_mode: self.kui.list_mode,
+            ..Default::default()
+        };
+        self.mui = models_page::ModelsUi::default();
         self.radar = ui::radar_page::RadarUi::default();
         self.models = None;
         self.models_loading = false;
@@ -1542,10 +1581,14 @@ impl eframe::App for App {
                     settings_page::Action::ApplyUrl(u) => {
                         self.base_url = u.clone();
                         self.sui.url_draft = u.clone();
-                        let _ = self.cmd_tx.send(Cmd::SetUrl(u));
-                        let _ = self.cmd_tx.send(Cmd::Refresh);
+                        // Disconnect the previous poller's receiver. It may finish
+                        // one in-flight request, but cannot publish into this session.
+                        let repaint_ctx = ctx.clone();
+                        let repaint = kernel::repaint::repaint_fn(move || repaint_ctx.request_repaint());
+                        (self.cmd_tx, self.snap_rx) =
+                            gateway::spawn_poller(repaint, u, self.poll_secs);
                         self.invalidate();
-                        // u 已移进 Cmd::SetUrl，这里用落到 self 上的地址
+                        // New poller targets the selected gateway.
                         let cur = self.base_url.clone();
                         self.svc.set_target(&cur);
                         self.svc.rescan();

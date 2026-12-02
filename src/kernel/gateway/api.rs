@@ -12,7 +12,23 @@ use super::parse::{
 };
 
 pub fn fetch(base: &str) -> Snapshot {
-    let url = format!("{}/admin/status", base.trim_end_matches('/'));
+    let started = std::time::Instant::now();
+    let mut snapshot = fetch_status(base);
+    snapshot.status_ms = started.elapsed().as_millis() as u64;
+    if snapshot.ok {
+        snapshot.live = Some(true);
+    } else {
+        let (live, detail) = probe_live(base);
+        snapshot.live = live;
+        snapshot.live_error = detail;
+    }
+    snapshot
+}
+
+/// The old backend ignores the query parameter; newer Harbor skips the unused
+/// historical SQL aggregate. Always validate the management response separately.
+fn fetch_status(base: &str) -> Snapshot {
+    let url = format!("{}/admin/status?include_key_waste=false", base.trim_end_matches('/'));
     match super::auth::request("GET", &url).timeout(Duration::from_secs(6)).call() {
         Ok(resp) => match resp.into_json::<Value>() {
             Ok(v) => match checked_json(v) {
@@ -24,8 +40,25 @@ pub fn fetch(base: &str) -> Snapshot {
             },
             Err(e) => Snapshot::err(format!("响应解析失败: {e}")),
         },
-        Err(ureq::Error::Status(code, _)) => Snapshot::err(format!("HTTP {code}")),
+        Err(ureq::Error::Status(code, _)) => Snapshot {
+            status_http: Some(code),
+            ..Snapshot::err(format!("HTTP {code}"))
+        },
         Err(e) => Snapshot::err(format!("{e}")),
+    }
+}
+
+/// A responsive HTTP listener is not proof of an authorized management API.
+/// Older gateways without /health/live are explicitly unknown.
+pub fn probe_live(base: &str) -> (Option<bool>, Option<String>) {
+    let url = format!("{}/health/live", base.trim_end_matches('/'));
+    match super::auth::request("GET", &url).timeout(Duration::from_secs(2)).call() {
+        Ok(response) => match response.into_json::<Value>() {
+            Ok(v) if v["status"].as_str() == Some("ok") => (Some(true), None),
+            _ => (None, Some("Unexpected liveness response".into())),
+        },
+        Err(ureq::Error::Status(code, _)) => (None, Some(format!("Liveness HTTP {code}"))),
+        Err(e) => (Some(false), Some(truncate(&e.to_string(), 160))),
     }
 }
 

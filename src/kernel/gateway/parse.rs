@@ -89,6 +89,7 @@ pub(crate) fn parse_status(v: Value) -> Snapshot {
         total_errors: u(&v["total_errors"]),
         routing_strategy: s(&v["routing_strategy"]),
         providers,
+        ..Default::default()
     }
 }
 

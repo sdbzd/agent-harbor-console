@@ -132,6 +132,9 @@ struct App {
     picker_rx: Receiver<keys_page::PickerMsg>,
     models_tx: Sender<Result<Vec<ModelView>, String>>,
     models_rx: Receiver<Result<Vec<ModelView>, String>>,
+    model_op_tx: Sender<Result<String, String>>,
+    model_op_rx: Receiver<Result<String, String>>,
+    model_op_busy: bool,
     analytics_tx: Sender<Result<AnalyticsView, String>>,
     analytics_rx: Receiver<Result<AnalyticsView, String>>,
     config_tx: Sender<Result<ConfigView, String>>,
@@ -289,6 +292,7 @@ impl App {
         let (detail_tx, detail_rx) = std::sync::mpsc::channel();
         let (picker_tx, picker_rx) = std::sync::mpsc::channel();
         let (models_tx, models_rx) = std::sync::mpsc::channel();
+        let (model_op_tx, model_op_rx) = std::sync::mpsc::channel();
         let (analytics_tx, analytics_rx) = std::sync::mpsc::channel();
         let (config_tx, config_rx) = std::sync::mpsc::channel();
         let (strategy_tx, strategy_rx) = std::sync::mpsc::channel();
@@ -323,6 +327,9 @@ impl App {
             picker_rx,
             models_tx,
             models_rx,
+            model_op_tx,
+            model_op_rx,
+            model_op_busy: false,
             analytics_tx,
             analytics_rx,
             config_tx,
@@ -632,6 +639,8 @@ impl App {
         (self.detail_tx, self.detail_rx) = std::sync::mpsc::channel();
         (self.picker_tx, self.picker_rx) = std::sync::mpsc::channel();
         (self.models_tx, self.models_rx) = std::sync::mpsc::channel();
+        (self.model_op_tx, self.model_op_rx) = std::sync::mpsc::channel();
+        self.model_op_busy = false;
         (self.analytics_tx, self.analytics_rx) = std::sync::mpsc::channel();
         (self.config_tx, self.config_rx) = std::sync::mpsc::channel();
         (self.strategy_tx, self.strategy_rx) = std::sync::mpsc::channel();
@@ -892,10 +901,22 @@ impl eframe::App for App {
                 }
             }
         }
+        while let Ok(r) = self.model_op_rx.try_recv() {
+            self.model_op_busy = false;
+            self.toast = Some(match r {
+                Ok(msg) => (msg, theme::GREEN, Instant::now()),
+                Err(e) => (e, theme::RED, Instant::now()),
+            });
+            // A pre-mutation request cannot be used to confirm the new state.
+            (self.models_tx, self.models_rx) = std::sync::mpsc::channel();
+            self.models_loading = false;
+            self.spawn_models();
+            self.en.force(&self.base_url, gateway::fetch_enabled_models);
+        }
         while let Ok(r) = self.models_rx.try_recv() {
             self.models_loading = false;
             match r {
-                Ok(v) => self.models = Some(v),
+                Ok(v) => { self.models = Some(v); self.models_err = None; }
                 Err(e) => self.models_err = Some(e),
             }
         }
@@ -1348,7 +1369,6 @@ impl eframe::App for App {
             }
             Page::Models => {
                 let models = self.models.clone().unwrap_or_default();
-                let enabled = self.en.value.clone().unwrap_or_default();
                 // 自动路由排除名单取**文件真值**（config.yaml），不是 /admin/config。
                 // 见 `App::exclude_file` 的注释：/admin/config 是网关内存态，最多滞后 10s。
                 let exclude = self.exclude_file();
@@ -1356,10 +1376,11 @@ impl eframe::App for App {
                 let act = models_page::show(
                     ui,
                     &models,
-                    &enabled,
+                    self.en.value.as_deref(),
                     &exclude,
                     self.strategy.as_ref(),
                     self.models_loading,
+                    self.model_op_busy,
                     self.models_err.as_deref(),
                     &cfg_dir,
                     &mut self.mui,
@@ -1371,17 +1392,19 @@ impl eframe::App for App {
                         let base = self.base_url.clone();
                         self.en.force(&base, gateway::fetch_enabled_models);
                     }
-                    models_page::ModelsAction::Toggle(p, m) => {
-                        let tx = self.act_tx.clone();
-                        let base = self.base_url.clone();
-                        std::thread::spawn(move || {
-                            let r = gateway::toggle_model(&base, &p, &m);
-                            let _ = tx.send(match r {
-                                Ok(_) => Ok(i18n::tf("已切换 {} / {}", &[&p, &m])),
-                                Err(e) => Err(e),
+                    models_page::ModelsAction::Toggle(p, m, desired) => {
+                        if !self.model_op_busy && !self.models_loading {
+                            self.model_op_busy = true;
+                            let tx = self.model_op_tx.clone();
+                            let base = self.base_url.clone();
+                            let repaint = ctx.clone();
+                            std::thread::spawn(move || {
+                                let r = gateway::set_model_enabled(&base, &p, &m, desired)
+                                    .map(|_| i18n::tf("已确认模型放行状态：{} / {} · {}", &[&p, &m, &if desired { i18n::t("已启用") } else { i18n::t("已停用") }]));
+                                let _ = tx.send(r);
+                                repaint.request_repaint();
                             });
-                        });
-                        // 结果落地后由 act_rx 统一重拉模型清单与启用集
+                        }
                     }
                     models_page::ModelsAction::ToggleAuto(p, m) => {
                         // 本地文件写，毫秒级，不占网络线程。写的是 config.yaml 的

@@ -32,7 +32,7 @@ pub enum RoutesAction {
     /// 保存路由配置
     SaveCfg(Box<CfgDraft>),
     /// 只回报一条状态栏消息（弹窗内已完成写入）
-    Note(String),
+    Note(Result<String, String>),
 }
 
 pub fn show(
@@ -174,9 +174,9 @@ fn route_switch(
     };
     match io.set_path(Target::Config, &path, &Value::Bool(on)) {
         Ok(()) => {
-            *act = RoutesAction::Note(i18n::tf("已{}{}路由 {}", &[&if on { i18n::t("已启用") } else { i18n::t("已停用") }, &if r.kind == "provider" { i18n::t("渠道") } else { &r.kind }, &r.name]));
+            *act = RoutesAction::Note(Ok(i18n::tf("已{}{}路由 {}", &[&if on { i18n::t("已启用") } else { i18n::t("已停用") }, &if r.kind == "provider" { i18n::t("渠道") } else { &r.kind }, &r.name])));
         }
-        Err(e) => *act = RoutesAction::Note(e),
+        Err(e) => *act = RoutesAction::Note(Err(e)),
     }
 }
 

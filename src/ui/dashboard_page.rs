@@ -18,6 +18,8 @@ pub fn show(
     snap: &Snapshot,
     usage: Option<&UsageView>,
     loading: bool,
+    usage_err: Option<&str>,
+    usage_loaded_at: Option<std::time::Instant>,
     err: Option<&str>,
     circuits: Option<&Vec<CircuitView>>,
     range: &mut DashboardRange,
@@ -72,6 +74,12 @@ pub fn show(
                         range_changed = true;
                     }
                     ui.add_space(12.0);
+                    if let Some(t) = usage_loaded_at {
+                        muted(ui, &i18n::tf("上次成功读取：{} 秒前", &[&t.elapsed().as_secs()]));
+                    }
+                    if let Some(e) = usage_err {
+                        ui.colored_label(AMBER, i18n::tf("用量读取失败：{}", &[&e]));
+                    }
                     metric_grid(ui, usage);
                     if rtk.is_some() {
                         ui.add_space(10.0);
@@ -109,8 +117,11 @@ fn range_bar(ui: &mut Ui, range: &mut DashboardRange, usage: Option<&UsageView>)
                 if let Some(u) = usage {
                     muted(
                         ui,
-                        &i18n::tf("近 {} 天 · {} 次请求 · {} Token", &[&range.days(), &fmt_num(u.summary.requests), &fmt_tokens(Some(u.summary.total_tokens))]),
+                        &i18n::tf("近 {} 天 · {} 次请求 · {} Token", &[&u.range.days(), &fmt_num(u.summary.requests), &fmt_tokens(Some(u.summary.total_tokens))]),
                     );
+                    if u.range != *range {
+                        muted(ui, i18n::t("显示上次统计周期的数据"));
+                    }
                 }
             });
         });
@@ -343,9 +354,9 @@ fn metric_grid(ui: &mut Ui, usage: Option<&UsageView>) {
             i18n::t("有调用记录").to_string(),
             TEXT,
         ),
-        (i18n::t("活跃天数"), fmt_num(active as u64), i18n::t("天").to_string(), TEXT),
-        (i18n::t("当前连续"), fmt_num(cur as u64), i18n::t("天").to_string(), AMBER),
-        (i18n::t("最长连续"), fmt_num(longest as u64), i18n::t("天").to_string(), GREEN),
+        (i18n::t("活跃天数"), fmt_num(active as u64), i18n::t("近365天").to_string(), TEXT),
+        (i18n::t("当前连续"), fmt_num(cur as u64), i18n::t("近365天").to_string(), AMBER),
+        (i18n::t("最长连续"), fmt_num(longest as u64), i18n::t("近365天").to_string(), GREEN),
     ];
     dashboard_cards(ui, &cards);
     ui.add_space(2.0);
@@ -408,7 +419,8 @@ fn activity_card(ui: &mut Ui, usage: Option<&UsageView>, heat: &mut HeatRange) -
                             .count()
                     })
                     .unwrap_or(0);
-                let caption = match h {
+                let displayed = usage.map(|u| u.heat_range).unwrap_or(h);
+                let caption = match displayed {
                     HeatRange::Day => i18n::t("近 24 小时 · 每格一小时 · 颜色越深请求越多").to_string(),
                     HeatRange::Week => {
                         i18n::t("近 7 天 · 每格一天 · 颜色越深请求越多").to_string()
@@ -421,6 +433,9 @@ fn activity_card(ui: &mut Ui, usage: Option<&UsageView>, heat: &mut HeatRange) -
                     }
                 };
                 muted(ui, &caption);
+                if usage.is_some_and(|u| u.heat_range != *heat) {
+                    muted(ui, i18n::t("显示上次统计周期的数据"));
+                }
             });
         });
         ui.add_space(8.0);

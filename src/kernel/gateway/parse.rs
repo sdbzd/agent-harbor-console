@@ -167,8 +167,8 @@ pub(crate) fn parse_summary(v: &Value) -> UsageSummary {
     // 服务端 total_tokens 缺失时按 reported + estimated 兜底（不写死）
     let total = v["total_tokens"]
         .as_u64()
-        .filter(|x| *x > 0)
-        .unwrap_or(reported + estimated);
+        .or_else(|| Some(v["total_prompt_tokens"].as_u64()?.saturating_add(v["total_completion_tokens"].as_u64()?)))
+        .unwrap_or(reported.saturating_add(estimated));
     UsageSummary {
         requests: u(&v["total_requests"]),
         success: u(&v["total_success"]),
@@ -187,16 +187,25 @@ pub(crate) fn parse_model_usage(v: &Value) -> ModelUsage {
     // 【易错点 · 勿回退】网关 /admin/metadata/usage 的 `usage[]` 行**没有** `total_tokens` 字段，
     // 只有 `summary` 里有。以前这里直接读 `v["total_tokens"]`，恒为 0，
     // 导致仪表盘「模型分布」条形长度和数值全是 0（模型名倒是能显示，所以看起来像没数据）。
-    // 正确口径：prompt + completion（= reported_tokens）；两者都缺时退回 estimated。
+    // Harbor's total prompt/completion counters already include both reported and estimated.
+    // Prefer the explicit total, then the complete prompt/completion pair; never add estimates twice.
     let prompt = u(&v["total_prompt_tokens"]);
     let completion = u(&v["total_completion_tokens"]);
     let reported = u(&v["reported_tokens"]);
     let estimated = u(&v["estimated_tokens"]);
-    let sum = prompt + completion;
+    let total = v["total_tokens"].as_u64()
+        .or_else(|| Some(v["total_prompt_tokens"].as_u64()?.saturating_add(v["total_completion_tokens"].as_u64()?)))
+        .unwrap_or_else(|| {
+            if v["reported_tokens"].is_u64() || v["estimated_tokens"].is_u64() {
+                reported.saturating_add(estimated)
+            } else {
+                prompt.saturating_add(completion)
+            }
+        });
     ModelUsage {
         model_id: s(&v["model_id"]),
         provider: s(&v["provider"]),
-        total_tokens: if sum > 0 { sum } else { reported + estimated },
+        total_tokens: total,
         reported_tokens: reported,
         estimated_tokens: estimated,
         requests: u(&v["total_requests"]),
@@ -237,5 +246,26 @@ pub fn picker_note(v: &Value, prov: &str) -> String {
             ),
             None => format!("{prov} · 上游未返回计数 · 清单 {total} 个 · 已启用 {on} 个"),
         },
+    }
+}
+
+#[cfg(test)]
+mod usage_total_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn mixed_reported_and_estimated_tokens_are_not_double_counted() {
+        let v = json!({"total_prompt_tokens": 90, "total_completion_tokens": 60,
+                       "reported_tokens": 100, "estimated_tokens": 50});
+        assert_eq!(parse_model_usage(&v).total_tokens, 150);
+        assert_eq!(parse_summary(&v).total_tokens, 150);
+    }
+
+    #[test]
+    fn explicit_zero_is_not_overridden_and_legacy_breakdown_is_supported() {
+        assert_eq!(parse_model_usage(&json!({"total_tokens":0,"reported_tokens":99})).total_tokens, 0);
+        assert_eq!(parse_summary(&json!({"total_tokens":0,"estimated_tokens":99})).total_tokens, 0);
+        assert_eq!(parse_model_usage(&json!({"reported_tokens":100,"estimated_tokens":50})).total_tokens, 150);
     }
 }

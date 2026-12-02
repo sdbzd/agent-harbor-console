@@ -7,6 +7,8 @@ use egui_extras::Column;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub const TRACE_LIMIT: usize = 50;
+
 #[derive(Deserialize, Clone, Default)]
 pub struct AttemptNode {
     pub attempt_index: i64,
@@ -118,8 +120,8 @@ pub fn show(ui: &mut Ui, st: &mut TraceState) -> TraceAction {
     let mut action = TraceAction::None;
     widgets::page_frame().show(ui, |ui| {
         widgets::page_header(ui, i18n::t("请求轨迹"),
-            i18n::t("最近30分钟的已记录尝试 · 不等同于最终请求状态"), |ui| {
-            if widgets::outline_button_enabled(ui, i18n::t("刷新"), !st.loading).clicked() {
+            i18n::t("近期已记录尝试 · 不等同于最终请求状态"), |ui| {
+            if widgets::outline_button_enabled(ui, i18n::t("刷新"), !st.loading && st.tab != 2).clicked() {
                 action = TraceAction::Poll;
             }
             if widgets::outline_button(ui, if st.paused { i18n::t("继续") } else { i18n::t("暂停") }).clicked() {
@@ -131,6 +133,10 @@ pub fn show(ui: &mut Ui, st: &mut TraceState) -> TraceAction {
             st.tab = widgets::segmented(ui, &[i18n::t("请求追踪"), i18n::t("流量拓扑"), i18n::t("路由诊断")], st.tab);
             if st.loading { ui.spinner(); }
             if st.paused { widgets::muted(ui, i18n::t("已暂停")); }
+            if st.tab != 2 {
+                // Backend total is the number of returned groups, not the database-wide count.
+                widgets::muted(ui, &i18n::tf("已载入 {} 条轨迹（最多 {} 条；非全量历史）", &[&st.traces.len(), &TRACE_LIMIT]));
+            }
             if let Some(t) = st.last_success {
                 widgets::muted(ui, &i18n::tf("上次成功读取：{} 秒前", &[&t.elapsed().as_secs()]));
             }
@@ -175,9 +181,7 @@ pub fn show(ui: &mut Ui, st: &mut TraceState) -> TraceAction {
                 let query = st.search.trim().to_lowercase();
                 let rows: Vec<_> = st.traces.iter().filter(|r| matches(r, st.filter, st.provider.as_deref(), &query)).collect();
                 let mut selected = st.expanded.clone();
-                if !rows.iter().any(|r| Some(r.request_id.as_str()) == selected.as_deref()) {
-                    selected = rows.first().map(|r| r.request_id.clone());
-                }
+                // Keep the user's selection even when the recent sample or filter excludes it.
                 widgets::muted(ui, &i18n::tf("显示 {} / {} 条", &[&rows.len(), &st.traces.len()]));
                 let h = (ui.available_height() - 12.0).max(160.0);
                 let wide = ui.available_width() >= 760.0;
@@ -188,7 +192,7 @@ pub fn show(ui: &mut Ui, st: &mut TraceState) -> TraceAction {
                         egui::ScrollArea::vertical().id_salt("trace_detail").max_height(h).show(&mut cols[1], |ui| {
                             if let Some(tr) = rows.iter().find(|r| Some(r.request_id.as_str()) == selected.as_deref()) {
                                 diagnose = detail(ui, tr, st.diag_loading);
-                            } else { widgets::muted(ui, i18n::t("选择请求查看详情")); }
+                            } else { widgets::muted(ui, i18n::t("当前请求不在筛选结果中，请选择请求查看详情")); }
                         });
                     });
                 } else {
@@ -196,6 +200,8 @@ pub fn show(ui: &mut Ui, st: &mut TraceState) -> TraceAction {
                     egui::ScrollArea::vertical().id_salt("trace_detail_narrow").max_height((h * 0.52).max(120.0)).show(ui, |ui| {
                         if let Some(tr) = rows.iter().find(|r| Some(r.request_id.as_str()) == selected.as_deref()) {
                             diagnose = detail(ui, tr, st.diag_loading);
+                        } else {
+                            widgets::muted(ui, i18n::t("当前请求不在筛选结果中，请选择请求查看详情"));
                         }
                     });
                 }
@@ -298,6 +304,7 @@ fn detail(ui: &mut Ui, tr: &RequestTrace, diag_loading: bool) -> Option<String> 
                     ui.label(RichText::new(format!("#{} · {}", n.attempt_index, fmt_time(n.created_at))).monospace().color(theme::TEXT_MUTED));
                     ui.label(RichText::new(if n.success { i18n::t("成功") } else { i18n::t("失败") }).strong().color(c));
                     if n.fallback == Some(true) { ui.label(RichText::new(i18n::t("兜底")).color(theme::AMBER)); }
+                    if n.fallback.is_none() { widgets::muted(ui, i18n::t("兜底状态未知")); }
                     if let Some(code) = n.http_status { ui.label(format!("HTTP {code}")); }
                 });
                 ui.label(RichText::new(&n.provider).strong());
@@ -317,13 +324,17 @@ fn detail(ui: &mut Ui, tr: &RequestTrace, diag_loading: bool) -> Option<String> 
 }
 
 #[derive(Default)]
-struct TrafficCount { success: usize, failed: usize, fallback: usize }
+struct TrafficCount { success: usize, failed: usize, fallback: usize, fallback_unknown: usize }
 
 impl TrafficCount {
     fn total(&self) -> usize { self.success + self.failed }
     fn add(&mut self, n: &AttemptNode) {
         if n.success { self.success += 1; } else { self.failed += 1; }
-        if n.fallback == Some(true) { self.fallback += 1; }
+        match n.fallback {
+            Some(true) => self.fallback += 1,
+            None => self.fallback_unknown += 1,
+            Some(false) => {}
+        }
     }
 }
 
@@ -357,6 +368,9 @@ fn traffic(ui: &mut Ui, traces: &[RequestTrace]) {
                     ui.label(RichText::new(i18n::tf("{} 成功", &[&count.success])).color(theme::GREEN));
                     ui.label(RichText::new(i18n::tf("{} 失败", &[&count.failed])).color(theme::RED));
                     ui.label(i18n::tf("{} 次兜底", &[&count.fallback]));
+                    if count.fallback_unknown > 0 {
+                        widgets::muted(ui, &i18n::tf("{} 次兜底状态未知", &[&count.fallback_unknown]));
+                    }
                 });
                 let fraction = count.total() as f32 / total.max(1) as f32;
                 ui.add(egui::ProgressBar::new(fraction).fill(theme::BLUE).text(format!("{}/{} · {:.1}%", count.total(), total, fraction * 100.0)));

@@ -112,7 +112,7 @@ fn write_connection_log(message: &str) {
 
 fn error_class(err: Option<&str>, http: Option<u16>) -> &'static str {
     if let Some(code) = http {
-        return match code { 401 | 403 => "auth", 429 => "rate_limited", 500..=599 => "server_http", _ => "other_http" };
+        return match code { 200..=299 => if err.is_none() { "none" } else { "invalid_response" }, 401 | 403 => "auth", 429 => "rate_limited", 500..=599 => "server_http", _ => "other_http" };
     }
     let Some(err) = err else { return "none" };
     let e = err.to_ascii_lowercase();
@@ -169,6 +169,7 @@ pub struct Fetcher<T> {
     tx: mpsc::Sender<Result<T, String>>,
     rx: mpsc::Receiver<Result<T, String>>,
     pending: Option<(String, fn(&str) -> Result<T, String>)>,
+    repaint: Option<Repaint>,
     last_finished: Option<Instant>,
     pub value: Option<T>,
     pub loading: bool,
@@ -179,22 +180,33 @@ pub struct Fetcher<T> {
 impl<T> Default for Fetcher<T> {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { tx, rx, pending: None, last_finished: None, value: None,
+        Self { tx, rx, pending: None, repaint: None, last_finished: None, value: None,
             loading: false, err: None, loaded_at: None }
     }
 }
 
 impl<T: Send + 'static> Fetcher<T> {
+    pub fn with_repaint(repaint: Repaint) -> Self {
+        Self { repaint: Some(repaint), ..Self::default() }
+    }
+
+    pub fn set_repaint(&mut self, repaint: Repaint) {
+        self.repaint = Some(repaint);
+    }
+
     pub fn load(&mut self, base: &str, f: fn(&str) -> Result<T, String>) {
         if self.loading { return; }
         self.loading = true;
         self.err = None;
         let tx = self.tx.clone();
         let base = base.to_string();
+        let repaint = self.repaint.clone();
         if let Err(e) = std::thread::Builder::new().spawn(move || {
             let result = std::panic::catch_unwind(|| f(&base))
                 .unwrap_or_else(|_| Err("Background fetch failed".into()));
-            let _ = tx.send(result);
+            if tx.send(result).is_ok() {
+                if let Some(repaint) = repaint { repaint(); }
+            }
         }) {
             self.loading = false;
             self.last_finished = Some(Instant::now());
@@ -247,7 +259,9 @@ impl<T: Send + 'static> Fetcher<T> {
 
     pub fn clear(&mut self) {
         // Disconnect in-flight senders rather than just resetting the visible fields.
+        let repaint = self.repaint.take();
         *self = Self::default();
+        self.repaint = repaint;
     }
 }
 

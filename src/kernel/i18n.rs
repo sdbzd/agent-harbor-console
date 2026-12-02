@@ -110,6 +110,14 @@ fn table() -> &'static HashMap<&'static str, &'static str> {
 ///
 /// 按页面分组，新增文案时把对应条目加到对应分组里。
 pub static EN: &[(&str, &str)] = &[
+    ("显示上次统计周期的数据", "Showing previous statistics period"),
+    ("用量读取失败：{}", "Usage fetch failed: {}"),
+    ("近365天", "Last 365 days"),
+    ("近期已记录尝试 · 不等同于最终请求状态", "Recent recorded attempts; not definitive request outcomes"),
+    ("已载入 {} 条轨迹（最多 {} 条；非全量历史）", "{} traces loaded (up to {}; not full history)"),
+    ("当前请求不在筛选结果中，请选择请求查看详情", "Selected request is outside the current results; select a request to inspect"),
+    ("{} 次兜底状态未知", "{} attempts with unknown fallback status"),
+    ("兜底状态未知", "Fallback status unknown"),
     ("心跳耗时：{} ms", "Heartbeat duration: {} ms"),
     ("当前地址与管理 Token 绑定的地址不一致，请核对 HARBOR_CONSOLE_URL", "The address differs from the management token origin; check HARBOR_CONSOLE_URL"),
     ("管理 Token 已提供，请核对其与网关配置是否一致", "Management token supplied; verify that it matches the gateway configuration"),

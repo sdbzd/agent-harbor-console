@@ -115,6 +115,7 @@ impl Page {
 }
 
 struct App {
+    repaint: kernel::repaint::Repaint,
     page: Page,
     titled: Option<Page>,
     nav_collapsed: bool,
@@ -158,6 +159,8 @@ struct App {
     usage_tx: Sender<Result<gateway::UsageView, String>>,
     usage_rx: Receiver<Result<gateway::UsageView, String>>,
     usage: Option<gateway::UsageView>,
+    usage_err: Option<String>,
+    usage_loaded_at: Option<Instant>,
     usage_loading: bool,
     usage_pending: bool,
     fetch_attempts: HashMap<&'static str, Instant>,
@@ -285,7 +288,7 @@ impl App {
         // 轮询间隔：读本地 settings.json（settings 页改过会落盘），没改过用默认 3s。
         // 2026-12-02 前这里是写死的 DEFAULT_POLL，用户改的间隔重启即丢。
         let poll0 = stt.poll_secs.unwrap_or(DEFAULT_POLL);
-        let (cmd_tx, snap_rx, heartbeat_rx) = gateway::spawn_poller(repaint, base_url.clone(), poll0);
+        let (cmd_tx, snap_rx, heartbeat_rx) = gateway::spawn_poller(repaint.clone(), base_url.clone(), poll0);
         let (act_tx, act_rx) = std::sync::mpsc::channel();
         let (copy_tx, copy_rx) = std::sync::mpsc::channel();
         let (export_tx, export_rx) = std::sync::mpsc::channel();
@@ -310,6 +313,7 @@ impl App {
 
 
         Self {
+            repaint: repaint.clone(),
             page: start_page,
             titled: None,
             nav_collapsed: false,
@@ -349,10 +353,12 @@ impl App {
             usage_tx,
             usage_rx,
             usage: None,
+            usage_err: None,
+            usage_loaded_at: None,
             usage_loading: false,
             usage_pending: false,
             fetch_attempts: HashMap::new(),
-            rtk: Fetcher::default(),
+            rtk: Fetcher::with_repaint(repaint.clone()),
             dash_range: gateway::DashboardRange::default(),
             heat_range: gateway::HeatRange::default(),
             logs_tx,
@@ -371,8 +377,8 @@ impl App {
             exclude_loaded: false,
             exclude_mtime: None,
             exclude_err: None,
-            en: Fetcher::default(),
-            tasks: Fetcher::default(),
+            en: Fetcher::with_repaint(repaint.clone()),
+            tasks: Fetcher::with_repaint(repaint.clone()),
             en_dirty: false,
             analytics: None,
             analytics_loading: false,
@@ -409,29 +415,68 @@ impl App {
             rules_tx,
             rules_rx,
             spui: strategy_page::StrategyUi::default(),
-            ana: Fetcher::default(),
-            circ: Fetcher::default(),
-            depl: Fetcher::default(),
-            att: Fetcher::default(),
-            errs: Fetcher::default(),
+            ana: Fetcher::with_repaint(repaint.clone()),
+            circ: Fetcher::with_repaint(repaint.clone()),
+            depl: Fetcher::with_repaint(repaint.clone()),
+            att: Fetcher::with_repaint(repaint.clone()),
+            errs: Fetcher::with_repaint(repaint.clone()),
             rui: reliability_page::ReliabilityUi::default(),
-            rt: Fetcher::default(),
-            rtg: Fetcher::default(),
-            hot: Fetcher::default(),
+            rt: Fetcher::with_repaint(repaint.clone()),
+            rtg: Fetcher::with_repaint(repaint.clone()),
+            hot: Fetcher::with_repaint(repaint.clone()),
             rtu: {
                 let mut r = routes_page::RoutesUi::default();
                 r.io = io;
                 r
             },
-            mdm: Fetcher::default(),
-            mds: Fetcher::default(),
-            mdf: Fetcher::default(),
+            mdm: Fetcher::with_repaint(repaint.clone()),
+            mds: Fetcher::with_repaint(repaint.clone()),
+            mdf: Fetcher::with_repaint(repaint.clone()),
             mdu: metadata_page::MetaUi::default(),
         }
     }
 
     fn fetch_due(&self, name: &'static str, secs: u64) -> bool {
         self.fetch_attempts.get(name).is_none_or(|t| t.elapsed() >= Duration::from_secs(secs))
+    }
+
+    /// Read-only background jobs share the existing repaint callback.
+    /// Even a panicking worker or failed thread start releases its loading state.
+    fn spawn_read<T: Send + 'static>(
+        &self,
+        tx: Sender<Result<T, String>>,
+        f: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) {
+        let worker_tx = tx.clone();
+        let repaint = self.repaint.clone();
+        if let Err(e) = std::thread::Builder::new().spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+                .unwrap_or_else(|_| Err("Background fetch failed".into()));
+            if worker_tx.send(result).is_ok() { repaint(); }
+        }) {
+            let _ = tx.send(Err(format!("Unable to start fetch: {e}")));
+            (self.repaint)();
+        }
+    }
+
+    fn refresh_analytics_tab(&mut self) {
+        match self.aui.tab {
+            0 => self.spawn_usage(),
+            1 => self.tasks.force(&self.base_url, gateway::fetch_tasks),
+            _ => self.spawn_analytics(),
+        }
+    }
+
+    fn refresh_reliability_tab(&mut self) {
+        match self.rui.tab {
+            0 => self.ana.force(&self.base_url, gateway::fetch_analysis),
+            1 => self.circ.force(&self.base_url, gateway::fetch_circuits),
+            2 => self.depl.force(&self.base_url, gateway::fetch_deployments),
+            _ => {
+                self.att.force(&self.base_url, gateway::fetch_attempts);
+                self.errs.force(&self.base_url, gateway::fetch_errors);
+            }
+        }
     }
 
     fn spawn_models(&mut self) {
@@ -442,9 +487,7 @@ impl App {
         self.models_refreshed_at = Some(Instant::now());
         let tx = self.models_tx.clone();
         let base = self.base_url.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(gateway::fetch_models(&base));
-        });
+        self.spawn_read(tx, move || gateway::fetch_models(&base));
     }
 
     /// 自动路由排除名单的文件真值（按 mtime 缓存，一次点击只读一次）。
@@ -477,9 +520,7 @@ impl App {
         self.analytics_loading = true;
         let tx = self.analytics_tx.clone();
         let base = self.base_url.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(gateway::fetch_analytics(&base));
-        });
+        self.spawn_read(tx, move || gateway::fetch_analytics(&base));
     }
 
     fn spawn_config(&mut self) {
@@ -488,9 +529,7 @@ impl App {
         self.config_loading = true;
         let tx = self.config_tx.clone();
         let base = self.base_url.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(gateway::fetch_config(&base));
-        });
+        self.spawn_read(tx, move || gateway::fetch_config(&base));
     }
 
     /// R49：拉取渠道规则库（后台线程，结果落 sui.rules）。
@@ -500,9 +539,7 @@ impl App {
         self.sui.rules_loading = true;
         let tx = self.rules_tx.clone();
         let base = self.base_url.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(gateway::fetch_provider_rules(&base));
-        });
+        self.spawn_read(tx, move || gateway::fetch_provider_rules(&base));
     }
 
     fn spawn_strategy(&mut self) {
@@ -511,9 +548,7 @@ impl App {
         self.strategy_loading = true;
         let tx = self.strategy_tx.clone();
         let base = self.base_url.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(gateway::fetch_strategy(&base));
-        });
+        self.spawn_read(tx, move || gateway::fetch_strategy(&base));
     }
 
     fn spawn_usage(&mut self) {
@@ -525,9 +560,7 @@ impl App {
         let base = self.base_url.clone();
         let range = self.dash_range;
         let heat = self.heat_range;
-        std::thread::spawn(move || {
-            let _ = tx.send(gateway::fetch_usage(&base, range, heat));
-        });
+        self.spawn_read(tx, move || gateway::fetch_usage(&base, range, heat));
     }
 
     /// 拉取 RTK 压缩累计统计（/admin/keys → rtk_totals）。harbor 0.3.0 起有；
@@ -552,9 +585,7 @@ impl App {
         let q = self.logs.query();
         let tx = self.logs_tx.clone();
         let base = self.base_url.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(gateway::fetch_logs(&base, &q));
-        });
+        self.spawn_read(tx, move || gateway::fetch_logs(&base, &q));
     }
 
     fn spawn_traces(&mut self) {
@@ -565,9 +596,7 @@ impl App {
         self.trace.last_poll = Some(std::time::Instant::now());
         let tx = self.trace_tx.clone();
         let base = self.base_url.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(gateway::fetch_traces(&base, 50));
-        });
+        self.spawn_read(tx, move || gateway::fetch_traces(&base, trace_page::TRACE_LIMIT));
     }
 
     /// 应用策略调整（PUT /admin/routing/strategy）
@@ -587,9 +616,7 @@ impl App {
         self.trace.diag = None;
         let tx = self.diag_tx.clone();
         let base = self.base_url.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(gateway::fetch_diagnostics(&base, &model));
-        });
+        self.spawn_read(tx, move || gateway::fetch_diagnostics(&base, &model));
     }
 
     /// 拉取兜底规则(㉖)
@@ -602,9 +629,7 @@ impl App {
         self.fb.err = None;
         let tx = self.fb_tx.clone();
         let base = self.base_url.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(gateway::fetch_fallbacks(&base));
-        });
+        self.spawn_read(tx, move || gateway::fetch_fallbacks(&base));
     }
 
     /// 保存兜底规则整表(㉖)
@@ -714,6 +739,8 @@ impl App {
         self.strategy = None;
         self.strategy_loading = false;
         self.usage = None;
+        self.usage_err = None;
+        self.usage_loaded_at = None;
         self.usage_loading = false;
         self.usage_pending = false;
         self.fetch_attempts.clear();
@@ -792,12 +819,9 @@ impl eframe::App for App {
             }
             let previous_live = self.connection.live;
             if self.connection.observe_heartbeat(&h) {
-                if self.conn_ok {
-                    self.conn_ok = false;
-                    self.conn_err = Some(i18n::t("网关心跳未响应").into());
-                    self.svc.observe_api(false);
-                    let _ = self.cmd_tx.send(Cmd::Refresh);
-                }
+                // A public heartbeat failure cannot invalidate a valid authenticated status.
+                // Ask the management worker to confirm before changing connection state.
+                let _ = self.cmd_tx.send(Cmd::Refresh);
             } else if h.live == Some(true) && previous_live != Some(true) && !self.conn_ok {
                 // HTTP recovered, but authentication must still be confirmed.
                 let _ = self.cmd_tx.send(Cmd::Refresh);
@@ -1015,8 +1039,12 @@ impl eframe::App for App {
                 continue;
             }
             match r {
-                Ok(v) => self.usage = Some(v),
-                Err(e) => self.toast = Some((e, theme::RED, Instant::now())),
+                Ok(v) => {
+                    self.usage = Some(v);
+                    self.usage_loaded_at = Some(Instant::now());
+                    self.usage_err = None;
+                }
+                Err(e) => self.usage_err = Some(e),
             }
         }
         self.rtk.poll();
@@ -1041,8 +1069,6 @@ impl eframe::App for App {
                     if !self.trace.initialized {
                         self.trace.expanded = traces.first().map(|t| t.request_id.clone());
                         self.trace.initialized = !traces.is_empty();
-                    } else if self.trace.expanded.as_ref().is_some_and(|id| !traces.iter().any(|t| &t.request_id == id)) {
-                        self.trace.expanded = None;
                     }
                     self.trace.traces = traces;
                     self.trace.total = total;
@@ -1054,6 +1080,7 @@ impl eframe::App for App {
         }
 
         // ── Fetcher 数据落地 ──
+        self.radar.data.set_repaint(self.repaint.clone());
         self.radar.data.poll();
         if self.page == Page::Radar {
             if !self.radar.attempted {
@@ -1154,7 +1181,7 @@ impl eframe::App for App {
         }
 
         // ── 请求轨迹页：每 3 秒自动重拉（数据活起来，兜底/新请求自动出现）──
-        if self.page == Page::Trace && self.conn_ok && !self.trace.paused {
+        if self.page == Page::Trace && self.conn_ok && !self.trace.paused && self.trace.tab != 2 {
             let due = self
                 .trace
                 .last_poll
@@ -1238,26 +1265,23 @@ impl eframe::App for App {
                         {
                             let _ = self.cmd_tx.send(Cmd::Refresh);
                             match self.page {
-                                Page::Dashboard => self.spawn_usage(),
+                                Page::Dashboard => {
+                                    self.spawn_usage();
+                                    self.spawn_rtk();
+                                    self.circ.force(&self.base_url, gateway::fetch_circuits);
+                                }
                                 Page::Radar => self.radar.refresh(&self.base_url),
                                 Page::Models => {
                                     self.spawn_models();
                                     let base = self.base_url.clone();
                                     self.en.force(&base, gateway::fetch_enabled_models);
                                 }
-                                Page::Analytics => self.spawn_analytics(),
+                                Page::Analytics => self.refresh_analytics_tab(),
                                 Page::Logs => self.spawn_logs(true),
                                 Page::Trace => self.spawn_traces(),
                                 Page::Settings => self.spawn_config(),
                                 Page::Strategy => self.spawn_strategy(),
-                                Page::Reliability => {
-                                    let base = self.base_url.clone();
-                                    self.ana.force(&base, gateway::fetch_analysis);
-                                    self.circ.force(&base, gateway::fetch_circuits);
-                                    self.depl.force(&base, gateway::fetch_deployments);
-                                    self.att.force(&base, gateway::fetch_attempts);
-                                    self.errs.force(&base, gateway::fetch_errors);
-                                }
+                                Page::Reliability => self.refresh_reliability_tab(),
                                 Page::Routes => {
                                     let base = self.base_url.clone();
                                     self.rt.force(&base, gateway::fetch_routes);
@@ -1459,6 +1483,8 @@ impl eframe::App for App {
                     &snap,
                     self.usage.as_ref(),
                     self.usage_loading,
+                    self.usage_err.as_deref(),
+                    self.usage_loaded_at,
                     self.conn_err.as_deref(),
                     self.circ.value.as_ref(),
                     &mut self.dash_range,
@@ -1576,12 +1602,7 @@ impl eframe::App for App {
                 match act {
                     reliability_page::ReliabilityAction::None => {}
                     reliability_page::ReliabilityAction::Refresh => {
-                        let base = self.base_url.clone();
-                        self.ana.force(&base, gateway::fetch_analysis);
-                        self.circ.force(&base, gateway::fetch_circuits);
-                        self.depl.force(&base, gateway::fetch_deployments);
-                        self.att.force(&base, gateway::fetch_attempts);
-                        self.errs.force(&base, gateway::fetch_errors);
+                        self.refresh_reliability_tab();
                     }
                     reliability_page::ReliabilityAction::Cb(a) => {
                         use reliability_page::CbAction;
@@ -1686,14 +1707,17 @@ impl eframe::App for App {
                     self.analytics.as_ref(),
                     self.tasks.value.as_ref(),
                     self.usage.as_ref(),
-                    self.analytics_loading || self.tasks.loading || self.usage_loading,
+                    match self.aui.tab {
+                        0 => self.usage_loading,
+                        1 => self.tasks.loading,
+                        _ => self.analytics_loading,
+                    },
+                    self.usage_err.as_deref(),
+                    self.usage_loaded_at,
                     &mut self.aui,
                 );
                 if refresh {
-                    let base = self.base_url.clone();
-                    self.spawn_analytics();
-                    self.tasks.force(&base, gateway::fetch_tasks);
-                    self.spawn_usage();
+                    self.refresh_analytics_tab();
                 }
             }
             Page::Trace => {
@@ -2062,14 +2086,9 @@ impl ConnectionNotice {
         self.heartbeat_failures = if h.live == Some(false) {
             self.heartbeat_failures.saturating_add(1)
         } else { 0 };
-        if self.heartbeat_failures >= 2 {
-            if !self.notified {
-                self.open = true;
-                self.notified = true;
-            }
-            return true;
-        }
-        false
+        // Only a management failure can open a new interruption notice.
+        // Trigger confirmation once per consecutive heartbeat failure sequence.
+        self.heartbeat_failures == 2
     }
 
     fn label(&self) -> (&'static str, Color32) {
@@ -2148,7 +2167,13 @@ mod connection_notice_tests {
         n.observe(&Snapshot { ok: true, ..Default::default() });
         assert!(!n.observe_heartbeat(&beat(Some(false))));
         assert!(n.observe_heartbeat(&beat(Some(false))));
-        assert!(n.open);
+        assert!(!n.open); // authenticated management remains authoritative
+        assert!(!n.observe_heartbeat(&beat(Some(false))));
+        assert!(!n.open);
+        n.observe(&Snapshot::err("timeout"));
+        assert!(!n.open);
+        n.observe(&Snapshot::err("timeout"));
+        assert!(n.open); // confirmed management failure
         n.open = false;
         n.observe_heartbeat(&beat(Some(false)));
         assert!(!n.open);

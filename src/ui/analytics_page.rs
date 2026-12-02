@@ -21,6 +21,8 @@ pub fn show(
     tasks: Option<&Vec<TaskView>>,
     usage: Option<&UsageView>,
     loading: bool,
+    usage_err: Option<&str>,
+    usage_loaded_at: Option<std::time::Instant>,
     aui: &mut AnalyticsUi,
 ) -> bool {
     let mut refresh = false;
@@ -49,6 +51,14 @@ pub fn show(
             ui.add_space(10.0);
             aui.tab = segmented(ui, &[i18n::t("用量"), i18n::t("任务分布"), i18n::t("模型失败"), i18n::t("元数据统计")], aui.tab);
             ui.add_space(10.0);
+            if aui.tab == 0 {
+                if let Some(t) = usage_loaded_at {
+                    muted(ui, &i18n::tf("上次成功读取：{} 秒前", &[&t.elapsed().as_secs()]));
+                }
+                if let Some(e) = usage_err {
+                    ui.colored_label(AMBER, i18n::tf("用量读取失败：{}", &[&e]));
+                }
+            }
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .scroll_bar_visibility(

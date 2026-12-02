@@ -528,6 +528,14 @@ pub fn fetch_config(base: &str) -> Result<ConfigView, String> {
 /// 后台轮询线程：默认每 3s 拉一次 /admin/status，收到 Cmd 立即重拉。
 /// 数据经 channel 进 UI 线程；网络永不阻塞 UI。
 
+// Required accounting fields must be present and numeric; never turn malformed data into zero.
+fn validate_usage_counts(v: &Value) -> Result<(), String> {
+    for key in ["total_requests", "total_success", "total_errors"] {
+        if !v[key].is_u64() { return Err(format!("Missing or invalid usage field: {key}")); }
+    }
+    Ok(())
+}
+
 pub fn fetch_usage(
     base: &str,
     range: DashboardRange,
@@ -538,12 +546,14 @@ pub fn fetch_usage(
     // statistics endpoint failed. The caller keeps the last good snapshot.
     fn days_from(v: Value) -> Result<Vec<DayView>, String> {
         let rows = v["days"].as_array().ok_or_else(|| "Missing daily usage buckets".to_string())?;
+        for row in rows { validate_usage_counts(row)?; }
         Ok(rows.iter().map(parse_day).collect())
     }
     let days = days_from(get_json(base, "/admin/metadata/usage/daily?days=7")?)?;
     let hourly = get_json(base, "/admin/metadata/usage/hourly?hours=24")?;
-    let hours = hourly["hours"].as_array().ok_or_else(|| "Missing hourly usage buckets".to_string())?
-        .iter().map(|h| HourView {
+    let hourly_rows = hourly["hours"].as_array().ok_or_else(|| "Missing hourly usage buckets".to_string())?;
+    for row in hourly_rows { validate_usage_counts(row)?; }
+    let hours = hourly_rows.iter().map(|h| HourView {
             hour: s(&h["hour"]),
             requests: u(&h["total_requests"]),
             errors: u(&h["total_errors"]),
@@ -552,11 +562,14 @@ pub fn fetch_usage(
     if !meta["lifetime"].is_object() || !meta["summary"].is_object() {
         return Err("Usage summary or lifetime statistics unavailable".to_string());
     }
+    validate_usage_counts(&meta["lifetime"])?;
+    validate_usage_counts(&meta["summary"])?;
     let life = parse_life(&meta["lifetime"]);
     let summary = parse_summary(&meta["summary"]);
-    let mut models: Vec<ModelUsage> = meta["usage"].as_array()
-        .ok_or_else(|| "Missing model usage records".to_string())?
-        .iter().map(parse_model_usage).collect();
+    let model_rows = meta["usage"].as_array()
+        .ok_or_else(|| "Missing model usage records".to_string())?;
+    for row in model_rows { validate_usage_counts(row)?; }
+    let mut models: Vec<ModelUsage> = model_rows.iter().map(parse_model_usage).collect();
     models.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
     let long_days = days_from(get_json(base, "/admin/metadata/usage/daily?days=365")?)?;
     let heat_days = match heat_range {
@@ -1201,5 +1214,16 @@ mod response_contract_tests {
     fn normal_empty_data_is_not_an_error() {
         assert!(checked_json(serde_json::json!({"days":[],"total":0})).is_ok());
         assert!(checked_action_body(r#"{"success":true,"fallbacks":{}}"#.into()).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod usage_validation_tests {
+    use super::*;
+    #[test]
+    fn zero_is_valid_but_missing_and_wrong_type_are_not() {
+        assert!(validate_usage_counts(&serde_json::json!({"total_requests":0,"total_success":0,"total_errors":0})).is_ok());
+        assert!(validate_usage_counts(&serde_json::json!({"total_requests":0,"total_success":0})).is_err());
+        assert!(validate_usage_counts(&serde_json::json!({"total_requests":"0","total_success":0,"total_errors":0})).is_err());
     }
 }

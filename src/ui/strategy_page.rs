@@ -190,7 +190,7 @@ pub fn show(
                     page_header(
                         ui,
                         i18n::t("策略"),
-                        i18n::t("评分路由：同一模型的多个渠道谁先上，这里看、这里调"),
+                        i18n::t("普通路由：同一模型的渠道排序；Auto 请求评分见链路诊断（输入 auto）"),
                         |ui| {
                             if ghost(ui, i18n::t("刷新")).clicked() {
                                 act = StrategyAction::Refresh;

@@ -428,7 +428,7 @@ pub struct AttemptView {
     pub provider: String,
     pub model_id: String,
     pub key_id: String,
-    pub attempt_index: u64,
+    pub attempt_index: i64,
     pub success: bool,
     pub fallback: bool,
     pub http_status: Option<u64>,

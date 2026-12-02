@@ -110,6 +110,15 @@ fn table() -> &'static HashMap<&'static str, &'static str> {
 ///
 /// 按页面分组，新增文案时把对应条目加到对应分组里。
 pub static EN: &[(&str, &str)] = &[
+    ("工作台", "Workspace"),
+    ("资源管理", "Resources"),
+    ("路由调度", "Routing"),
+    ("运行诊断", "Diagnostics"),
+    ("数据分析", "Analytics"),
+    ("系统", "System"),
+    ("切换侧栏", "Toggle sidebar"),
+    ("资源与服务状态", "Resources and service health"),
+    ("用量与任务效率", "Usage and task efficiency"),
     // ── 导航 ────────────────────────────────────────────────────────
     ("仪表盘", "Dashboard"),
     ("模型", "Models"),

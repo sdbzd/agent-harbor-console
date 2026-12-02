@@ -988,6 +988,7 @@ impl eframe::App for App {
                     }
                     self.trace.traces = traces;
                     self.trace.total = total;
+                    self.trace.last_success = Some(Instant::now());
                     self.trace.err = None;
                 }
                 Err(e) => self.trace.err = Some(e),
@@ -1095,7 +1096,7 @@ impl eframe::App for App {
         }
 
         // ── 请求轨迹页：每 3 秒自动重拉（数据活起来，兜底/新请求自动出现）──
-        if self.page == Page::Trace && self.conn_ok {
+        if self.page == Page::Trace && self.conn_ok && !self.trace.paused {
             let due = self
                 .trace
                 .last_poll

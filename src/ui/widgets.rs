@@ -69,7 +69,8 @@ pub fn primary_button(ui: &mut Ui, label: &str) -> Response {
 pub fn primary_button_enabled(ui: &mut Ui, label: &str, enabled: bool) -> Response {
     ui.add_enabled(
         enabled,
-        Button::new(RichText::new(label).color(Color32::WHITE).size(13.0))
+        Button::new(RichText::new(label).color(Color32::WHITE).size(13.0).strong())
+            .min_size(Vec2::new(0.0, 28.0))
             .fill(PRIMARY)
             .corner_radius(CornerRadius::same(6)),
     )
@@ -85,6 +86,7 @@ pub fn outline_button_enabled(ui: &mut Ui, label: &str, enabled: bool) -> Respon
     ui.add_enabled(
         enabled,
         Button::new(RichText::new(label).color(TEXT).size(13.0))
+            .min_size(Vec2::new(0.0, 28.0))
             .fill(CARD)
             .stroke(Stroke::new(1.0_f32, BORDER))
             .corner_radius(CornerRadius::same(6)),
@@ -120,7 +122,7 @@ pub fn pill(ui: &mut Ui, label: &str, active: bool) {
 /// 无外框分段控件，返回新的选中索引
 pub fn segmented(ui: &mut Ui, options: &[&str], active: usize) -> usize {
     let mut chosen = active;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         for (i, o) in options.iter().enumerate() {
             let sel = i == active;
             let btn = Button::new(RichText::new(*o).small().color(if sel {
@@ -128,9 +130,10 @@ pub fn segmented(ui: &mut Ui, options: &[&str], active: usize) -> usize {
             } else {
                 TEXT_MUTED
             }))
-            .fill(if sel { PRIMARY } else { Color32::TRANSPARENT })
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(12));
+            .fill(if sel { PRIMARY } else { CARD })
+            .stroke(if sel { Stroke::NONE } else { Stroke::new(1.0, BORDER) })
+            .min_size(Vec2::new(0.0, 26.0))
+            .corner_radius(CornerRadius::same(7));
             if ui.add(btn).clicked() {
                 chosen = i;
             }
@@ -194,6 +197,11 @@ pub fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
         .show(ui, add);
 }
 
+/// Full-width cards for page sections; leave compact inline cards unchanged.
+pub fn section_card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    card(ui, |ui| { ui.set_width(ui.available_width()); add(ui); });
+}
+
 /// 统计卡：标签 + 大数字 + 副文案（三行）
 ///
 /// 【易错点 · 勿回退】数值与副文案必须**分行**。
@@ -212,9 +220,9 @@ pub fn stat_card(ui: &mut Ui, width: f32, label: &str, value: &str, sub: &str, c
             // `width` 是卡片外框占位宽度：扣掉左右各 14 的内边距 + 1px 描边，
             // 否则 N 张卡会超出可用宽度
             ui.set_width((width - 28.0 - 2.0).max(40.0));
-            ui.label(RichText::new(label).small().color(TEXT_MUTED));
-            ui.add_space(2.0);
-            ui.label(RichText::new(value).size(20.0).strong().color(color));
+            ui.label(RichText::new(label).size(12.5).color(TEXT_MUTED));
+            ui.add_space(3.0);
+            ui.label(RichText::new(value).size(24.0).strong().color(color));
             // 副文案行始终占位：同一排卡片高度必须一致，否则描边高低不齐
             ui.add_space(1.0);
             if sub.is_empty() {
@@ -229,7 +237,7 @@ pub fn stat_card(ui: &mut Ui, width: f32, label: &str, value: &str, sub: &str, c
 pub fn page_header(ui: &mut Ui, title: &str, subtitle: &str, right: impl FnOnce(&mut Ui)) {
     // Keep page actions visible when a long subtitle or DPI scaling reduces width.
     if ui.available_width() < 760.0 {
-        ui.label(RichText::new(title).size(22.0).strong());
+        ui.label(RichText::new(title).size(25.0).strong().color(TEXT));
         ui.label(RichText::new(subtitle).small().color(TEXT_MUTED));
         ui.add_space(4.0);
         ui.horizontal_wrapped(right);
@@ -238,7 +246,7 @@ pub fn page_header(ui: &mut Ui, title: &str, subtitle: &str, right: impl FnOnce(
             let title_width = (ui.available_width() * 0.64).max(240.0);
             ui.allocate_ui_with_layout(Vec2::new(title_width, 42.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(title_width);
-                ui.label(RichText::new(title).size(22.0).strong());
+                ui.label(RichText::new(title).size(25.0).strong().color(TEXT));
                 ui.label(RichText::new(subtitle).small().color(TEXT_MUTED));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), right);
@@ -248,7 +256,7 @@ pub fn page_header(ui: &mut Ui, title: &str, subtitle: &str, right: impl FnOnce(
 
 /// 小节标题 + 说明
 pub fn section_title(ui: &mut Ui, title: &str, hint: &str) {
-    ui.label(RichText::new(title).size(14.0).strong());
+    ui.label(RichText::new(title).size(16.0).strong().color(TEXT));
     if !hint.is_empty() {
         ui.label(RichText::new(hint).small().color(TEXT_MUTED));
     }
@@ -512,7 +520,8 @@ pub fn data_table_v<'a>(
     scroll.dormant_handle_opacity = 0.75;
     scroll.dormant_background_opacity = 0.25;
     ui.style_mut().spacing.scroll = scroll;
-    let key = format!("{id}|{}", ui.available_width() as i32);
+    ui.spacing_mut().item_spacing.x = 8.0;
+    let key = format!("visual-v2|{id}|{}", ui.available_width() as i32);
     let mut tb = TableBuilder::new(ui)
         .id_salt(key)
         .striped(true)

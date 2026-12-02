@@ -241,6 +241,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
 
         // ── 筛选条 ──
         let mut changed = false;
+        widgets::section_card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             for (i, level) in LOG_LEVELS.iter().enumerate() {
                 let text = format!("{} {}", level_label(level), widgets::fmt_num(state.counts[i]));
@@ -253,9 +254,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
                     }
                 }
             }
-            ui.add_space(10.0);
+        });
+        ui.horizontal_wrapped(|ui| {
             let resp = ui.add_sized(
-                [220.0, 26.0],
+                [260.0, 30.0],
                 egui::TextEdit::singleline(&mut state.q)
                     .hint_text(i18n::t("搜索消息…"))
                     .font(egui::TextStyle::Small),
@@ -284,6 +286,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
             ) {
                 changed = true;
             }
+        });
         });
         if changed {
             action = LogsAction::Reset;
@@ -333,7 +336,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
             &[
                 Column::initial(96.0).at_least(70.0),
                 Column::initial(64.0).at_least(50.0),
-                Column::initial(140.0).at_least(70.0),
+                Column::initial(180.0).at_least(90.0),
                 Column::initial(96.0).at_least(60.0),
                 Column::remainder().at_least(200.0),
             ],
@@ -342,7 +345,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
         .header(28.0, |mut h| {
             for t in [i18n::t("时间"), i18n::t("级别"), i18n::t("来源"), i18n::t("渠道"), i18n::t("消息")] {
                 h.col(|ui| {
-                    ui.label(RichText::new(t).size(11.5).color(theme::TEXT_MUTED));
+                    ui.label(RichText::new(t).size(12.0).strong().color(theme::TEXT));
                 });
             }
         })

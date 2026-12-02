@@ -503,7 +503,7 @@ fn provider_section(
                 Ok(()) => {
                     kui.prov_enabled.insert(p.name.clone(), on);
                     kui.io_error = None;
-                    let _ = act_tx.send(Ok(i18n::tf("{} 已{}", &[&p.name, &if on { i18n::t("已启用") } else { i18n::t("已停用") }])));
+                    let _ = act_tx.send(Ok(i18n::tf("{}：本地启停配置已写入，待热加载（{}）", &[&p.name, &if on { i18n::t("已启用") } else { i18n::t("已停用") }])));
                 }
                 Err(e) => {
                     kui.io_error = Some(e.clone());
@@ -653,7 +653,7 @@ fn key_row(
                             list.push(k.key_id.clone());
                         }
                         kui.io_error = None;
-                        let _ = act_tx.send(Ok(i18n::tf("{} 的密钥 {} 已{}", &[&p.name, &k.masked, &if on { i18n::t("已启用") } else { i18n::t("已停用") }])));
+                        let _ = act_tx.send(Ok(i18n::tf("{} / {}：本地启停配置已写入，待热加载（{}）", &[&p.name, &k.masked, &if on { i18n::t("已启用") } else { i18n::t("已停用") }])));
                     }
                 }
                 if prov_on {
@@ -665,11 +665,8 @@ fn key_row(
                 }
 
                 // 状态文案：本地已停用就立刻显示「已停用」，不等网关热重载
-                let (word, color) = if on {
-                    key_status_meta(&k.status)
-                } else {
-                    (i18n::t("已停用"), GRAY)
-                };
+                let (word, color) = key_status_meta(&k.status);
+                if !on { ui.label(RichText::new(i18n::t("配置停用")).small().color(TEXT_MUTED)); }
                 ui.add_space(2.0);
 
                 theme::dot(ui, color, 4.0);
@@ -1008,14 +1005,11 @@ fn keys_table(
             });
             // 状态：本地已停用优先（与分组视图同一口径）
             let on = kui.provider_on(&p.name) && !kui.key_off(&p.name, &k.key_id);
-            let (word, color) = if on {
-                key_status_meta(&k.status)
-            } else {
-                (i18n::t("已停用"), GRAY)
-            };
+            let (word, color) = key_status_meta(&k.status);
             row.col(|ui| {
                 theme::dot(ui, color, 4.0);
-                ui.label(RichText::new(word).small().color(color));
+                ui.label(RichText::new(word).small().color(color))
+                    .on_hover_text(if on { i18n::t("本地配置启用") } else { i18n::t("配置停用") });
             });
             let q = |(used, limit): (Option<u64>, Option<u64>)| -> String {
                 match (used, limit) {

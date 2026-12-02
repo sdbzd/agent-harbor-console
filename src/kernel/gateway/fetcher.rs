@@ -49,12 +49,15 @@ pub fn spawn_poller(
         let mut poll = poll_secs.max(1);
         let mut previous = None;
         let mut failures = 0u32;
+        let mut last_log = None::<Instant>;
         loop {
             let snap = fetch_admin_snapshot(&base);
             let state = (snap.ok, snap.status_http, error_class(snap.error.as_deref(), snap.status_http));
-            if previous != Some(state) {
+            let periodic = last_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+            if previous != Some(state) || (periodic && (!snap.ok || snap.status_ms >= 1000)) {
                 log_connection(&snap);
                 previous = Some(state);
+                last_log = Some(Instant::now());
             }
             failures = if snap.ok { 0 } else { failures.saturating_add(1) };
             if tx.send(snap).is_err() { break; }

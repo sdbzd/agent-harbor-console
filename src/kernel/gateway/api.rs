@@ -651,7 +651,7 @@ pub fn fetch_attempts(base: &str) -> Result<Vec<AttemptView>, String> {
                     provider: s(&x["provider"]),
                     model_id: s(&x["model_id"]),
                     key_id: s(&x["key_id"]),
-                    attempt_index: u(&x["attempt_index"]),
+                    attempt_index: i(&x["attempt_index"]).unwrap_or(0),
                     success: x["success"].as_bool().unwrap_or(false),
                     fallback: x["fallback"].as_bool().unwrap_or(false),
                     http_status: x["http_status"].as_u64(),

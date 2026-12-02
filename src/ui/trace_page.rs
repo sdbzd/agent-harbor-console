@@ -23,7 +23,16 @@ pub struct AttemptNode {
     #[serde(default)]
     pub fallback: Option<bool>,
     #[serde(default)]
+    pub dispatched: Option<bool>,
+    #[serde(default)]
     pub created_at: i64,
+}
+
+impl AttemptNode {
+    fn was_dispatched(&self) -> bool {
+        self.dispatched.unwrap_or_else(|| !matches!(self.error_category.as_deref(),
+            Some("no_available_key" | "circuit_open")))
+    }
 }
 
 #[derive(Deserialize, Clone, Default)]
@@ -124,7 +133,7 @@ enum Outcome {
 fn outcome(tr: &RequestTrace) -> Outcome {
     if tr.attempts.is_empty() { return Outcome::Unknown; }
     if !tr.success || !tr.attempts.iter().any(|a| a.success) { return Outcome::NoSuccess; }
-    if tr.attempts.len() == 1 { Outcome::SingleSuccess } else { Outcome::Recovered }
+    if tr.attempts.iter().filter(|a| a.was_dispatched()).count() == 1 { Outcome::SingleSuccess } else { Outcome::Recovered }
 }
 
 fn outcome_label(o: Outcome) -> (&'static str, Color32) {
@@ -138,12 +147,12 @@ fn outcome_label(o: Outcome) -> (&'static str, Color32) {
 
 fn ordered(tr: &RequestTrace) -> Vec<&AttemptNode> {
     let mut nodes: Vec<_> = tr.attempts.iter().collect();
-    nodes.sort_by_key(|a| (a.created_at, a.attempt_index));
+    nodes.sort_by_key(|a| (a.created_at, !a.was_dispatched(), a.attempt_index.unsigned_abs()));
     nodes
 }
 
 fn observed_fallback(tr: &RequestTrace) -> bool {
-    tr.attempts.iter().any(|a| a.fallback == Some(true))
+    tr.attempts.iter().any(|a| a.was_dispatched() && a.fallback == Some(true))
 }
 
 fn fmt_time(ts: i64) -> String {
@@ -347,7 +356,7 @@ fn request_table(ui: &mut Ui, rows: &[&RequestTrace], selected: &mut Option<Stri
                     ui.add(egui::Label::new(RichText::new(model).small().color(theme::TEXT_MUTED)).truncate()).on_hover_text(model);
                 });
             });
-            row.col(|ui| { ui.label(tr.attempts.len().to_string()); });
+            row.col(|ui| { ui.label(tr.attempts.iter().filter(|a| a.was_dispatched()).count().to_string()); });
             row.col(|ui| {
                 let (label, color) = outcome_label(outcome(tr));
                 ui.vertical(|ui| {
@@ -403,12 +412,12 @@ fn detail(ui: &mut Ui, tr: &RequestTrace, diag_loading: bool) -> TraceAction {
         for (index, n) in nodes.iter().enumerate() {
             if index > 0 { widgets::divider(ui); }
             ui.push_id(index, |ui| {
-                let c = if n.success { theme::GREEN } else { theme::RED };
+                let c = if !n.was_dispatched() { theme::TEXT_MUTED } else if n.success { theme::GREEN } else { theme::RED };
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(format!("#{} · {}", n.attempt_index, fmt_time(n.created_at))).monospace().color(theme::TEXT_MUTED));
-                    ui.label(RichText::new(if n.success { i18n::t("成功") } else { i18n::t("失败") }).strong().color(c));
-                    if n.fallback == Some(true) { ui.label(RichText::new(i18n::t("兜底")).color(theme::AMBER)); }
-                    if n.fallback.is_none() { widgets::muted(ui, i18n::t("兜底状态未知")); }
+                    ui.label(RichText::new(if n.was_dispatched() { format!("#{} · {}", n.attempt_index, fmt_time(n.created_at)) } else { format!("— · {}", fmt_time(n.created_at)) }).monospace().color(theme::TEXT_MUTED));
+                    ui.label(RichText::new(if !n.was_dispatched() { i18n::t("未派发") } else if n.success { i18n::t("成功") } else { i18n::t("失败") }).strong().color(c));
+                    if n.was_dispatched() && n.fallback == Some(true) { ui.label(RichText::new(i18n::t("兜底")).color(theme::AMBER)); }
+                    if n.was_dispatched() && n.fallback.is_none() { widgets::muted(ui, i18n::t("兜底状态未知")); }
                     if let Some(code) = n.http_status { ui.label(format!("HTTP {code}")); }
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -436,6 +445,7 @@ struct TrafficCount { success: usize, failed: usize, fallback: usize, fallback_u
 impl TrafficCount {
     fn total(&self) -> usize { self.success + self.failed }
     fn add(&mut self, n: &AttemptNode) {
+        if !n.was_dispatched() { return; }
         if n.success { self.success += 1; } else { self.failed += 1; }
         match n.fallback {
             Some(true) => self.fallback += 1,
@@ -598,6 +608,44 @@ fn draw_diagnostics(ui: &mut egui::Ui, st: &mut TraceState) {
             let Some(v) = &st.diag else { return };
             ui.add_space(4.0);
 
+            if let Some(error) = v.get("auto_error").and_then(|x| x.as_str()) {
+                ui.colored_label(theme::RED, error);
+                return;
+            }
+            if let Some(auto) = v.get("auto_diagnostics") {
+                ui.label(RichText::new("Auto · 当前示例请求的候选评分").strong());
+                widgets::muted(ui, "仅用于诊断，不是历史实际选路；使用合成短请求，轮询顺序可能不同。");
+                if let Some(candidates) = auto.get("candidates").and_then(|x| x.as_array()) {
+                    if candidates.is_empty() { widgets::muted(ui, "当前无符合条件的候选"); }
+                    for (i, c) in candidates.iter().take(50).enumerate() {
+                        let provider = c["provider"].as_str().unwrap_or("—");
+                        let model = c["model"].as_str().unwrap_or("—");
+                        let score = c["score"].as_i64().map(|n| n.to_string()).unwrap_or_else(|| "—".into());
+                        let remaining = diagnostic_headroom(c);
+                        let number = |key: &str, suffix: &str| c[key].as_u64()
+                            .map(|n| format!("{n}{suffix}")).unwrap_or_else(|| "未知".into());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(format!("{}. {provider} / {model}", i+1)).strong());
+                            ui.label(format!("评分 {score}"));
+                        });
+                        widgets::muted(ui, &format!("已知额度余量 {remaining} · 请求容量 {} · 重置 {}",
+                            number("known_request_slots"," 次"), number("daily_reset_in_secs"," 秒")));
+                        widgets::muted(ui, &format!("预计完成 {} · 首段可用 {} · 近期有效样本 {}",
+                            number("estimated_completion_ms"," ms"), number("estimated_first_usable_ms"," ms"),
+                            c["recent_effective_samples"].as_f64().map(|n|format!("{n:.1}")).unwrap_or_else(||"未知".into())));
+                        if let Some(b) = c.get("breakdown") {
+                            let parts: Vec<String> = [("capability_match","能力"),("reliability","可靠"),("task_fit","适配"),
+                                ("performance","性能"),("quota","额度"),("provider_priority","渠道"),("cost","成本"),("penalty","惩罚")]
+                                .into_iter().filter_map(|(k,label)| b[k].as_i64().map(|n|format!("{label} {n}"))).collect();
+                            widgets::muted(ui, &parts.join(" · "));
+                        }
+                        widgets::divider(ui);
+                    }
+                    if candidates.len() > 50 { widgets::muted(ui, "仅显示前50个候选"); }
+                }
+                return;
+            }
+
             // ① 解析形态
             let res = v.get("resolution");
             let ok = res.and_then(|r| r.get("ok")).and_then(|x| x.as_bool()).unwrap_or(false);
@@ -693,4 +741,32 @@ fn str_list(v: &serde_json::Value, key: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn diagnostic_headroom(c: &serde_json::Value) -> String {
+    // Old gateways and unknown values must not render the neutral fallback
+    // number as verified remaining quota.
+    if c["quota_headroom_known"].as_bool() != Some(true) { return "未知".into(); }
+    c["quota_headroom"].as_u64().map(|n| format!("{n}%")).unwrap_or_else(|| "未知".into())
+}
+
+#[cfg(test)]
+mod kernel_diagnostics_tests {
+    use super::*;
+    #[test]
+    fn unknown_quota_is_not_displayed_as_fifty_percent() {
+        assert_eq!(diagnostic_headroom(&serde_json::json!({"quota_headroom":50})), "未知");
+        assert_eq!(diagnostic_headroom(&serde_json::json!({"quota_headroom":50,"quota_headroom_known":false})), "未知");
+        assert_eq!(diagnostic_headroom(&serde_json::json!({"quota_headroom":50,"quota_headroom_known":true})), "50%");
+    }
+    #[test]
+    fn skipped_candidates_are_not_failed_upstream_attempts() {
+        let skip = AttemptNode { attempt_index:-1, dispatched:Some(false), fallback:Some(true),
+            error_category:Some("no_available_key".into()), ..Default::default() };
+        let tr = RequestTrace { success:true, attempts:vec![skip, AttemptNode {
+            success:true, dispatched:Some(true), fallback:Some(false), ..Default::default() }], ..Default::default() };
+        assert_eq!(outcome(&tr), Outcome::SingleSuccess);
+        assert!(!observed_fallback(&tr));
+        assert_eq!(aggregate(&[tr]).values().map(|(n,_)|n.total()).sum::<usize>(),1);
+    }
 }

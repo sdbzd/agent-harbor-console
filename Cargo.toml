@@ -1,0 +1,25 @@
+[package]
+name = "fag-console"
+version = "0.1.0"
+edition = "2021"
+description = "Agent Harbor desktop management console (Rust / egui)"
+license = "MIT"
+
+[dependencies]
+# glow backend: lighter + faster to compile than wgpu on Windows; no accessibility stack needed for a local console
+eframe = { version = "0.34", default-features = false, features = ["default_fonts", "glow"] }
+egui = "0.34"
+# local gateway is plain http on 127.0.0.1 — no TLS feature needed
+ureq = { version = "2", default-features = false, features = ["json"] }
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+# 直读 config.yaml / keys.yaml 的只用解析（写盘是定点行替换，不靠序列化）
+serde_yaml = "0.9"
+chrono = "0.4"
+egui_extras = "0.34"
+egui-phosphor = "0.12"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true

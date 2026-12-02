@@ -1,0 +1,508 @@
+//! 分析：用量、任务分布、模型失败、元数据统计
+//! 数据源：/admin/metadata/usage/*、/admin/metadata/tasks、/admin/metadata、/admin/status
+
+use crate::kernel::i18n;
+use crate::gateway::{AnalyticsView, Snapshot, TaskView, UsageView};
+use crate::theme::*;
+use crate::widgets::*;
+use egui::{Align, Frame, Label, Layout, Margin, RichText, Ui, Vec2};
+use egui_extras::Column;
+
+#[derive(Default)]
+pub struct AnalyticsUi {
+    pub tab: usize, // 0 用量 1 任务分布 2 模型失败 3 元数据统计
+    pub search: String,
+}
+
+pub fn show(
+    ui: &mut Ui,
+    snap: &Snapshot,
+    analytics: Option<&AnalyticsView>,
+    tasks: Option<&Vec<TaskView>>,
+    usage: Option<&UsageView>,
+    loading: bool,
+    aui: &mut AnalyticsUi,
+) -> bool {
+    let mut refresh = false;
+    Frame::new()
+        .inner_margin(Margin {
+            left: 28,
+            right: 28,
+            top: 14,
+            bottom: 20,
+            ..Default::default()
+        })
+        .show(ui, |ui| {
+            page_header(
+                ui,
+                i18n::t("分析"),
+                i18n::t("用量、任务分布、模型失败与元数据统计"),
+                |ui| {
+                    if primary_button(ui, i18n::t("刷新")).clicked() {
+                        refresh = true;
+                    }
+                    if loading {
+                        ui.label(RichText::new(i18n::t("加载中…")).small().color(TEXT_MUTED));
+                    }
+                },
+            );
+            ui.add_space(10.0);
+            aui.tab = segmented(ui, &[i18n::t("用量"), i18n::t("任务分布"), i18n::t("模型失败"), i18n::t("元数据统计")], aui.tab);
+            ui.add_space(10.0);
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(
+                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                )
+                .show(ui, |ui| match aui.tab {
+                    0 => tab_usage(ui, usage),
+                    1 => tab_tasks(ui, tasks, aui),
+                    2 => tab_models(ui, analytics),
+                    _ => tab_meta(ui, snap, analytics),
+                });
+        });
+    refresh
+}
+
+// ── 用量 ─────────────────────────────────────────────────────────────
+
+fn tab_usage(ui: &mut Ui, usage: Option<&UsageView>) {
+    // 【准确显示 · 勿回退】这四张卡必须同源。
+    // 旧实现用 `snap.total_requests` / `snap.total_errors`（网关进程内 `AtomicU64`，
+    // 重启归零）配「累计 token」（`model_usage` 的**全生命周期**，365 天），
+    // 于是「累计请求 29 次」和「累计 token 349,000」并排出现 —— 用户一眼就该看出不可能。
+    // 现在四张全部取 `model_usage` 全生命周期（`life`），口径一致。
+    let life = usage.map(|u| &u.life);
+    let total = life.map(|l| l.requests).unwrap_or(0);
+    let errors = life.map(|l| l.errors).unwrap_or(0);
+    let rate = life.map(|l| l.success_rate()).unwrap_or(0.0);
+    let life_tokens = usage
+        .map(|u| fmt_num(u.life.tokens()))
+        .unwrap_or_else(|| "—".to_string());
+    ui.columns(4, |c| {
+        let w = c[0].available_width();
+        stat_card(&mut c[0], w, i18n::t("累计请求"), &fmt_num(total), i18n::t("次"), TEXT);
+        stat_card(
+            &mut c[1],
+            w,
+            i18n::t("成功率"),
+            &if total > 0 { format!("{rate:.1}%") } else { "—".to_string() },
+            "",
+            if total == 0 {
+                TEXT_MUTED
+            } else if rate >= 95.0 {
+                GREEN
+            } else if rate >= 60.0 {
+                AMBER
+            } else {
+                RED
+            },
+        );
+        stat_card(
+            &mut c[2],
+            w,
+            i18n::t("累计错误"),
+            &fmt_num(errors),
+            i18n::t("次"),
+            if errors > 0 { RED } else { TEXT_MUTED },
+        );
+        stat_card(&mut c[3], w, i18n::t("累计 token"), &life_tokens, "", TEXT);
+    });
+    ui.add_space(14.0);
+
+    card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        section_title(ui, i18n::t("近 7 天请求"), i18n::t("柱高 = 请求，红 = 错误"));
+        ui.add_space(8.0);
+        let items: Vec<(String, f32, f32)> = usage
+            .map(|u| {
+                u.days
+                    .iter()
+                    .map(|d| {
+                        (
+                            d.date.get(5..).unwrap_or(&d.date).to_string(),
+                            d.requests as f32,
+                            d.errors as f32,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        bar_chart(ui, &items, 200.0, BLUE, RED);
+    });
+    ui.add_space(14.0);
+
+    card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        section_title(ui, i18n::t("每日明细"), i18n::t("请求 / 成功 / 错误 / token"));
+        ui.add_space(8.0);
+        let days = usage.map(|u| u.days.as_slice()).unwrap_or(&[]);
+        if days.is_empty() {
+            muted(ui, i18n::t("暂无用量记录"));
+            return;
+        }
+        let rows: Vec<&_> = days.iter().rev().collect();
+        data_table(ui, "ana_daily", &[Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::remainder()], 420.0)
+            .header(30.0, |mut h| {
+                for t in [i18n::t("日期"), i18n::t("请求"), i18n::t("成功"), i18n::t("错误"), "token"] {
+                    h.col(|ui| {
+                        ui.label(RichText::new(t).size(11.5).color(TEXT_MUTED));
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(30.0, rows.len(), |mut row| {
+                    let d = rows[row.index()];
+                    row.col(|ui| {
+                        ui.label(RichText::new(&d.date).size(12.5));
+                    });
+                    row.col(|ui| muted(ui, &fmt_num(d.requests)));
+                    row.col(|ui| muted(ui, &fmt_num(d.success)));
+                    row.col(|ui| {
+                        ui.label(
+                            RichText::new(fmt_num(d.errors))
+                                .size(11.5)
+                                .color(if d.errors > 0 { RED } else { TEXT_MUTED }),
+                        );
+                    });
+                    row.col(|ui| muted(ui, &fmt_num(d.tokens())));
+                });
+            });
+    });
+    ui.add_space(14.0);
+
+    if let Some(u) = usage {
+        if !u.hours.is_empty() {
+            card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                section_title(ui, i18n::t("近 24 小时"), i18n::t("按小时聚合"));
+                ui.add_space(8.0);
+                let items: Vec<(String, f32, f32)> = u
+                    .hours
+                    .iter()
+                    .map(|h| {
+                        (
+                            h.hour.get(11..).unwrap_or(&h.hour).to_string(),
+                            h.requests as f32,
+                            h.errors as f32,
+                        )
+                    })
+                    .collect();
+                bar_chart(ui, &items, 200.0, BLUE, RED);
+            });
+        }
+    }
+}
+
+// ── 任务分布 ─────────────────────────────────────────────────────────
+
+fn tab_tasks(ui: &mut Ui, tasks: Option<&Vec<TaskView>>, aui: &mut AnalyticsUi) {
+    let all = tasks.map(|v| v.as_slice()).unwrap_or(&[]);
+    let q = aui.search.trim().to_lowercase();
+    let list: Vec<&TaskView> = all
+        .iter()
+        .filter(|t| {
+            q.is_empty()
+                || t.agent.to_lowercase().contains(&q)
+                || t.model_id.to_lowercase().contains(&q)
+                || t.provider.to_lowercase().contains(&q)
+                || t.task_kind.to_lowercase().contains(&q)
+        })
+        .collect();
+
+    let req: u64 = all.iter().map(|t| t.request_count).sum();
+    let err: u64 = all.iter().map(|t| t.error_count).sum();
+    let tok: u64 = all
+        .iter()
+        .map(|t| t.prompt_tokens + t.completion_tokens)
+        .sum();
+    // 等宽卡片用 `ui.columns`：列宽由 egui 算（含间距），不手写算式，也不留行尾多余间距。
+    ui.columns(4, |c| {
+        let w = c[0].available_width();
+        stat_card(&mut c[0], w, i18n::t("任务记录"), &all.len().to_string(), i18n::t("条"), TEXT);
+        stat_card(&mut c[1], w, i18n::t("总请求"), &fmt_num(req), i18n::t("次"), TEXT);
+        stat_card(
+            &mut c[2],
+            w,
+            i18n::t("错误"),
+            &fmt_num(err),
+            i18n::t("次"),
+            if err > 0 { RED } else { TEXT_MUTED },
+        );
+        stat_card(&mut c[3], w, "token", &fmt_num(tok), "", TEXT);
+    });
+    ui.add_space(12.0);
+
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [260.0, 26.0],
+            egui::TextEdit::singleline(&mut aui.search).hint_text(i18n::t("筛选 Agent / 模型 / 供应商…")),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            muted(ui, &i18n::tf("{} / {} 条", &[&list.len(), &all.len()]));
+        });
+    });
+    ui.add_space(8.0);
+
+    card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        if list.is_empty() {
+            muted(ui, i18n::t("暂无任务记录（近 7 天）"));
+            return;
+        }
+        data_table(
+            ui,
+            "ana_tasks",
+            &[Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::remainder()],
+            460.0,
+        )
+        .header(30.0, |mut h| {
+            for t in [
+                "Agent",
+                i18n::t("类型"),
+                i18n::t("模型"),
+                i18n::t("供应商"),
+                i18n::t("请求"),
+                i18n::t("错误"),
+                i18n::t("延迟"),
+                "token",
+                i18n::t("最近"),
+            ] {
+                h.col(|ui| {
+                    ui.label(RichText::new(t).size(11.5).color(TEXT_MUTED));
+                });
+            }
+        })
+        .body(|body| {
+            body.rows(30.0, list.len().min(300), |mut row| {
+                let t = list[row.index()];
+                row.col(|ui| {
+                    ui.add(Label::new(RichText::new(&t.agent).size(12.5)).truncate());
+                });
+                row.col(|ui| {
+                    if t.task_kind.is_empty() {
+                        muted(ui, "—");
+                    } else {
+                        badge(ui, &t.task_kind);
+                    }
+                });
+                row.col(|ui| {
+                    ui.add(Label::new(RichText::new(&t.model_id).size(11.5)).truncate());
+                });
+                row.col(|ui| {
+                    ui.add(Label::new(RichText::new(&t.provider).size(11.5)).truncate());
+                });
+                row.col(|ui| muted(ui, &fmt_num(t.request_count)));
+                row.col(|ui| {
+                    ui.label(
+                        RichText::new(fmt_num(t.error_count))
+                            .size(11.5)
+                            .color(if t.error_count > 0 { RED } else { TEXT_MUTED }),
+                    );
+                });
+                row.col(|ui| muted(ui, &fmt_latency(Some(t.avg_latency_ms))));
+                row.col(|ui| muted(ui, &fmt_num(t.prompt_tokens + t.completion_tokens)));
+                row.col(|ui| muted(ui, &ago(t.last_used_at)));
+            });
+        });
+    });
+}
+
+// ── 模型失败 ─────────────────────────────────────────────────────────
+
+fn tab_models(ui: &mut Ui, analytics: Option<&AnalyticsView>) {
+    let err_total = analytics
+        .map(|a| fmt_num(a.error_total))
+        .unwrap_or_else(|| "—".to_string());
+    let failing = analytics
+        .map(|a| a.top_failing.len().to_string())
+        .unwrap_or_else(|| "—".to_string());
+    let cats = analytics
+        .map(|a| a.error_categories.len().to_string())
+        .unwrap_or_else(|| "—".to_string());
+    let learned = analytics
+        .map(|a| fmt_num(a.learned_rate_limits))
+        .unwrap_or_else(|| "—".to_string());
+    ui.columns(4, |c| {
+        let w = c[0].available_width();
+        stat_card(&mut c[0], w, i18n::t("错误总数"), &err_total, i18n::t("次"), RED);
+        stat_card(&mut c[1], w, i18n::t("失败模型"), &failing, i18n::t("个"), AMBER);
+        stat_card(&mut c[2], w, i18n::t("错误分类"), &cats, i18n::t("类"), TEXT);
+        stat_card(&mut c[3], w, i18n::t("学习到限流"), &learned, i18n::t("条"), TEXT);
+    });
+    ui.add_space(14.0);
+
+    ui.horizontal_top(|ui| {
+        let left_w = (ui.available_width() * 0.55).max(300.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(left_w, 300.0),
+            Layout::top_down(Align::Min),
+            |ui| {
+                card(ui, |ui| {
+                    ui.set_width(left_w - 30.0);
+                    section_title(ui, i18n::t("错误分类"), i18n::t("按上游返回归类"));
+                    ui.add_space(8.0);
+                    match analytics {
+                        Some(a) if !a.error_categories.is_empty() => {
+                            let max = a
+                                .error_categories
+                                .iter()
+                                .map(|(_, n)| *n)
+                                .max()
+                                .unwrap_or(0) as f32;
+                            for (k, n) in &a.error_categories {
+                                hbar(ui, k, *n as f32, max, RED);
+                            }
+                        }
+                        _ => muted(ui, i18n::t("暂无错误记录")),
+                    }
+                });
+            },
+        );
+        ui.add_space(12.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 300.0),
+            Layout::top_down(Align::Min),
+            |ui| {
+                card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    section_title(ui, i18n::t("失败模型排行"), i18n::t("按错误次数排序"));
+                    ui.add_space(8.0);
+                    match analytics {
+                        Some(a) if !a.top_failing.is_empty() => {
+                            let max =
+                                a.top_failing.iter().map(|(_, n)| *n).max().unwrap_or(0) as f32;
+                            for (m, n) in a.top_failing.iter().take(12) {
+                                hbar(ui, &short(m, 22), *n as f32, max, AMBER);
+                            }
+                        }
+                        _ => muted(ui, i18n::t("暂无失败记录")),
+                    }
+                });
+            },
+        );
+    });
+    ui.add_space(14.0);
+
+    card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        section_title(ui, i18n::t("失败模型明细"), i18n::t("按错误次数降序"));
+        ui.add_space(8.0);
+        let rows = analytics.map(|a| a.top_failing.as_slice()).unwrap_or(&[]);
+        if rows.is_empty() {
+            muted(ui, i18n::t("暂无失败记录"));
+            return;
+        }
+        data_table(ui, "ana_fail", &[Column::auto(), Column::remainder()], 300.0)
+            .header(28.0, |mut h| {
+                for t in [i18n::t("模型"), i18n::t("错误次数")] {
+                    h.col(|ui| {
+                        ui.label(RichText::new(t).size(11.5).color(TEXT_MUTED));
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(28.0, rows.len().min(30), |mut row| {
+                    let (m, n) = &rows[row.index()];
+                    row.col(|ui| {
+                        ui.add(Label::new(RichText::new(m.as_str()).size(12.0)).truncate());
+                    });
+                    row.col(|ui| {
+                        ui.label(RichText::new(fmt_num(*n)).size(11.5).color(RED));
+                    });
+                });
+            });
+    });
+}
+
+// ── 元数据统计 ───────────────────────────────────────────────────────
+
+fn tab_meta(ui: &mut Ui, snap: &Snapshot, analytics: Option<&AnalyticsView>) {
+    let models = analytics
+        .map(|a| fmt_num(a.total_models))
+        .unwrap_or_else(|| fmt_num(snap.model_total()));
+    let usage_rec = analytics
+        .map(|a| fmt_num(a.usage_records))
+        .unwrap_or_else(|| "—".to_string());
+    let sources = analytics
+        .map(|a| a.synced_sources.to_string())
+        .unwrap_or_else(|| "—".to_string());
+    let learned = analytics
+        .map(|a| fmt_num(a.learned_rate_limits))
+        .unwrap_or_else(|| "—".to_string());
+    ui.columns(4, |c| {
+        let w = c[0].available_width();
+        stat_card(&mut c[0], w, i18n::t("模型总数"), &models, i18n::t("个"), TEXT);
+        stat_card(&mut c[1], w, i18n::t("用量记录"), &usage_rec, i18n::t("条"), TEXT);
+        stat_card(&mut c[2], w, i18n::t("同步源"), &sources, i18n::t("个"), TEXT);
+        stat_card(&mut c[3], w, i18n::t("学习到限流"), &learned, i18n::t("条"), TEXT);
+    });
+    ui.add_space(14.0);
+
+    ui.horizontal(|ui| {
+        let cw = (ui.available_width() - 12.0) / 2.0;
+        card(ui, |ui| {
+            ui.set_width(cw - 30.0);
+            section_title(ui, i18n::t("元数据覆盖"), i18n::t("模型能力与价格已知比例"));
+            ui.add_space(8.0);
+            match analytics {
+                Some(a) => {
+                    let total = a.total_models.max(1);
+                    let pct = |n: u64| n as f64 / total as f64 * 100.0;
+                    hbar(
+                        ui,
+                        i18n::t("上下文窗口"),
+                        pct(a.with_context_window) as f32,
+                        100.0,
+                        BLUE,
+                    );
+                    hbar(ui, i18n::t("有价格"), pct(a.with_pricing) as f32, 100.0, GREEN);
+                    hbar(ui, i18n::t("支持视觉"), pct(a.with_vision) as f32, 100.0, AMBER);
+                    ui.add_space(8.0);
+                    divider(ui);
+                    ui.add_space(6.0);
+                    kv(
+                        ui,
+                        i18n::t("上下文窗口"),
+                        &format!(
+                            "{} / {}",
+                            fmt_num(a.with_context_window),
+                            fmt_num(a.total_models)
+                        ),
+                    );
+                    kv(
+                        ui,
+                        i18n::t("有价格"),
+                        &format!("{} / {}", fmt_num(a.with_pricing), fmt_num(a.total_models)),
+                    );
+                    kv(
+                        ui,
+                        i18n::t("支持视觉"),
+                        &format!("{} / {}", fmt_num(a.with_vision), fmt_num(a.total_models)),
+                    );
+                }
+                None => muted(ui, i18n::t("正在读取…")),
+            }
+        });
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            ui.set_width(cw - 30.0);
+            section_title(ui, i18n::t("网关状态"), i18n::t("运行期累计"));
+            ui.add_space(8.0);
+            kv(ui, i18n::t("版本"), &snap.version);
+            kv(ui, i18n::t("运行时长"), &fmt_uptime(snap.uptime_seconds));
+            kv(
+                ui,
+                i18n::t("供应商"),
+                &i18n::tf("{} 个（{} 健康）", &[&snap.providers.len(), &snap.healthy_count()]),
+            );
+            kv(
+                ui,
+                i18n::t("密钥"),
+                &i18n::tf("{} / {} 可用", &[&snap.key_available(), &snap.key_total()]),
+            );
+            kv(ui, i18n::t("总请求"), &fmt_num(snap.total_requests));
+            kv(ui, i18n::t("总错误"), &fmt_num(snap.total_errors));
+        });
+    });
+}

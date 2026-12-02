@@ -1,0 +1,431 @@
+//! 日志页：控制台唯一的增量视图。
+//!
+//! 数据源是网关 `GET /admin/logs`（进程内 `tracing` 环形缓冲，真实事件），
+//! 按 `nextId` 游标增量拉取 —— 不是全量重取，也不是 mock 数据。
+//!
+//! 交互约定（对齐 freellmapi 的 `LogsPage`）：
+//! - 最新在上，不需要自动滚到底；
+//! - 级别 pill 带环形缓冲内的总量（不受筛选影响），与 freellmapi 的 `counts` 一致；
+//! - 点行展开该条的结构化字段（`provider` / `model` / `event` / `request_id` …）。
+
+use crate::kernel::i18n;
+use std::time::Instant;
+
+use egui::{Color32, RichText, Sense};
+use egui_extras::Column;
+
+use crate::gateway::{LogEntryView, LogQuery, LogsView, LOG_LEVELS};
+use crate::theme;
+use crate::widgets;
+
+/// 单次轮询的条数（网关侧再夹到 1000）。
+const POLL_LIMIT: usize = 200;
+/// 本地缓冲上限，与网关环形缓冲同量级。
+const MAX_BUFFER: usize = 2000;
+
+pub struct LogsState {
+    /// 四个级别是否参与筛选（debug / info / warn / error，下标与 `LOG_LEVELS` 对齐）
+    pub active: [bool; 4],
+    pub q: String,
+    pub provider: Option<String>,
+    pub event: Option<String>,
+    pub entries: Vec<LogEntryView>,
+    /// 增量游标：上一轮返回的 `nextId`；0 = 从头取
+    pub next_id: u64,
+    pub counts: [u64; 4],
+    pub capacity: u64,
+    pub paused: bool,
+    /// 展开的那条（id）
+    pub expanded: Option<u64>,
+    pub loading: bool,
+    pub err: Option<String>,
+    pub providers: Vec<String>,
+    pub events: Vec<String>,
+    pub last_poll: Option<Instant>,
+}
+
+impl Default for LogsState {
+    fn default() -> Self {
+        Self {
+            active: [false, true, true, true],
+            q: String::new(),
+            provider: None,
+            event: None,
+            entries: Vec::new(),
+            next_id: 0,
+            counts: [0; 4],
+            capacity: 0,
+            paused: false,
+            expanded: None,
+            loading: false,
+            err: None,
+            providers: Vec::new(),
+            events: Vec::new(),
+            last_poll: None,
+        }
+    }
+}
+
+impl LogsState {
+    /// 当前筛选下的级别列表（空 = 不过滤，网关会按默认三档处理）。
+    pub fn levels(&self) -> Vec<String> {
+        LOG_LEVELS
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.active[*i])
+            .map(|(_, l)| (*l).to_string())
+            .collect()
+    }
+
+    /// 增量查询：带上游标。
+    pub fn query(&self) -> LogQuery {
+        LogQuery {
+            levels: self.levels(),
+            q: self.q.clone(),
+            provider: self.provider.clone().unwrap_or_default(),
+            event: self.event.clone().unwrap_or_default(),
+            since_id: self.next_id,
+            limit: POLL_LIMIT,
+        }
+    }
+
+    /// 筛选条件变化：清游标与缓冲，下一次从头取。
+    pub fn reset(&mut self) {
+        self.entries.clear();
+        self.next_id = 0;
+        self.expanded = None;
+    }
+
+    /// 落地一轮响应。`next_id` 回退说明网关重启过，旧游标作废，整表重来。
+    pub fn apply(&mut self, v: LogsView) {
+        if self.next_id == 0 || v.next_id < self.next_id {
+            self.entries = v.entries;
+        } else {
+            let last = self.entries.last().map(|e| e.id).unwrap_or(0);
+            for e in v.entries {
+                if e.id > last {
+                    self.entries.push(e);
+                }
+            }
+        }
+        self.next_id = v.next_id;
+        self.counts = v.counts;
+        self.capacity = v.capacity;
+        if self.entries.len() > MAX_BUFFER {
+            let n = self.entries.len() - MAX_BUFFER;
+            self.entries.drain(0..n);
+        }
+        self.loading = false;
+        self.err = None;
+        self.last_poll = Some(Instant::now());
+        self.collect_options();
+    }
+
+    /// 从缓冲里收集 provider / event 候选值，供下拉框使用。
+    fn collect_options(&mut self) {
+        let mut prov: Vec<String> = Vec::new();
+        let mut ev: Vec<String> = Vec::new();
+        for e in &self.entries {
+            if let Some(v) = e.fields.get("provider").and_then(|v| v.as_str()) {
+                if !prov.iter().any(|x| x == v) {
+                    prov.push(v.to_string());
+                }
+            }
+            if let Some(v) = e.fields.get("event").and_then(|v| v.as_str()) {
+                if !ev.iter().any(|x| x == v) {
+                    ev.push(v.to_string());
+                }
+            }
+        }
+        prov.sort();
+        ev.sort();
+        self.providers = prov;
+        self.events = ev;
+    }
+}
+
+pub enum LogsAction {
+    None,
+    /// 立即拉一轮（不重置游标）
+    Poll,
+    /// 条件变了：清空游标后从头拉
+    Reset,
+}
+
+fn level_color(level: &str) -> Color32 {
+    match level {
+        "error" => theme::RED,
+        "warn" => theme::AMBER,
+        "debug" => theme::GRAY,
+        _ => theme::BLUE,
+    }
+}
+
+fn level_bg(level: &str) -> Color32 {
+    match level {
+        "error" => Color32::from_rgb(0xFE, 0xE2, 0xE2),
+        "warn" => Color32::from_rgb(0xFE, 0xF3, 0xC7),
+        "debug" => Color32::from_rgb(0xF1, 0xF1, 0xF1),
+        _ => Color32::from_rgb(0xDB, 0xEA, 0xFE),
+    }
+}
+
+fn level_label(level: &str) -> &'static str {
+    match level {
+        "debug" => i18n::t("调试"),
+        "warn" => i18n::t("警告"),
+        "error" => i18n::t("错误"),
+        _ => i18n::t("信息"),
+    }
+}
+
+fn fmt_ts(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|d| {
+            d.with_timezone(&chrono::Local)
+                .format("%H:%M:%S%.3f")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+fn fmt_day(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|d| {
+            d.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+fn small_button(ui: &mut egui::Ui, label: &str, fill: Color32) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).small().color(if fill == theme::SECONDARY {
+            theme::TEXT
+        } else {
+            Color32::WHITE
+        }))
+        .fill(fill)
+        .stroke(egui::Stroke::NONE)
+        .corner_radius(egui::CornerRadius::same(6)),
+    )
+}
+
+pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
+    let mut action = LogsAction::None;
+
+    widgets::page_frame().show(ui, |ui| {
+        widgets::page_header(
+            ui,
+            i18n::t("日志"),
+            i18n::t("网关 tracing 事件流 · 环形缓冲最近 2000 条 · 每 2 秒增量拉取"),
+            |ui| {
+                if small_button(ui, i18n::t("暂停"), theme::SECONDARY).clicked() {
+                    state.paused = !state.paused;
+                }
+                if small_button(ui, i18n::t("刷新"), theme::SECONDARY).clicked() {
+                    action = LogsAction::Poll;
+                }
+                if small_button(ui, i18n::t("清空本地"), theme::SECONDARY).clicked() {
+                    state.entries.clear();
+                    state.expanded = None;
+                }
+            },
+        );
+        ui.add_space(10.0);
+
+        // ── 筛选条 ──
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            for (i, level) in LOG_LEVELS.iter().enumerate() {
+                let text = format!("{} {}", level_label(level), widgets::fmt_num(state.counts[i]));
+                if widgets::chip(ui, &text, state.active[i]).clicked() {
+                    state.active[i] = !state.active[i];
+                    changed = true;
+                }
+            }
+            ui.add_space(10.0);
+            let resp = ui.add_sized(
+                [220.0, 26.0],
+                egui::TextEdit::singleline(&mut state.q)
+                    .hint_text(i18n::t("搜索消息…"))
+                    .font(egui::TextStyle::Small),
+            );
+            if resp.changed() {
+                changed = true;
+            }
+            ui.add_space(6.0);
+            if widgets::select_opt(
+                ui,
+                "logs_prov",
+                120.0,
+                &mut state.provider,
+                &state.providers,
+                i18n::t("全部渠道"),
+            ) {
+                changed = true;
+            }
+            if widgets::select_opt(
+                ui,
+                "logs_event",
+                140.0,
+                &mut state.event,
+                &state.events,
+                i18n::t("全部事件"),
+            ) {
+                changed = true;
+            }
+        });
+        if changed {
+            action = LogsAction::Reset;
+        }
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let mut parts = vec![
+                i18n::tf("本地 {} 条", &[&state.entries.len()]),
+                i18n::tf("网关缓冲 {} 条", &[&state.capacity]),
+            ];
+            if state.paused {
+                parts.push(i18n::t("已暂停").to_string());
+            }
+            if state.loading {
+                parts.push(i18n::t("拉取中…").to_string());
+            }
+            if let Some(t) = state.last_poll {
+                parts.push(i18n::tf("{} 秒前", &[&t.elapsed().as_secs()]));
+            }
+            widgets::muted(ui, &parts.join(" · "));
+            if let Some(e) = &state.err {
+                ui.add_space(6.0);
+                widgets::status_text(ui, e, theme::RED);
+            }
+        });
+        ui.add_space(8.0);
+
+        // ── 表格（最新在上）──
+        let rows: Vec<&LogEntryView> = state.entries.iter().rev().collect();
+        if rows.is_empty() {
+            widgets::empty_state(
+                ui,
+                i18n::t("暂无日志"),
+                i18n::t("网关启动后的事件会出现在这里；若刚启动，等下一轮轮询（2 秒）"),
+            );
+            return;
+        }
+
+        let detail_h = if state.expanded.is_some() { 170.0 } else { 0.0 };
+        let table_h = (ui.available_height() - detail_h - 8.0).max(120.0);
+        let mut clicked: Option<u64> = None;
+
+        widgets::data_table(
+            ui,
+            "logs_table",
+            &[
+                Column::initial(96.0).at_least(70.0),
+                Column::initial(64.0).at_least(50.0),
+                Column::initial(140.0).at_least(70.0),
+                Column::initial(96.0).at_least(60.0),
+                Column::remainder().at_least(200.0),
+            ],
+            table_h,
+        )
+        .header(28.0, |mut h| {
+            for t in [i18n::t("时间"), i18n::t("级别"), i18n::t("来源"), i18n::t("渠道"), i18n::t("消息")] {
+                h.col(|ui| {
+                    ui.label(RichText::new(t).size(11.5).color(theme::TEXT_MUTED));
+                });
+            }
+        })
+        .body(|body| {
+            body.rows(28.0, rows.len(), |mut row| {
+                let e = rows[row.index()];
+                row.col(|ui| {
+                    ui.label(
+                        RichText::new(fmt_ts(e.ts_ms))
+                            .size(11.5)
+                            .monospace()
+                            .color(theme::TEXT_MUTED),
+                    );
+                });
+                row.col(|ui| {
+                    widgets::badge_color(
+                        ui,
+                        &e.level.to_uppercase(),
+                        level_bg(&e.level),
+                        level_color(&e.level),
+                    );
+                });
+                row.col(|ui| {
+                    ui.label(
+                        RichText::new(widgets::short(&e.source, 22))
+                            .size(11.5)
+                            .color(theme::TEXT_MUTED),
+                    )
+                    .on_hover_text(&e.source);
+                });
+                row.col(|ui| {
+                    match e.fields.get("provider").and_then(|v| v.as_str()) {
+                        Some(p) => {
+                            ui.label(RichText::new(p).size(11.5).color(theme::TEXT));
+                        }
+                        None => {
+                            ui.label(RichText::new("—").size(11.5).color(theme::TEXT_MUTED));
+                        }
+                    }
+                });
+                row.col(|ui| {
+                    let resp = ui.add(
+                        egui::Label::new(RichText::new(&e.message).size(12.0))
+                            .sense(Sense::click())
+                            .truncate(),
+                    );
+                    if resp.clicked() {
+                        clicked = Some(e.id);
+                    }
+                });
+            });
+        });
+
+        if let Some(id) = clicked {
+            state.expanded = if state.expanded == Some(id) {
+                None
+            } else {
+                Some(id)
+            };
+        }
+
+        if let Some(id) = state.expanded {
+            if let Some(e) = rows.iter().find(|e| e.id == id) {
+                ui.add_space(6.0);
+                widgets::card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    widgets::section_title(
+                        ui,
+                        &format!("#{} · {} · {}", e.id, e.level, fmt_day(e.ts_ms)),
+                        &fmt_ts(e.ts_ms),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&e.message).size(12.5));
+                    ui.add_space(4.0);
+                    widgets::kv(ui, i18n::t("来源"), &e.source);
+                    if !e.fields.is_empty() {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for (k, v) in &e.fields {
+                                let text = match v.as_str() {
+                                    Some(s) => format!("{k} = {s}"),
+                                    None => format!("{k} = {v}"),
+                                };
+                                widgets::chip(ui, &text, false);
+                            }
+                        });
+                    }
+                });
+            }
+        }
+    });
+
+    action
+}

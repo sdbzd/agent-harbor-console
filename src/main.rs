@@ -1,0 +1,1781 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod kernel;
+mod ui;
+
+// 内核层（纯逻辑，零 egui）。用 `pub use` 把旧路径原样保留，
+// 让 UI 文件在 Phase 1 一行都不用改：
+//   crate::gateway / crate::config_io / crate::chat /
+//   crate::gwsrv / crate::preset_store / crate::playground_store
+pub use kernel::chat;
+pub use kernel::config_io;
+pub use kernel::gateway;
+pub use kernel::service as gwsrv;
+pub use kernel::store::playground as playground_store;
+pub use kernel::store::preset as preset_store;
+
+// UI 层（只渲染）。同样保留旧路径，UI 文件一行不改。
+pub use ui::analytics_page;
+pub use ui::dashboard_page;
+pub use ui::dialogs;
+pub use ui::keys_page;
+pub use ui::logs_page;
+pub use ui::metadata_page;
+pub use ui::models_page;
+pub use ui::playground_page;
+pub use ui::reliability_page;
+pub use ui::routes_page;
+pub use ui::settings_page;
+pub use ui::strategy_page;
+pub use ui::theme;
+pub use ui::trace_page;
+pub use ui::widgets;
+
+use crate::kernel::i18n;
+use egui::{Color32, Frame, Margin, RichText, Stroke};
+use gateway::{AnalyticsView, Cmd, ConfigView, Fetcher, ModelView, Snapshot};
+use keys_page::KeysUi;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::{Duration, Instant};
+
+const DEFAULT_URL: &str = "http://127.0.0.1:9000";
+const DEFAULT_POLL: u64 = 3;
+/// 模型页静默重拉周期（秒）。模型可用性会随渠道额度恢复/冷却结束而变，
+/// 只在打开页面时拉一次会一直显示旧状态（例如 openrouter 额度恢复后仍显示「不可用」）。
+///
+/// 关于「provider 的更新周期」：网关的 `available_keys` 是 `/admin/models/available`
+/// 每次请求现算的（`!k.is_rate_limited(now)` 实时判断冷却），所以 `overall_status`
+/// 本身就是实时状态；watcher 的 `interval_seconds`（600s）只负责健康探测。
+/// 这里 30s 重拉远高于 watcher 周期，key 恢复后最多 30s 就会显示出来。
+const MODELS_REFRESH_SECS: u64 = 30;
+
+// ── 页面 ─────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Dashboard,
+    Models,
+    Routes,
+    Keys,
+    Radar,
+    Reliability,
+    Metadata,
+    Analytics,
+    Logs,
+    Playground,
+    Strategy,
+    Trace,
+    Settings,
+}
+
+impl Page {
+    /// 内容来自配置文件（而非网关 API）的页面 —— 离线也能用
+    fn file_backed(self) -> bool {
+        matches!(self, Page::Routes)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Page::Dashboard => i18n::t("仪表盘"),
+            Page::Models => i18n::t("模型"),
+            Page::Routes => i18n::t("路由"),
+            Page::Keys => i18n::t("密钥"),
+            Page::Radar => i18n::t("资源雷达"),
+            Page::Reliability => i18n::t("可靠性"),
+            Page::Metadata => i18n::t("元数据"),
+            Page::Analytics => i18n::t("分析"),
+            Page::Logs => i18n::t("日志"),
+            Page::Playground => i18n::t("试验场"),
+            Page::Strategy => i18n::t("策略"),
+            Page::Trace => i18n::t("请求轨迹"),
+            Page::Settings => i18n::t("设置"),
+        }
+    }
+
+    fn from_arg(s: &str) -> Option<Page> {
+        match s.to_lowercase().as_str() {
+            "dashboard" | "仪表盘" => Some(Page::Dashboard),
+            "models" | "模型" => Some(Page::Models),
+            "routes" | "路由" => Some(Page::Routes),
+            "playground" | "试验场" => Some(Page::Playground),
+            "keys" | "密钥" => Some(Page::Keys),
+            "radar" | "资源雷达" => Some(Page::Radar),
+            "reliability" | "可靠性" => Some(Page::Reliability),
+            "metadata" | "元数据" => Some(Page::Metadata),
+            "analytics" | "分析" => Some(Page::Analytics),
+            "logs" | "日志" => Some(Page::Logs),
+            "trace" | "轨迹" | "请求轨迹" => Some(Page::Trace),
+            "settings" | "设置" => Some(Page::Settings),
+            "strategy" | "策略" => Some(Page::Strategy),
+            _ => None,
+        }
+    }
+}
+
+struct App {
+    page: Page,
+    titled: Option<Page>,
+    snap_rx: Receiver<Snapshot>,
+    cmd_tx: Sender<Cmd>,
+    act_tx: Sender<Result<String, String>>,
+    act_rx: Receiver<Result<String, String>>,
+    copy_tx: Sender<String>,
+    copy_rx: Receiver<String>,
+    export_tx: Sender<Result<String, String>>,
+    export_rx: Receiver<Result<String, String>>,
+    detail_tx: Sender<Result<serde_json::Value, String>>,
+    detail_rx: Receiver<Result<serde_json::Value, String>>,
+    picker_tx: Sender<keys_page::PickerMsg>,
+    picker_rx: Receiver<keys_page::PickerMsg>,
+    models_tx: Sender<Result<Vec<ModelView>, String>>,
+    models_rx: Receiver<Result<Vec<ModelView>, String>>,
+    analytics_tx: Sender<Result<AnalyticsView, String>>,
+    analytics_rx: Receiver<Result<AnalyticsView, String>>,
+    config_tx: Sender<Result<ConfigView, String>>,
+    config_rx: Receiver<Result<ConfigView, String>>,
+    strategy_tx: Sender<Result<gateway::StrategyView, String>>,
+    strategy_rx: Receiver<Result<gateway::StrategyView, String>>,
+    strategy_put_tx: Sender<Result<serde_json::Value, String>>,
+    strategy_put_rx: Receiver<Result<serde_json::Value, String>>,
+    /// ㉖ 兜底规则编辑态(策略页可视化配置)
+    fb: strategy_page::FallbacksState,
+    fb_tx: Sender<Result<Vec<(String, Vec<gateway::FallbackAlias>)>, String>>,
+    fb_rx: Receiver<Result<Vec<(String, Vec<gateway::FallbackAlias>)>, String>>,
+    fb_put_tx: Sender<Result<(), String>>,
+    fb_put_rx: Receiver<Result<(), String>>,
+    /// ㉖ 链路诊断结果
+    diag_tx: Sender<Result<serde_json::Value, String>>,
+    diag_rx: Receiver<Result<serde_json::Value, String>>,
+    strategy: Option<gateway::StrategyView>,
+    strategy_loading: bool,
+    usage_tx: Sender<Result<gateway::UsageView, String>>,
+    usage_rx: Receiver<Result<gateway::UsageView, String>>,
+    usage: Option<gateway::UsageView>,
+    usage_loading: bool,
+    /// RTK 压缩累计统计（GET /admin/keys → rtk_totals）。harbor 0.3.0 起
+    /// 持久化在 rtk_totals 表；旧网关端点 404 → None（仪表盘不画卡）。
+    rtk_tx: Sender<Result<Option<gateway::RtkView>, String>>,
+    rtk_rx: Receiver<Result<Option<gateway::RtkView>, String>>,
+    rtk: Option<gateway::RtkView>,
+    /// 仪表盘统计范围（每年 / 每月 / 7天）。切换后重新拉取 usage。
+    dash_range: gateway::DashboardRange,
+    /// 活跃度热力图档位（年 / 月 / 7日 / 日），与顶部「统计范围」独立。
+    heat_range: gateway::HeatRange,
+    // ── 日志页（增量游标，GET /admin/logs）──
+    logs_tx: Sender<Result<gateway::LogsView, String>>,
+    trace_rx: Receiver<Result<(Vec<trace_page::RequestTrace>, usize), String>>,
+    trace_tx: Sender<Result<(Vec<trace_page::RequestTrace>, usize), String>>,
+    logs_rx: Receiver<Result<gateway::LogsView, String>>,
+    logs: logs_page::LogsState,
+    trace: trace_page::TraceState,
+    snapshot: Option<Snapshot>,
+    models: Option<Vec<ModelView>>,
+    models_loading: bool,
+    models_err: Option<String>,
+    /// 上次发起模型清单拉取的时刻（用于定时静默刷新）
+    models_refreshed_at: Option<Instant>,
+    /// 配置读写目录（`config.yaml` / `keys.yaml` 所在目录）。裸目录启动参数可改它。
+    /// 所有写操作都必须走这里，**不能**用 `ConfigIo::default()` —— 那会绕过
+    /// 「拿副本试点击」的安全阀，把测试点击写进线上配置。
+    io: config_io::ConfigIo,
+    /// 自动路由排除名单（`adaptive_routing.exclude_models` 的**文件真值**）
+    ///
+    /// 【为什么不能用 `self.config` 里的副本】`/admin/config` 返回的是网关**内存**
+    /// 配置（`gateways/src/api/admin/state.rs: state.config.load()`），而网关的配置文件
+    /// watcher 每 10s 才重载一次。写完立刻重拉 `/admin/config` 拿到的是旧值 ——
+    /// 模型页「自动」列的开关会弹回原样，用户看到的就是「点了没反应、点不动」。
+    /// 写下去的是 `config.yaml`，所以读也必须读它；按 mtime 失效，一次点击只读一次。
+    exclude: Vec<String>,
+    exclude_loaded: bool,
+    exclude_mtime: Option<std::time::SystemTime>,
+    /// 读 `config.yaml` 失败的原因（只用于提示，不阻塞开关）
+    exclude_err: Option<String>,
+    /// 启用集（/v1/models 的 data[].id）——模型页开关的唯一事实来源
+    en: Fetcher<Vec<String>>,
+    /// 分析页「任务分布」数据（GET /admin/metadata/tasks?days=7）
+    ///
+    /// 【为什么用 Fetcher】旧实现把 `None` 硬传给 `analytics_page::show`，
+    /// 「任务分布」标签永远显示「暂无任务记录」，而网关其实有 2,000+ 行数据。
+    /// 这是「假空态」，不是没数据。必须真正拉取。
+    tasks: Fetcher<Vec<gateway::TaskView>>,
+    /// 切换模型后置位，待 act 结果回来时重拉启用集
+    en_dirty: bool,
+    analytics: Option<AnalyticsView>,
+    analytics_loading: bool,
+    config: Option<ConfigView>,
+    config_loading: bool,
+    conn_ok: bool,
+    conn_err: Option<String>,
+    /// 后端网关进程：发现 / 启停 / 存活（不依赖 HTTP 已连通）
+    svc: gwsrv::Svc,
+    last_ok_at: Option<Instant>,
+    base_url: String,
+    poll_secs: u64,
+    toast: Option<(String, Color32, Instant)>,
+    radar: ui::radar_page::RadarUi,
+    kui: KeysUi,
+    mui: models_page::ModelsUi,
+    pui: playground_page::PlaygroundUi,
+    aui: analytics_page::AnalyticsUi,
+    sui: settings_page::SettingsUi,
+    // R49 渠道规则库面板：GET 回传通道（Value 形态，与 act_tx 的 toast 分离）
+    rules_tx: std::sync::mpsc::Sender<Result<serde_json::Value, String>>,
+    rules_rx: std::sync::mpsc::Receiver<Result<serde_json::Value, String>>,
+    spui: strategy_page::StrategyUi,
+    // ── 可靠性页（分析 / 熔断 / 部署 / 尝试）──
+    ana: Fetcher<gateway::AnalysisView>,
+    circ: Fetcher<Vec<gateway::CircuitView>>,
+    depl: Fetcher<Vec<gateway::DeploymentView>>,
+    att: Fetcher<Vec<gateway::AttemptView>>,
+    errs: Fetcher<Vec<gateway::ErrRow>>,
+    rui: reliability_page::ReliabilityUi,
+    // ── 路由页（路由 / 路由组 / 热重载）──
+    rt: Fetcher<Vec<gateway::RouteView>>,
+    rtg: Fetcher<Vec<gateway::RouteGroupView>>,
+    hot: Fetcher<Vec<(String, String)>>,
+    rtu: routes_page::RoutesUi,
+    // ── 元数据页（模型元数据 / 同步源 / 家族）──
+    mdm: Fetcher<Vec<gateway::MetaModelView>>,
+    mds: Fetcher<Vec<gateway::SyncView>>,
+    mdf: Fetcher<Vec<gateway::FamilyView>>,
+    mdu: metadata_page::MetaUi,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        theme::install_fonts(&ctx);
+        theme::apply_light(&ctx);
+        // 语言：启动时先读本地设置，后面所有文案都按它渲染。
+        i18n::set_lang(kernel::store::settings::load_lang());
+        // 调试用：--page models|playground|keys|analytics|settings
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let start_page = args
+            .iter()
+            .find_map(|a| Page::from_arg(a))
+            .unwrap_or(Page::Dashboard);
+        // 裸 URL 参数（http(s)://host[:port]）覆盖网关地址；页面参数仍是裸 slug
+        let base_url = args
+            .iter()
+            .find(|a| a.starts_with("http://") || a.starts_with("https://"))
+            .map(|a| a.trim_end_matches('/').to_string())
+            .or_else(|| std::env::var("HARBOR_CONSOLE_URL").ok().filter(|v| !v.trim().is_empty()).map(|v| v.trim_end_matches('/').to_string()))
+            .unwrap_or_else(|| DEFAULT_URL.to_string());
+        // 裸目录参数 = 配置读写指向的那个网关目录。
+        // 这是给「拿副本试点击」留的安全阀：上一轮我拿线上 config 试点击，
+        // 把三个 agent 都写成了 enabled:false，直接造成 agent 路由 404。
+        let cfg_dir = args
+            .iter()
+            .filter(|a| !a.contains("://"))
+            .find(|a| Page::from_arg(a).is_none() && Path::new(a).is_dir())
+            .cloned()
+            .unwrap_or_else(|| config_io::default_config_dir().to_string_lossy().into_owned());
+        // 轮询线程要用同一个地址，否则「改地址 / 传 URL」只影响按需拉取，
+        // 后台仍打默认端口 —— 现象是明明连不上却显示已连接。
+        // 2026-11-13 内核/UI 分离：内核只收一个「重绘闭包」，
+        // 不再直接持有 egui::Context。
+        let repaint = kernel::repaint::repaint_fn(move || ctx.request_repaint());
+        // 轮询间隔：读本地 settings.json（settings 页改过会落盘），没改过用默认 3s。
+        // 2026-12-02 前这里是写死的 DEFAULT_POLL，用户改的间隔重启即丢。
+        let stt = kernel::store::settings::load();
+        let poll0 = stt.poll_secs.unwrap_or(DEFAULT_POLL);
+        let (cmd_tx, snap_rx) = gateway::spawn_poller(repaint, base_url.clone(), poll0);
+        let (act_tx, act_rx) = std::sync::mpsc::channel();
+        let (copy_tx, copy_rx) = std::sync::mpsc::channel();
+        let (export_tx, export_rx) = std::sync::mpsc::channel();
+        let (detail_tx, detail_rx) = std::sync::mpsc::channel();
+        let (picker_tx, picker_rx) = std::sync::mpsc::channel();
+        let (models_tx, models_rx) = std::sync::mpsc::channel();
+        let (analytics_tx, analytics_rx) = std::sync::mpsc::channel();
+        let (config_tx, config_rx) = std::sync::mpsc::channel();
+        let (strategy_tx, strategy_rx) = std::sync::mpsc::channel();
+        let (strategy_put_tx, strategy_put_rx) = std::sync::mpsc::channel();
+        let (fb_tx, fb_rx) = std::sync::mpsc::channel();
+        let (fb_put_tx, fb_put_rx) = std::sync::mpsc::channel();
+        let (diag_tx, diag_rx) = std::sync::mpsc::channel();
+        let (usage_tx, usage_rx) = std::sync::mpsc::channel();
+        let (rtk_tx, rtk_rx) = std::sync::mpsc::channel();
+        let (logs_tx, logs_rx) = std::sync::mpsc::channel();
+        let (trace_tx, trace_rx) = std::sync::mpsc::channel();
+        let (rules_tx, rules_rx) = std::sync::mpsc::channel::<Result<serde_json::Value, String>>();
+        // 配置读写目录：全站唯一一份，路由页与模型页共用。
+        // 启动时用裸目录参数（副本测试）就指向副本，否则指向默认网关目录。
+        let io = config_io::ConfigIo::new(PathBuf::from(&cfg_dir));
+
+
+        Self {
+            page: start_page,
+            titled: None,
+            snap_rx,
+            cmd_tx,
+            act_tx,
+            act_rx,
+            copy_tx,
+            copy_rx,
+            export_tx,
+            export_rx,
+            detail_tx,
+            detail_rx,
+            picker_tx,
+            picker_rx,
+            models_tx,
+            models_rx,
+            analytics_tx,
+            analytics_rx,
+            config_tx,
+            config_rx,
+            strategy_tx,
+            strategy_rx,
+            strategy_put_tx,
+            strategy_put_rx,
+            fb: strategy_page::FallbacksState::default(),
+            fb_tx,
+            fb_rx,
+            fb_put_tx,
+            fb_put_rx,
+            diag_tx,
+            diag_rx,
+            usage_tx,
+            usage_rx,
+            usage: None,
+            usage_loading: false,
+            rtk_tx,
+            rtk_rx,
+            rtk: None,
+            dash_range: gateway::DashboardRange::default(),
+            heat_range: gateway::HeatRange::default(),
+            logs_tx,
+            trace_rx,
+            trace_tx,
+            logs_rx,
+            logs: logs_page::LogsState::default(),
+            trace: trace_page::TraceState::default(),
+            snapshot: None,
+            models: None,
+            models_loading: false,
+            models_err: None,
+            models_refreshed_at: None,
+            io: io.clone(),
+            exclude: Vec::new(),
+            exclude_loaded: false,
+            exclude_mtime: None,
+            exclude_err: None,
+            en: Fetcher::default(),
+            tasks: Fetcher::default(),
+            en_dirty: false,
+            analytics: None,
+            analytics_loading: false,
+            config: None,
+            config_loading: false,
+            strategy: None,
+            strategy_loading: false,
+            conn_ok: false,
+            conn_err: None,
+            svc: {
+                // F4：用户指定过服务目录则以设置为准，否则跟随启动目录推断
+                let mut sv = gwsrv::Svc::new(
+                    crate::kernel::store::settings::load()
+                        .svc_dir
+                        .filter(|d| std::path::Path::new(d).is_dir())
+                        .unwrap_or_else(|| cfg_dir.clone()),
+                );
+                sv.set_target(&base_url);
+                sv
+            },
+            last_ok_at: None,
+            base_url: base_url.clone(),
+            poll_secs: poll0,
+            toast: None,
+            // 密钥页必须用 App 这一份 io（启动目录），否则它按 exe 目录猜，
+            // 和「裸目录参数」/部署目录不一致时就会写错文件。
+            radar: ui::radar_page::RadarUi::default(),
+            kui: KeysUi {
+                open: HashMap::new(),
+                io: io.clone(),
+                list_mode: stt.keys_list_mode.unwrap_or(false),
+                ..Default::default()
+            },
+            mui: models_page::ModelsUi::default(),
+            pui: playground_page::PlaygroundUi::default(),
+            aui: analytics_page::AnalyticsUi::default(),
+            sui: settings_page::SettingsUi { poll: poll0, ..Default::default() },
+            rules_tx,
+            rules_rx,
+            spui: strategy_page::StrategyUi::default(),
+            ana: Fetcher::default(),
+            circ: Fetcher::default(),
+            depl: Fetcher::default(),
+            att: Fetcher::default(),
+            errs: Fetcher::default(),
+            rui: reliability_page::ReliabilityUi::default(),
+            rt: Fetcher::default(),
+            rtg: Fetcher::default(),
+            hot: Fetcher::default(),
+            rtu: {
+                let mut r = routes_page::RoutesUi::default();
+                r.io = io;
+                r
+            },
+            mdm: Fetcher::default(),
+            mds: Fetcher::default(),
+            mdf: Fetcher::default(),
+            mdu: metadata_page::MetaUi::default(),
+        }
+    }
+
+    fn spawn_models(&mut self) {
+        self.models_loading = true;
+        self.models_err = None;
+        self.models_refreshed_at = Some(Instant::now());
+        let tx = self.models_tx.clone();
+        let base = self.base_url.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(gateway::fetch_models(&base));
+        });
+    }
+
+    /// 自动路由排除名单的文件真值（按 mtime 缓存，一次点击只读一次）。
+    ///
+    /// 【不要改回 `self.config.exclude_models`】写下去的是 `config.yaml`，
+    /// 而 `/admin/config` 给的是网关内存态，最多滞后 10s（watcher 重载周期）。
+    /// 用内存态绑开关 → 点完弹回旧值 → 用户报「开关点不动」。
+    fn exclude_file(&mut self) -> Vec<String> {
+        let mtime = std::fs::metadata(self.io.config_path())
+            .ok()
+            .and_then(|m| m.modified().ok());
+        if !self.exclude_loaded || mtime != self.exclude_mtime {
+            match self.io.read_exclude_models() {
+                Ok(v) => self.exclude = v,
+                Err(e) => {
+                    // 读失败不清空已有名单：宁可显示上一次的文件真值，
+                    // 也不要让开关一夜之间全变成「开」。
+                    self.exclude_err = Some(e);
+                }
+            }
+            self.exclude_mtime = mtime;
+            self.exclude_loaded = true;
+        }
+        self.exclude.clone()
+    }
+
+    fn spawn_analytics(&mut self) {
+        self.analytics_loading = true;
+        let tx = self.analytics_tx.clone();
+        let base = self.base_url.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(gateway::fetch_analytics(&base));
+        });
+    }
+
+    fn spawn_config(&mut self) {
+        self.config_loading = true;
+        let tx = self.config_tx.clone();
+        let base = self.base_url.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(gateway::fetch_config(&base));
+        });
+    }
+
+    /// R49：拉取渠道规则库（后台线程，结果落 sui.rules）。
+    fn spawn_rules(&mut self) {
+        self.sui.rules_loading = true;
+        let tx = self.rules_tx.clone();
+        let base = self.base_url.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(gateway::fetch_provider_rules(&base));
+        });
+    }
+
+    fn spawn_strategy(&mut self) {
+        self.strategy_loading = true;
+        let tx = self.strategy_tx.clone();
+        let base = self.base_url.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(gateway::fetch_strategy(&base));
+        });
+    }
+
+    fn spawn_usage(&mut self) {
+        self.usage_loading = true;
+        let tx = self.usage_tx.clone();
+        let base = self.base_url.clone();
+        let range = self.dash_range;
+        let heat = self.heat_range;
+        std::thread::spawn(move || {
+            let _ = tx.send(gateway::fetch_usage(&base, range, heat));
+        });
+    }
+
+    /// 拉取 RTK 压缩累计统计（/admin/keys → rtk_totals）。harbor 0.3.0 起有；
+    /// 旧网关 404/缺字段 → Ok(None)，仪表盘不画卡。
+    fn spawn_rtk(&mut self) {
+        let tx = self.rtk_tx.clone();
+        let base = self.base_url.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(gateway::fetch_rtk(&base));
+        });
+    }
+
+    /// 拉一轮日志。`reset` 为真时先清游标（从头取）。
+    fn spawn_logs(&mut self, reset: bool) {
+        if reset {
+            self.logs.reset();
+        }
+        if self.logs.loading {
+            return;
+        }
+        self.logs.loading = true;
+        let q = self.logs.query();
+        let tx = self.logs_tx.clone();
+        let base = self.base_url.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(gateway::fetch_logs(&base, &q));
+        });
+    }
+
+    fn spawn_traces(&mut self) {
+        if self.trace.loading {
+            return;
+        }
+        self.trace.loading = true;
+        self.trace.last_poll = Some(std::time::Instant::now());
+        let tx = self.trace_tx.clone();
+        let base = self.base_url.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(gateway::fetch_traces(&base, 50));
+        });
+    }
+
+    /// 应用策略调整（PUT /admin/routing/strategy）
+    fn spawn_strategy_put(&mut self, body: serde_json::Value) {
+        let tx = self.strategy_put_tx.clone();
+        let base = self.base_url.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(gateway::put_strategy(&base, body));
+        });
+    }
+
+    /// 诊断链路(㉖):只读重放路由判定
+    fn spawn_diagnostics(&mut self, model: String) {
+        self.trace.diag_loading = true;
+        self.trace.diag_err = None;
+        self.trace.diag = None;
+        let tx = self.diag_tx.clone();
+        let base = self.base_url.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(gateway::fetch_diagnostics(&base, &model));
+        });
+    }
+
+    /// 拉取兜底规则(㉖)
+    fn spawn_fallbacks(&mut self) {
+        if self.fb.loading {
+            return;
+        }
+        self.fb.loading = true;
+        self.fb.err = None;
+        let tx = self.fb_tx.clone();
+        let base = self.base_url.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(gateway::fetch_fallbacks(&base));
+        });
+    }
+
+    /// 保存兜底规则整表(㉖)
+    fn spawn_fallbacks_put(&mut self) {
+        let rows: Vec<(String, Vec<gateway::FallbackAlias>)> = self
+            .fb
+            .rows
+            .iter()
+            .map(|r| (r.trigger.clone(), r.chain.clone()))
+            .collect();
+        let tx = self.fb_put_tx.clone();
+        let base = self.base_url.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(gateway::put_fallbacks(&base, &rows));
+        });
+    }
+
+    /// 换地址后清空所有缓存
+    fn invalidate(&mut self) {
+        self.radar = ui::radar_page::RadarUi::default();
+        self.models = None;
+        self.models_loading = false;
+        self.models_err = None;
+        self.models_refreshed_at = None;
+        self.analytics = None;
+        self.analytics_loading = false;
+        self.config = None;
+        self.config_loading = false;
+        self.strategy = None;
+        self.strategy_loading = false;
+        self.usage = None;
+        self.usage_loading = false;
+        self.logs.reset();
+        self.logs.loading = false;
+        self.logs.err = None;
+        self.logs.counts = [0; 4];
+        self.logs.capacity = 0;
+        self.pui.reset();
+        self.ana.clear();
+        self.circ.clear();
+        self.depl.clear();
+        self.att.clear();
+        self.errs.clear();
+        self.rt.clear();
+        self.rtg.clear();
+        self.hot.clear();
+        self.mdm.clear();
+        self.mds.clear();
+        self.mdf.clear();
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        // 后端服务存活：本地端口探测很便宜，但内部按 1.5s 节流，别每帧连一次
+        self.svc.scan(false);
+        if let Some(m) = self.svc.msg.take() {
+            self.toast = Some((m, theme::AMBER, Instant::now()));
+        }
+
+        // ── 数据落地 ──
+        while let Ok(s) = self.snap_rx.try_recv() {
+            if s.ok {
+                self.snapshot = Some(s);
+                self.conn_ok = true;
+                self.conn_err = None;
+                self.last_ok_at = Some(Instant::now());
+            } else {
+                self.conn_ok = false;
+                self.conn_err = s.error.clone();
+            }
+        }
+        while let Ok(r) = self.strategy_rx.try_recv() {
+            self.strategy_loading = false;
+            match r {
+                Ok(v) => self.strategy = Some(v),
+                Err(e) => self.toast = Some((e, theme::RED, Instant::now())),
+            }
+        }
+        while let Ok(r) = self.strategy_put_rx.try_recv() {
+            match r {
+                Ok(_) => {
+                    self.toast = Some((i18n::t("策略已应用").into(), theme::GREEN, Instant::now()));
+                    self.spawn_strategy();
+                }
+                Err(e) => self.toast = Some((e, theme::RED, Instant::now())),
+            }
+        }
+        while let Ok(r) = self.fb_rx.try_recv() {
+            self.fb.loading = false;
+            self.fb.loaded = true;
+            match r {
+                Ok(rows) => {
+                    self.fb.rows = rows
+                        .into_iter()
+                        .map(|(trigger, chain)| strategy_page::FallbackRow {
+                            trigger,
+                            chain,
+                        })
+                        .collect();
+                    self.fb.err = None;
+                }
+                Err(e) => {
+                    self.fb.loaded = false;
+                    self.fb.err = Some(e);
+                }
+            }
+        }
+        while let Ok(r) = self.fb_put_rx.try_recv() {
+            match r {
+                Ok(()) => {
+                    self.fb.saved = Some(i18n::t("已保存(热生效)").into());
+                    self.toast = Some((i18n::t("兜底规则已保存").into(), theme::GREEN, Instant::now()));
+                    self.spawn_fallbacks();
+                }
+                Err(e) => {
+                    self.fb.saved = None;
+                    self.fb.err = Some(e);
+                    self.toast = Some((i18n::t("兜底规则保存失败").into(), theme::RED, Instant::now()));
+                }
+            }
+        }
+        while let Ok(r) = self.diag_rx.try_recv() {
+            self.trace.diag_loading = false;
+            match r {
+                Ok(v) => {
+                    self.trace.diag = Some(v);
+                    self.trace.diag_err = None;
+                }
+                Err(e) => {
+                    self.trace.diag = None;
+                    self.trace.diag_err = Some(e);
+                }
+            }
+        }
+        while let Ok(r) = self.act_rx.try_recv() {
+            match r {
+                Ok(msg) => {
+                    self.toast = Some((msg, theme::GREEN, Instant::now()));
+                    // 写操作已落地：重拉模型清单与启用集，开关与网关真实状态一致
+                    self.en_dirty = true;
+                }
+                Err(e) => self.toast = Some((e, theme::RED, Instant::now())),
+            }
+        }
+        // R49 规则库拉取结果落地
+        while let Ok(r) = self.rules_rx.try_recv() {
+            match r {
+                Ok(v) => {
+                    self.sui.rules = Some(v);
+                    // 数据刷新后草稿作废（避免编辑残留指向旧值）
+                    self.sui.rules_draft.clear();
+                }
+                Err(e) => self.toast = Some((e, theme::RED, Instant::now())),
+            }
+            self.sui.rules_loading = false;
+        }
+        // 写操作落地后重拉启用集，保证开关与网关真实状态一致
+        if self.en_dirty {
+            self.en_dirty = false;
+            let base = self.base_url.clone();
+            self.en.force(&base, gateway::fetch_enabled_models);
+            self.spawn_models();
+        }
+        while let Ok(full_key) = self.copy_rx.try_recv() {
+            ctx.copy_text(full_key);
+            self.toast = Some((
+                i18n::t("已复制完整密钥到剪贴板").into(),
+                theme::GREEN,
+                Instant::now(),
+            ));
+        }
+        while let Ok(r) = self.export_rx.try_recv() {
+            if let Some(ex) = &mut self.kui.exporting {
+                ex.loading = false;
+                match r {
+                    Ok(s) => ex.raw = serde_json::from_str(&s).ok(),
+                    Err(e) => ex.status = Some((false, e)),
+                }
+            }
+        }
+        while let Ok(r) = self.detail_rx.try_recv() {
+            if let Some(d) = &mut self.kui.detail {
+                d.loading = false;
+                match r {
+                    Ok(v) => d.data = Some(v),
+                    Err(e) => self.toast = Some((e, theme::RED, Instant::now())),
+                }
+            }
+        }
+        while let Ok(m) = self.picker_rx.try_recv() {
+            match m {
+                keys_page::PickerMsg::Rows(r) => {
+                    if let Some(pk) = &mut self.kui.picker {
+                        pk.loading = false;
+                        match r {
+                            Ok(v) => {
+                                let prov = pk.provider.clone();
+                                let mut rows: Vec<keys_page::PickerRow> = v["models"]
+                                    .as_array()
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(|m| {
+                                                let model = m["model"].as_str()?;
+                                                let enabled = m["enabled"].as_bool().unwrap_or(false);
+                                                Some(keys_page::PickerRow {
+                                                    model: model.to_string(),
+                                                    status: m["overall_status"]
+                                                        .as_str()
+                                                        .unwrap_or("unknown")
+                                                        .to_string(),
+                                                    enabled,
+                                                    checked: enabled,
+                                                })
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                rows.sort_by(|a, b| a.model.cmp(&b.model));
+                                pk.note = gateway::picker_note(&v, &prov);
+                                pk.rows = rows;
+                                pk.err = None;
+                            }
+                            Err(e) => pk.err = Some(e),
+                        }
+                    }
+                }
+                keys_page::PickerMsg::Applied(r) => {
+                    match r {
+                        Ok(s) => self.toast = Some((s, theme::GREEN, Instant::now())),
+                        Err(e) => self.toast = Some((e, theme::RED, Instant::now())),
+                    }
+                    // 模型放行状态变了：模型页与启用集合强制重拉
+                    self.models = None;
+                    self.spawn_models();
+                    let base = self.base_url.clone();
+                    self.en.force(&base, gateway::fetch_enabled_models);
+                }
+            }
+        }
+        while let Ok(r) = self.models_rx.try_recv() {
+            self.models_loading = false;
+            match r {
+                Ok(v) => self.models = Some(v),
+                Err(e) => self.models_err = Some(e),
+            }
+        }
+        while let Ok(r) = self.analytics_rx.try_recv() {
+            self.analytics_loading = false;
+            if let Ok(v) = r {
+                self.analytics = Some(v);
+            }
+        }
+        while let Ok(r) = self.config_rx.try_recv() {
+            self.config_loading = false;
+            if let Ok(v) = r {
+                self.config = Some(v);
+            }
+        }
+        while let Ok(r) = self.usage_rx.try_recv() {
+            self.usage_loading = false;
+            if let Ok(v) = r {
+                self.usage = Some(v);
+            }
+        }
+        while let Ok(r) = self.rtk_rx.try_recv() {
+            if let Ok(v) = r {
+                self.rtk = v;
+            }
+        }
+        while let Ok(r) = self.logs_rx.try_recv() {
+            self.logs.loading = false;
+            match r {
+                Ok(v) => self.logs.apply(v),
+                Err(e) => self.logs.err = Some(e),
+            }
+        }
+        while let Ok(r) = self.trace_rx.try_recv() {
+            self.trace.loading = false;
+            match r {
+                Ok((traces, total)) => {
+                    // 首条自动展开:用户直接看到工作流动画,不用先猜哪条可点
+                    if self.trace.expanded.is_none() {
+                        if let Some(first) = traces.first() {
+                            self.trace.expanded = Some(first.request_id.clone());
+                        }
+                    }
+                    self.trace.traces = traces;
+                    self.trace.total = total;
+                    self.trace.err = None;
+                }
+                Err(e) => self.trace.err = Some(e),
+            }
+        }
+
+        // ── Fetcher 数据落地 ──
+        self.radar.data.poll();
+        if self.page == Page::Radar {
+            if !self.radar.attempted { self.radar.refresh(&self.base_url); }
+            if self.radar.data.loading { ctx.request_repaint_after(Duration::from_millis(100)); }
+        }
+        self.ana.poll();
+        self.circ.poll();
+        self.en.poll();
+        self.tasks.poll();
+        self.depl.poll();
+        self.att.poll();
+        self.errs.poll();
+        self.rt.poll();
+        self.rtg.poll();
+        self.hot.poll();
+        self.mdm.poll();
+        self.mds.poll();
+        self.mdf.poll();
+
+        // ── 按需拉取 ──
+        if self.conn_ok {
+            match self.page {
+                Page::Models | Page::Playground
+                    if self.models.is_none() && !self.models_loading =>
+                {
+                    self.spawn_models()
+                }
+                // 模型页定时静默重拉：可用性/错误数会随渠道额度恢复、冷却结束而变，
+                // 只拉一次会让用户一直看到旧状态（openrouter 额度恢复后仍显示i18n::t("不可用")）。
+                Page::Models
+                    if self.models.is_some()
+                        && !self.models_loading
+                        && self.models_refreshed_at.map_or(true, |t| {
+                            t.elapsed() >= Duration::from_secs(MODELS_REFRESH_SECS)
+                        }) =>
+                {
+                    self.spawn_models()
+                }
+                // 模型页要显示评分列，评分快照与模型清单分开拉
+                Page::Models if self.strategy.is_none() && !self.strategy_loading => {
+                    self.spawn_strategy()
+                }
+                // 模型页的启用开关依赖 /v1/models（启用集）
+                Page::Models if self.en.value.is_none() && !self.en.loading => {
+                    let base = self.base_url.clone();
+                    self.en.ensure(&base, gateway::fetch_enabled_models);
+                }
+                // 模型页「自动」列要读 adaptive_routing.exclude_models（与设置页共用同一份 ConfigView）
+                Page::Models if self.config.is_none() && !self.config_loading => {
+                    self.spawn_config()
+                }
+                Page::Analytics if self.analytics.is_none() && !self.analytics_loading => {
+                    self.spawn_analytics()
+                }
+                // 分析页的「用量」与「任务分布」两个标签都要真实数据：
+                // 旧实现只拉 analytics，usage/tasks 传 None，两个标签永远空态。
+                Page::Analytics => {
+                    let base = self.base_url.clone();
+                    self.tasks.ensure(&base, gateway::fetch_tasks);
+                    if self.usage.is_none() && !self.usage_loading {
+                        self.spawn_usage();
+                    }
+                }
+                Page::Settings if self.config.is_none() && !self.config_loading => {
+                    self.spawn_config()
+                }
+                Page::Strategy if self.strategy.is_none() && !self.strategy_loading => {
+                    self.spawn_strategy()
+                }
+                Page::Dashboard if self.usage.is_none() && !self.usage_loading => {
+                    // 首页熔断警示条也要数据：静默拉取（ensure 自带 30s 节流）
+                    let base = self.base_url.clone();
+                    self.circ.ensure(&base, gateway::fetch_circuits);
+                    self.spawn_usage()
+                }
+                Page::Reliability => {
+                    let base = self.base_url.clone();
+                    self.ana.ensure(&base, gateway::fetch_analysis);
+                    self.circ.ensure(&base, gateway::fetch_circuits);
+                    self.depl.ensure(&base, gateway::fetch_deployments);
+                    self.att.ensure(&base, gateway::fetch_attempts);
+                    self.errs.ensure(&base, gateway::fetch_errors);
+                }
+                Page::Routes => {
+                    let base = self.base_url.clone();
+                    self.rt.ensure(&base, gateway::fetch_routes);
+                    self.rtg.ensure(&base, gateway::fetch_groups);
+                    self.hot.ensure(&base, gateway::fetch_hot_reload);
+                    self.circ.ensure(&base, gateway::fetch_circuits);
+                }
+                Page::Metadata => {
+                    let base = self.base_url.clone();
+                    self.mdm.ensure(&base, gateway::fetch_meta_models);
+                    self.mds.ensure(&base, gateway::fetch_sync);
+                    self.mdf.ensure(&base, gateway::fetch_families);
+                }
+                _ => {}
+            }
+        }
+
+        // ── 日志页：每 2 秒增量拉一轮（游标）──
+        if self.page == Page::Logs && self.conn_ok && !self.logs.paused {
+            let due = self
+                .logs
+                .last_poll
+                .map(|t| t.elapsed() >= Duration::from_secs(2))
+                .unwrap_or(true);
+            if due && !self.logs.loading {
+                self.spawn_logs(false);
+            }
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+
+        // ── 请求轨迹页：每 3 秒自动重拉（数据活起来，兜底/新请求自动出现）──
+        if self.page == Page::Trace && self.conn_ok {
+            let due = self
+                .trace
+                .last_poll
+                .map(|t| t.elapsed() >= Duration::from_secs(3))
+                .unwrap_or(true);
+            if due && !self.trace.loading {
+                self.spawn_traces();
+            }
+        }
+
+        // ── 窗口标题随页面 ──
+        if self.titled != Some(self.page) {
+            self.titled = Some(self.page);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                "FAG Console — {}",
+                self.page.label()
+            )));
+        }
+
+        // ── 顶栏 ──
+        egui::Panel::top("navbar")
+            .exact_size(46.0)
+            .frame(
+                Frame::new()
+                    .fill(theme::CARD)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                    .inner_margin(Margin::symmetric(16, 4)),
+            )
+            .show_inside(ui, |ui| {
+                ui.horizontal(|ui| {
+                    theme::dot(ui, theme::PRIMARY, 4.0);
+                    ui.label(RichText::new("FAG Console").size(14.5).strong());
+                    ui.add_space(10.0);
+                    for p in [
+                        Page::Dashboard,
+                        Page::Models,
+                        Page::Routes,
+                        Page::Keys,
+                        Page::Radar,
+                        Page::Reliability,
+                        Page::Metadata,
+                        Page::Analytics,
+                        Page::Logs,
+                        Page::Playground,
+                        Page::Strategy,
+                        Page::Trace,
+                        Page::Settings,
+                    ] {
+                        if nav_item(ui, p.label(), self.page == p) {
+                            self.page = p;
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // 语言切换：按钮上写的是「另一种语言」，点一下立即切换并落盘。
+                        // 只有这一个控制点 —— 不另设「语言设置」页。
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(i18n::lang().label()).small())
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::new(1.0_f32, theme::BORDER)),
+                            )
+                            .on_hover_text(i18n::t("切换语言 / Switch language"))
+                            .clicked()
+                        {
+                            let next = i18n::lang().next();
+                            i18n::set_lang(next);
+                            let _ = kernel::store::settings::save_lang(next);
+                            ui.ctx().request_repaint();
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(i18n::t("刷新")).small())
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE),
+                            )
+                            .clicked()
+                        {
+                            let _ = self.cmd_tx.send(Cmd::Refresh);
+                            match self.page {
+                                Page::Dashboard => self.spawn_usage(),
+                                Page::Radar => self.radar.refresh(&self.base_url),
+                                Page::Models => {
+                                    self.spawn_models();
+                                    let base = self.base_url.clone();
+                                    self.en.force(&base, gateway::fetch_enabled_models);
+                                }
+                                Page::Analytics => self.spawn_analytics(),
+                                Page::Logs => self.spawn_logs(true),
+                                Page::Trace => self.spawn_traces(),
+                                Page::Settings => self.spawn_config(),
+                                Page::Strategy => self.spawn_strategy(),
+                                Page::Reliability => {
+                                    let base = self.base_url.clone();
+                                    self.ana.force(&base, gateway::fetch_analysis);
+                                    self.circ.force(&base, gateway::fetch_circuits);
+                                    self.depl.force(&base, gateway::fetch_deployments);
+                                    self.att.force(&base, gateway::fetch_attempts);
+                                    self.errs.force(&base, gateway::fetch_errors);
+                                }
+                                Page::Routes => {
+                                    let base = self.base_url.clone();
+                                    self.rt.force(&base, gateway::fetch_routes);
+                                    self.rtg.force(&base, gateway::fetch_groups);
+                                    self.hot.force(&base, gateway::fetch_hot_reload);
+                                    self.circ.force(&base, gateway::fetch_circuits);
+                                }
+                                Page::Metadata => {
+                                    let base = self.base_url.clone();
+                                    self.mdm.force(&base, gateway::fetch_meta_models);
+                                    self.mds.force(&base, gateway::fetch_sync);
+                                    self.mdf.force(&base, gateway::fetch_families);
+                                }
+                                _ => {}
+                            }
+                        }
+                        if self.conn_ok {
+                            theme::dot(ui, theme::GREEN, 4.0);
+                            let ver = self
+                                .snapshot
+                                .as_ref()
+                                .map(|s| s.version.as_str())
+                                .unwrap_or("?");
+                            ui.label(
+                                RichText::new(i18n::tf(
+                                    i18n::t("已连接 v{} · 每 {}s"),
+                                    &[&ver, &self.poll_secs],
+                                ))
+                                .small()
+                                .color(theme::TEXT_MUTED),
+                            );
+                        } else {
+                            theme::dot(ui, theme::RED, 4.0);
+                            ui.label(RichText::new(i18n::t("未连接")).small().color(theme::RED));
+                        }
+                    });
+                });
+            });
+
+        // ── 状态栏（底部）──
+        // 类似 Windows 窗口状态栏：左侧连接状态，中间操作提示，右侧页面 / 版本 / 轮询间隔。
+        egui::Panel::bottom("statusbar")
+            .exact_size(26.0)
+            .frame(
+                Frame::new()
+                    .fill(theme::CARD)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                    .inner_margin(Margin::symmetric(16, 4)),
+            )
+            .show_inside(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // 左：连接状态 + 网关地址
+                    if self.conn_ok {
+                        theme::dot(ui, theme::GREEN, 3.5);
+                        ui.label(
+                            RichText::new(i18n::t("已连接"))
+                                .size(11.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    } else {
+                        theme::dot(ui, theme::RED, 3.5);
+                        ui.label(RichText::new(i18n::t("未连接")).size(11.0).color(theme::RED));
+                    }
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(&self.base_url)
+                            .size(11.0)
+                            .monospace()
+                            .color(theme::TEXT_MUTED),
+                    );
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("│").size(11.0).color(theme::BORDER));
+
+                    // 右：页面 · 版本 · 轮询间隔
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(i18n::tf("{} · v{} · 每 {}s", &[&self.page.label(), &self.snapshot
+                                    .as_ref()
+                                    .map(|s| s.version.as_str())
+                                    .unwrap_or("?"), &self.poll_secs]))
+                            .size(11.0)
+                            .color(theme::TEXT_MUTED),
+                        );
+                        ui.add_space(10.0);
+                        // 中：操作状态 / 提示（上一次操作的结果，常驻）
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            match &self.toast {
+                                Some((msg, color, _)) => {
+                                    theme::dot(ui, *color, 3.5);
+                                    ui.add(
+                                        egui::Label::new(RichText::new(msg).size(11.0).color(*color))
+                                            .truncate(),
+                                    );
+                                }
+                                None => {
+                                    ui.label(
+                                        RichText::new(i18n::t("就绪"))
+                                            .size(11.0)
+                                            .color(theme::TEXT_MUTED),
+                                    );
+                                }
+                            }
+                        });
+                    });
+                });
+            });
+
+        // ── 主区 ──
+        // 路由页读写的是 config.yaml / keys.yaml，网关没起来也能显示并正常工作，
+        // 所以不能被连接屏挡住；其余页面是纯 API 数据面，没连上就先给连接屏。
+        if self.snapshot.is_none() && !self.page.file_backed() && self.page != Page::Radar {
+            let sa = connection_screen(ui, &self.base_url, self.conn_err.as_deref(), &mut self.svc);
+            self.apply_svc(sa);
+            self.svc.scan(true);
+            return;
+        }
+        if !self.conn_ok {
+            let age = self.last_ok_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+            keys_page::offline_banner(ui, self.conn_err.as_deref().unwrap_or(i18n::t("未知错误")), age);
+        }
+        let snap: Snapshot = self.snapshot.clone().unwrap_or_default();
+
+        match self.page {
+            Page::Radar => {
+                if ui::radar_page::show(ui, &mut self.radar) { self.radar.refresh(&self.base_url); }
+            }
+            Page::Dashboard => {
+                // RTK 统计只在进页第一次拉（计数累计慢变，随快照轮询刷新足够）
+                if self.rtk.is_none() {
+                    self.spawn_rtk();
+                }
+                let refresh = dashboard_page::show(
+                    ui,
+                    &snap,
+                    self.usage.as_ref(),
+                    self.usage_loading,
+                    self.conn_err.as_deref(),
+                    self.circ.value.as_ref(),
+                    &mut self.dash_range,
+                    &mut self.heat_range,
+                    self.rtk.as_ref(),
+                );
+                if refresh {
+                    self.spawn_usage();
+                    self.spawn_rtk();
+                }
+            }
+            Page::Keys => {
+                keys_page::show(
+                    ui,
+                    &snap,
+                    &self.base_url.clone(),
+                    &self.cmd_tx.clone(),
+                    &self.act_tx.clone(),
+                    &self.export_tx.clone(),
+                    &self.copy_tx.clone(),
+                    &self.detail_tx.clone(),
+                    &self.picker_tx.clone(),
+                    &mut self.kui,
+                );
+            }
+            Page::Models => {
+                let models = self.models.clone().unwrap_or_default();
+                let enabled = self.en.value.clone().unwrap_or_default();
+                // 自动路由排除名单取**文件真值**（config.yaml），不是 /admin/config。
+                // 见 `App::exclude_file` 的注释：/admin/config 是网关内存态，最多滞后 10s。
+                let exclude = self.exclude_file();
+                let cfg_dir = self.io.dir().to_string_lossy().into_owned();
+                let act = models_page::show(
+                    ui,
+                    &models,
+                    &enabled,
+                    &exclude,
+                    self.strategy.as_ref(),
+                    self.models_loading,
+                    self.models_err.as_deref(),
+                    &cfg_dir,
+                    &mut self.mui,
+                );
+                match act {
+                    models_page::ModelsAction::None => {}
+                    models_page::ModelsAction::Refresh => {
+                        self.spawn_models();
+                        let base = self.base_url.clone();
+                        self.en.force(&base, gateway::fetch_enabled_models);
+                    }
+                    models_page::ModelsAction::Toggle(p, m) => {
+                        let tx = self.act_tx.clone();
+                        let base = self.base_url.clone();
+                        std::thread::spawn(move || {
+                            let r = gateway::toggle_model(&base, &p, &m);
+                            let _ = tx.send(match r {
+                                Ok(_) => Ok(i18n::tf("已切换 {} / {}", &[&p, &m])),
+                                Err(e) => Err(e),
+                            });
+                        });
+                        // 结果落地后由 act_rx 统一重拉模型清单与启用集
+                    }
+                    models_page::ModelsAction::ToggleAuto(p, m) => {
+                        // 本地文件写，毫秒级，不占网络线程。写的是 config.yaml 的
+                        // adaptive_routing.exclude_models —— 网关热加载后立即生效，
+                        // 只影响 /auto 的候选池，/v1 显式调用不受影响。
+                        // 必须用 self.io（启动目录），**不能**用 ConfigIo::default()：
+                        // 后者固定指向线上网关目录，裸目录启动（拿副本试点击）时
+                        // 会把点击写进线上配置，等于把安全阀关掉。
+                        let io = self.io.clone();
+                        match io.toggle_auto_exclude(&p, &m) {
+                            Ok(true) => {
+                                let _ = self
+                                    .act_tx
+                                    .send(Ok(i18n::tf("已从自动路由排除：{} / {}", &[&p, &m])));
+                            }
+                            Ok(false) => {
+                                let _ = self
+                                    .act_tx
+                                    .send(Ok(i18n::tf("已重新纳入自动路由：{} / {}", &[&p, &m])));
+                            }
+                            Err(e) => {
+                                let _ = self
+                                    .act_tx
+                                    .send(Err(i18n::tf("写 config.yaml 失败：{}", &[&e])));
+                            }
+                        }
+                        // 文件已变：立刻让文件缓存失效，下一帧读到新值（开关不回弹）。
+                        self.exclude_loaded = false;
+                        self.exclude_err = None;
+                        // 设置页那份 ConfigView 也重拉一次（它会滞后到网关热加载完）
+                        self.config = None;
+                    }
+                }
+            }
+            Page::Playground => {
+                let models = self.models.clone().unwrap_or_default();
+                let base = self.base_url.clone();
+                playground_page::show(ui, &models, &mut self.pui, &base);
+            }
+            Page::Reliability => {
+                let act = reliability_page::show(
+                    ui,
+                    &snap,
+                    self.ana.value.as_ref(),
+                    self.circ.value.as_ref(),
+                    self.depl.value.as_ref(),
+                    self.att.value.as_ref(),
+                    self.errs.value.as_ref(),
+                    self.ana.loading || self.att.loading,
+                    &mut self.rui,
+                );
+                match act {
+                    reliability_page::ReliabilityAction::None => {}
+                    reliability_page::ReliabilityAction::Refresh => {
+                        let base = self.base_url.clone();
+                        self.ana.force(&base, gateway::fetch_analysis);
+                        self.circ.force(&base, gateway::fetch_circuits);
+                        self.depl.force(&base, gateway::fetch_deployments);
+                        self.att.force(&base, gateway::fetch_attempts);
+                        self.errs.force(&base, gateway::fetch_errors);
+                    }
+                    reliability_page::ReliabilityAction::Cb(a) => {
+                        use reliability_page::CbAction;
+                        let path = match &a {
+                            CbAction::ResetAll => "/admin/circuit-breakers/reset-all".to_string(),
+                            CbAction::Reset(k) => {
+                                format!("/admin/circuit-breakers/{}/reset", gateway::enc_segment(k))
+                            }
+                            CbAction::ForceOpen(k) => format!(
+                                "/admin/circuit-breakers/{}/force-open",
+                                gateway::enc_segment(k)
+                            ),
+                        };
+                        let tx = self.act_tx.clone();
+                        let base = self.base_url.clone();
+                        std::thread::spawn(move || {
+                            let r = gateway::post_url(&base, &path);
+                            let _ = tx.send(r.map(|_| i18n::t("熔断器已更新").to_string()));
+                        });
+                        let base = self.base_url.clone();
+                        self.circ.force(&base, gateway::fetch_circuits);
+                    }
+                }
+            }
+            Page::Routes => {
+                let act = routes_page::show(
+                    ui,
+                    &snap,
+                    self.rt.value.as_ref(),
+                    self.rtg.value.as_ref(),
+                    self.hot.value.as_ref(),
+                    self.circ.value.as_ref(),
+                    &mut self.rtu,
+                );
+                match act {
+                    routes_page::RoutesAction::None => {}
+                    routes_page::RoutesAction::Refresh => {
+                        let base = self.base_url.clone();
+                        self.rt.force(&base, gateway::fetch_routes);
+                        self.rtg.force(&base, gateway::fetch_groups);
+                        self.hot.force(&base, gateway::fetch_hot_reload);
+                        self.circ.force(&base, gateway::fetch_circuits);
+                    }
+                    routes_page::RoutesAction::Post(path) => {
+                        let tx = self.act_tx.clone();
+                        let base = self.base_url.clone();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(gateway::post_url(&base, &path));
+                        });
+                    }
+                    routes_page::RoutesAction::SaveCfg(d) => {
+                        // 用 self.io（启动目录），不是 ConfigIo::default() —— 见上。
+                        let io = self.io.clone();
+                        match d.save(&io) {
+                            Ok(n) => {
+                                self.toast = Some((
+                                    i18n::tf("路由配置已保存（{} 项）", &[&n]),
+                                    theme::GREEN,
+                                    Instant::now(),
+                                ));
+                                let base = self.base_url.clone();
+                                self.hot.force(&base, gateway::fetch_hot_reload);
+                                self.rtg.force(&base, gateway::fetch_groups);
+                            }
+                            Err(e) => self.toast = Some((e, theme::RED, Instant::now())),
+                        }
+                    }
+                    routes_page::RoutesAction::Note(msg) => {
+                        // 分组写入已在 routes_page 内经 ConfigIo 完成，这里只回执 + 让网关重载
+                        self.toast = Some((msg.clone(), theme::GREEN, Instant::now()));
+                        let base = self.base_url.clone();
+                        // 启停是写 config.yaml 的，写complete后三张表都要跟新：
+                        // 路由卡（rtt）、分组（rtg）、热重载视图（hot）
+                        self.rt.force(&base, gateway::fetch_routes);
+                        self.hot.force(&base, gateway::fetch_hot_reload);
+                        self.rtg.force(&base, gateway::fetch_groups);
+                    }
+                }
+            }
+            Page::Metadata => {
+                let refresh = metadata_page::show(
+                    ui,
+                    self.mdm.value.as_ref(),
+                    self.mds.value.as_ref(),
+                    self.mdf.value.as_ref(),
+                    self.mdm.loading,
+                    &mut self.mdu,
+                );
+                if refresh {
+                    let base = self.base_url.clone();
+                    self.mdm.force(&base, gateway::fetch_meta_models);
+                    self.mds.force(&base, gateway::fetch_sync);
+                    self.mdf.force(&base, gateway::fetch_families);
+                }
+            }
+            Page::Analytics => {
+                let refresh = analytics_page::show(
+                    ui,
+                    &snap,
+                    self.analytics.as_ref(),
+                    self.tasks.value.as_ref(),
+                    self.usage.as_ref(),
+                    self.analytics_loading || self.tasks.loading,
+                    &mut self.aui,
+                );
+                if refresh {
+                    let base = self.base_url.clone();
+                    self.analytics = None;
+                    self.spawn_analytics();
+                    self.tasks.force(&base, gateway::fetch_tasks);
+                    self.spawn_usage();
+                }
+            }
+            Page::Trace => {
+                if self.trace.traces.is_empty() && !self.trace.loading {
+                    self.spawn_traces();
+                }
+                match trace_page::show(ui, &mut self.trace) {
+                    trace_page::TraceAction::None => {}
+                    trace_page::TraceAction::Poll => self.spawn_traces(),
+                    trace_page::TraceAction::Diagnose(m) => self.spawn_diagnostics(m),
+                }
+            }
+            Page::Logs => {
+                let act = logs_page::show(ui, &mut self.logs);
+                match act {
+                    logs_page::LogsAction::None => {}
+                    logs_page::LogsAction::Poll => self.spawn_logs(false),
+                    logs_page::LogsAction::Reset => self.spawn_logs(true),
+                }
+            }
+            Page::Strategy => {
+                // 策略页内容、评分快照表与兜底规则区都较长，整体放进滚动容器，
+                // 避免兜底规则区被视口裁掉（此前区块标题被挤到状态栏）。
+                let need_load = !self.fb.loaded && !self.fb.loading;
+                // 兜底规则的下拉候选来自模型目录；目录未加载时顺手拉一次
+                if self.models.is_none() {
+                    self.spawn_models();
+                }
+                let catalog: Vec<gateway::ModelView> =
+                    self.models.clone().unwrap_or_default();
+                let (act, fb_act) = strategy_page::show(
+                    ui,
+                    self.strategy.as_ref(),
+                    self.strategy_loading,
+                    None,
+                    &mut self.spui,
+                    &mut self.fb,
+                    &catalog,
+                );
+                match act {
+                    strategy_page::StrategyAction::None => {}
+                    strategy_page::StrategyAction::Refresh => self.spawn_strategy(),
+                    strategy_page::StrategyAction::Put(body) => self.spawn_strategy_put(body),
+                }
+                // ㉖ 兜底规则:首次进入自动拉取;动作触发网络请求
+                if need_load {
+                    self.spawn_fallbacks();
+                }
+                match fb_act {
+                    strategy_page::FallbacksAction::None => {}
+                    strategy_page::FallbacksAction::Load => self.spawn_fallbacks(),
+                    strategy_page::FallbacksAction::Save => self.spawn_fallbacks_put(),
+                }
+            }
+            Page::Settings => {
+                let act = settings_page::show(
+                    ui,
+                    self.snapshot.as_ref(),
+                    self.conn_ok,
+                    self.conn_err.as_deref(),
+                    self.config.as_ref(),
+                    &self.base_url,
+                    &mut self.sui,
+                    &mut self.svc,
+                    &self.io,
+                );
+                match act {
+                    settings_page::Action::Svc(a) => self.apply_svc(a),
+                    settings_page::Action::Note(msg) => {
+                        // 本地 config.yaml 写入回执（F1 回退链/Agent 模型）
+                        let col = if msg.contains("失败") || msg.contains("不存在") {
+                            theme::RED
+                        } else {
+                            theme::GREEN
+                        };
+                        self.toast = Some((msg, col, Instant::now()));
+                    }
+                    settings_page::Action::None => {}
+                    settings_page::Action::ApplyUrl(u) => {
+                        self.base_url = u.clone();
+                        self.sui.url_draft = u.clone();
+                        let _ = self.cmd_tx.send(Cmd::SetUrl(u));
+                        let _ = self.cmd_tx.send(Cmd::Refresh);
+                        self.invalidate();
+                        // u 已移进 Cmd::SetUrl，这里用落到 self 上的地址
+                        let cur = self.base_url.clone();
+                        self.svc.set_target(&cur);
+                        self.svc.rescan();
+                        self.toast = Some((i18n::t("网关地址已更新").into(), theme::GREEN, Instant::now()));
+                    }
+                    settings_page::Action::ApplyPoll(p) => {
+                        self.poll_secs = p;
+                        let _ = self.cmd_tx.send(Cmd::SetPoll(p));
+                        // 落盘到 settings.json：重启后 spawn_poller 读回同一间隔
+                        //（此前是纯内存态，重启恢复默认 3s —— 用户报告的 bug）。
+                        if let Err(e) = kernel::store::settings::save_poll_secs(p) {
+                            self.toast = Some((
+                                i18n::tf("轮询间隔已设为 {}s（本地保存失败：{}）", &[&p, &e]),
+                                theme::AMBER,
+                                Instant::now(),
+                            ));
+                        } else {
+                            self.toast = Some((
+                                i18n::tf("轮询间隔已设为 {}s，重启后保持", &[&p]),
+                                theme::GREEN,
+                                Instant::now(),
+                            ));
+                        }
+                    }
+                    settings_page::Action::Test => {
+                        let tx = self.act_tx.clone();
+                        let base = self.base_url.clone();
+                        std::thread::spawn(move || {
+                            let r =
+                                match gateway::auth::request("GET", &format!("{}/health", base.trim_end_matches('/')))
+                                    .timeout(Duration::from_secs(5))
+                                    .call()
+                                {
+                                    Ok(_) => Ok(i18n::t("连接成功：/health 返回 200").to_string()),
+                                    Err(e) => Err(i18n::tf("连接失败：{}", &[&e])),
+                                };
+                            let _ = tx.send(r);
+                        });
+                    }
+                    settings_page::Action::Save => {
+                        let tx = self.act_tx.clone();
+                        let base = self.base_url.clone();
+                        std::thread::spawn(move || {
+                            let r = crate::gateway::save_state(&base)
+                                .map(|_| i18n::t("配置已保存到磁盘").to_string());
+                            let _ = tx.send(r);
+                        });
+                    }
+                    settings_page::Action::FetchRules => self.spawn_rules(),
+                    settings_page::Action::PutRule { provider, rule_key, rule_value } => {
+                        let tx = self.act_tx.clone();
+                        let base = self.base_url.clone();
+                        std::thread::spawn(move || {
+                            let r = gateway::put_provider_rule(&base, &provider, &rule_key, &rule_value)
+                                .map(|_| format!("规则已保存：{provider} · {rule_key} = {rule_value}（下一同步周期生效）"));
+                            let _ = tx.send(r);
+                        });
+                        // 写后重拉，面板显示落库真值
+                        self.spawn_rules();
+                    }
+                }
+            }
+        }
+
+        // ── 弹窗（密钥页） ──
+        dialogs::show(
+            &ctx,
+            &snap,
+            &self.base_url.clone(),
+            &self.cmd_tx.clone(),
+            &self.act_tx.clone(),
+            &self.export_tx.clone(),
+            &self.picker_tx.clone(),
+            &mut self.kui,
+        );
+
+        // 操作提示统一显示在状态栏（见上），不再弹浮动 toast。
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.988, 0.988, 0.988, 1.0] // #FCFCFC
+    }
+}
+
+/// 顶部导航项：激活项黑字 + 2px 下划线；返回是否被点击
+fn nav_item(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
+    let resp = ui.add(
+        egui::Button::new(RichText::new(label).size(13.5).color(if active {
+            theme::TEXT
+        } else {
+            theme::TEXT_MUTED
+        }))
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE),
+    );
+    if active {
+        let r = resp.rect;
+        ui.painter().line_segment(
+            [
+                egui::pos2(r.left() + 2.0, r.bottom() + 1.0),
+                egui::pos2(r.right() - 2.0, r.bottom() + 1.0),
+            ],
+            Stroke::new(2.0_f32, theme::TEXT),
+        );
+    }
+    resp.clicked()
+}
+
+impl App {
+    /// 执行「后端服务」区块按钮的意图，并把结果打进状态栏
+    fn apply_svc(&mut self, a: gwsrv::SvcAction) {
+        use gwsrv::SvcAction as A;
+        let out = match a {
+            A::None => None,
+            A::Rescan => {
+                self.svc.rescan();
+                None
+            }
+            A::SetDir(dir) => {
+                let path = std::path::PathBuf::from(&dir);
+                if !path.is_dir() {
+                    Some((format!("目录不存在：{dir}"), theme::RED))
+                } else {
+                    self.svc.dir = path;
+                    self.svc.dir_draft = dir.clone();
+                    self.svc.rescan();
+                    let _ = crate::kernel::store::settings::save_svc_dir(Some(dir));
+                    Some((i18n::t("服务目录已更新，重启控制台仍生效").to_string(), theme::GREEN))
+                }
+            }
+            A::Start => match (self.svc.exe.clone(), self.svc.dir.clone()) {
+                (Some(exe), dir) => match gwsrv::start(&exe, &dir) {
+                    Ok(()) => {
+                        self.svc.starting = Some(Instant::now());
+                        Some((
+                            i18n::tf("已拉起网关进程，等 127.0.0.1:{} 开始监听", &[&self.svc.port]),
+                            theme::GREEN,
+                        ))
+                    }
+                    Err(e) => Some((e, theme::RED)),
+                },
+                (None, _) => Some((i18n::t("没找到网关程序").to_string(), theme::RED)),
+            },
+            A::Stop => match gwsrv::stop() {
+                Ok(true) => {
+                    self.svc.running = false;
+                    self.svc.starting = None;
+                    Some((i18n::t("已强制停止网关进程（网关只支持 Ctrl+C 优雅退出）").to_string(), theme::AMBER))
+                }
+                Ok(false) => Some((i18n::t("没有运行中的网关进程").to_string(), theme::TEXT_MUTED)),
+                Err(e) => Some((e, theme::RED)),
+            },
+        };
+        if let Some((msg, col)) = out {
+            self.toast = Some((msg, col, Instant::now()));
+        }
+        // 控件自己攒下的提示（如「端口迟迟不监听」）也走状态栏
+        if let Some(m) = self.svc.msg.take() {
+            self.toast = Some((m, theme::AMBER, Instant::now()));
+        }
+    }
+}
+
+/// 首次连接失败 / 完全离线。这里同时给「后端服务」控件 —— 没起来的场景，
+/// 最需要的动作就是在这儿把它拉起来，而不是让用户去找设置页。
+fn connection_screen(
+    ui: &mut egui::Ui,
+    base: &str,
+    err: Option<&str>,
+    svc: &mut gwsrv::Svc,
+) -> gwsrv::SvcAction {
+    let mut act = gwsrv::SvcAction::None;
+    egui::Frame::new()
+        .inner_margin(Margin {
+            left: 28,
+            right: 28,
+            top: 80,
+            bottom: 20,
+            ..Default::default()
+        })
+        .show(ui, |ui| {
+            ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                ui.add_space(40.0);
+                theme::dot(ui, theme::RED, 6.0);
+                ui.label(RichText::new(i18n::t("无法连接网关")).heading());
+                ui.label(RichText::new(base).monospace().color(theme::TEXT_MUTED));
+                if let Some(e) = err {
+                    ui.label(RichText::new(e).small().color(theme::TEXT_MUTED));
+                }
+                ui.label(
+                    RichText::new(i18n::t("网关没在跑时，路由页仍可读写 config.yaml / keys.yaml。"))
+                        .small()
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.add_space(20.0);
+                egui::Frame::new()
+                    .fill(theme::CARD)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.set_width(540.0);
+                        act = svc.ui(ui);
+                    });
+            });
+        });
+    act
+}
+
+fn main() -> Result<(), eframe::Error> {
+    // 诊断开关：打印控制台实际会读写的那份配置目录，然后退出。
+    // 用来核对「写的是哪份 config.yaml」—— 部署目录和仓库目录不是一回事，
+    // 写错文件时 UI 上完全看不出来（开关照画、点完就回弹）。
+    if std::env::args().any(|a| a == "--print-config-dir") {
+        let dir = config_io::default_config_dir();
+        println!("{}", dir.display());
+        println!("config.yaml: {}", dir.join("config.yaml").display());
+        println!("keys.yaml:   {}", dir.join("keys.yaml").display());
+        return Ok(());
+    }
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("FAG Console")
+            .with_inner_size([1280.0, 840.0])
+            .with_min_inner_size([860.0, 560.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "fag-console",
+        options,
+        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+    )
+}

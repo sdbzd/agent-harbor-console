@@ -1,0 +1,17 @@
+/target/
+/exports/
+/scratch/
+/graphify-out/
+*.log
+*.db
+*.db-*
+*.sqlite*
+.env
+.env.*
+keys.yaml
+config.yaml
+state.json
+state.json.*
+settings.json
+*.pem
+*.key

@@ -1,0 +1,333 @@
+//! 元数据：模型元数据 / 同步源 / 模型家族
+//! 数据源：/admin/metadata/models、/admin/metadata/sync、/admin/models/families
+
+use crate::kernel::i18n;
+use crate::gateway::{FamilyView, MetaModelView, SyncView};
+use crate::theme::*;
+use crate::widgets::*;
+use egui::{Align, Frame, Label, Layout, Margin, RichText, Ui};
+use egui_extras::Column;
+
+#[derive(Default)]
+pub struct MetaUi {
+    pub tab: usize, // 0 元数据 1 同步 2 家族
+    pub search: String,
+    pub vision_only: bool,
+    pub tools_only: bool,
+    pub pricing_only: bool,
+}
+
+pub fn show(
+    ui: &mut Ui,
+    meta: Option<&Vec<MetaModelView>>,
+    sync: Option<&Vec<SyncView>>,
+    families: Option<&Vec<FamilyView>>,
+    loading: bool,
+    mui: &mut MetaUi,
+) -> bool {
+    let mut refresh = false;
+    Frame::new()
+        .inner_margin(Margin {
+            left: 28,
+            right: 28,
+            top: 14,
+            bottom: 20,
+            ..Default::default()
+        })
+        .show(ui, |ui| {
+            page_header(
+                ui,
+                i18n::t("元数据"),
+                i18n::t("模型能力、价格、上下文窗口与同步源"),
+                |ui| {
+                    if primary_button(ui, i18n::t("刷新")).clicked() {
+                        refresh = true;
+                    }
+                    if loading {
+                        ui.label(RichText::new(i18n::t("加载中…")).small().color(TEXT_MUTED));
+                    }
+                },
+            );
+            ui.add_space(10.0);
+            mui.tab = segmented(ui, &[i18n::t("模型元数据"), i18n::t("同步源"), i18n::t("模型家族")], mui.tab);
+            ui.add_space(10.0);
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(
+                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                )
+                .show(ui, |ui| match mui.tab {
+                    0 => tab_models(ui, meta, mui),
+                    1 => tab_sync(ui, sync),
+                    _ => tab_families(ui, families),
+                });
+        });
+    refresh
+}
+
+fn tab_models(ui: &mut Ui, meta: Option<&Vec<MetaModelView>>, mui: &mut MetaUi) {
+    let all = meta.map(|v| v.as_slice()).unwrap_or(&[]);
+    let q = mui.search.trim().to_lowercase();
+    let list: Vec<&MetaModelView> = all
+        .iter()
+        .filter(|m| {
+            q.is_empty()
+                || m.model_id.to_lowercase().contains(&q)
+                || m.display_name.to_lowercase().contains(&q)
+                || m.provider.to_lowercase().contains(&q)
+        })
+        .filter(|m| !mui.vision_only || m.supports_vision)
+        .filter(|m| !mui.tools_only || m.supports_tools)
+        .filter(|m| !mui.pricing_only || m.pricing_prompt.is_some())
+        .collect();
+
+    let with_ctx = all.iter().filter(|m| m.context_window.is_some()).count();
+    let with_pricing = all.iter().filter(|m| m.pricing_prompt.is_some()).count();
+    let with_vision = all.iter().filter(|m| m.supports_vision).count();
+    let w = ((ui.available_width() - 36.0) / 4.0).max(120.0);
+    // 行内间距归零：卡片间距由 add_space 精确控制，避免 item_spacing 叠加
+    ui.spacing_mut().item_spacing.x = 0.0;
+    ui.horizontal(|ui| {
+        stat_card(ui, w, i18n::t("元数据模型"), &fmt_num(all.len() as u64), i18n::t("条"), TEXT);
+        ui.add_space(12.0);
+        stat_card(ui, w, i18n::t("有上下文窗口"), &fmt_num(with_ctx as u64), i18n::t("条"), TEXT);
+        ui.add_space(12.0);
+        stat_card(ui, w, i18n::t("有价格"), &fmt_num(with_pricing as u64), i18n::t("条"), TEXT);
+        ui.add_space(12.0);
+        stat_card(ui, w, i18n::t("支持视觉"), &fmt_num(with_vision as u64), i18n::t("条"), TEXT);
+    });
+    ui.add_space(12.0);
+
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [240.0, 26.0],
+            egui::TextEdit::singleline(&mut mui.search).hint_text(i18n::t("搜索模型 / 供应商…")),
+        );
+        ui.add_space(4.0);
+        let mut v = mui.vision_only;
+        if ui.checkbox(&mut v, i18n::t("视觉")).changed() {
+            mui.vision_only = v;
+        }
+        let mut t = mui.tools_only;
+        if ui.checkbox(&mut t, i18n::t("工具")).changed() {
+            mui.tools_only = t;
+        }
+        let mut p = mui.pricing_only;
+        if ui.checkbox(&mut p, i18n::t("有价格")).changed() {
+            mui.pricing_only = p;
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            muted(ui, &i18n::tf("{} / {} 条", &[&list.len(), &all.len()]));
+        });
+    });
+    ui.add_space(8.0);
+
+    card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        if list.is_empty() {
+            muted(ui, i18n::t("暂无元数据"));
+            return;
+        }
+        data_table(
+            ui,
+            "meta_models",
+            &[Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::remainder()],
+            460.0,
+        )
+        .header(30.0, |mut h| {
+            for t in [
+                i18n::t("模型"),
+                i18n::t("供应商"),
+                i18n::t("上下文"),
+                i18n::t("最大输出"),
+                i18n::t("价格 in"),
+                i18n::t("价格 out"),
+                i18n::t("能力"),
+                i18n::t("更新"),
+            ] {
+                h.col(|ui| {
+                    ui.label(RichText::new(t).size(11.5).color(TEXT_MUTED));
+                });
+            }
+        })
+        .body(|body| {
+            body.rows(30.0, list.len().min(600), |mut row| {
+                let m = &list[row.index()];
+                row.col(|ui| {
+                    let name = if m.display_name.is_empty() {
+                        &m.model_id
+                    } else {
+                        &m.display_name
+                    };
+                    ui.add(Label::new(RichText::new(name).size(12.0)).truncate());
+                });
+                row.col(|ui| {
+                    ui.add(Label::new(RichText::new(&m.provider).size(11.5)).truncate());
+                });
+                row.col(|ui| muted(ui, &fmt_tokens(m.context_window)));
+                row.col(|ui| muted(ui, &fmt_tokens(m.max_completion_tokens)));
+                row.col(|ui| muted(ui, &fmt_price(m.pricing_prompt)));
+                row.col(|ui| muted(ui, &fmt_price(m.pricing_completion)));
+                row.col(|ui| {
+                    let mut caps = Vec::new();
+                    if m.supports_tools {
+                        caps.push(i18n::t("工具"));
+                    }
+                    if m.supports_vision {
+                        caps.push(i18n::t("视觉"));
+                    }
+                    if m.supports_reasoning {
+                        caps.push(i18n::t("推理"));
+                    }
+                    if caps.is_empty() {
+                        muted(ui, "—");
+                    } else {
+                        ui.label(RichText::new(caps.join(" ")).size(10.5).color(TEXT_MUTED));
+                    }
+                });
+                row.col(|ui| muted(ui, &ago(m.last_updated_at)));
+            });
+        });
+        if list.len() > 600 {
+            ui.add_space(6.0);
+            muted(
+                ui,
+                &i18n::tf("仅显示前 600 条（共 {} 条，请用筛选缩小范围）", &[&list.len()]),
+            );
+        }
+    });
+}
+
+fn tab_sync(ui: &mut Ui, sync: Option<&Vec<SyncView>>) {
+    let list = sync.map(|v| v.as_slice()).unwrap_or(&[]);
+    let errs = list.iter().filter(|s| s.error.is_some()).count();
+    let w = ((ui.available_width() - 36.0) / 4.0).max(120.0);
+    // 行内间距归零：卡片间距由 add_space 精确控制，避免 item_spacing 叠加
+    ui.spacing_mut().item_spacing.x = 0.0;
+    ui.horizontal(|ui| {
+        stat_card(ui, w, i18n::t("同步源"), &list.len().to_string(), i18n::t("个"), TEXT);
+        ui.add_space(12.0);
+        stat_card(
+            ui,
+            w,
+            i18n::t("发现条目"),
+            &fmt_num(list.iter().map(|s| s.items_found).sum::<u64>()),
+            i18n::t("条"),
+            TEXT,
+        );
+        ui.add_space(12.0);
+        stat_card(
+            ui,
+            w,
+            i18n::t("更新条目"),
+            &fmt_num(list.iter().map(|s| s.items_updated).sum::<u64>()),
+            i18n::t("条"),
+            TEXT,
+        );
+        ui.add_space(12.0);
+        stat_card(
+            ui,
+            w,
+            i18n::t("异常"),
+            &errs.to_string(),
+            i18n::t("个"),
+            if errs > 0 { RED } else { TEXT_MUTED },
+        );
+    });
+    ui.add_space(12.0);
+
+    card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        section_title(
+            ui,
+            i18n::t("同步源"),
+            i18n::t("模型元数据来源（models.dev / 各供应商 / 本地）"),
+        );
+        ui.add_space(8.0);
+        if list.is_empty() {
+            muted(ui, i18n::t("暂无同步记录"));
+            return;
+        }
+        data_table(ui, "meta_sync", &[Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::remainder()], 300.0)
+            .header(30.0, |mut h| {
+                for t in [i18n::t("来源"), i18n::t("发现"), i18n::t("更新"), i18n::t("最近同步"), i18n::t("错误")] {
+                    h.col(|ui| {
+                        ui.label(RichText::new(t).size(11.5).color(TEXT_MUTED));
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(30.0, list.len(), |mut row| {
+                    let s = &list[row.index()];
+                    row.col(|ui| {
+                        ui.add(Label::new(RichText::new(&s.source).size(12.5)).truncate());
+                    });
+                    row.col(|ui| muted(ui, &fmt_num(s.items_found)));
+                    row.col(|ui| muted(ui, &fmt_num(s.items_updated)));
+                    row.col(|ui| muted(ui, &fmt_dt(s.last_sync_at)));
+                    row.col(|ui| match &s.error {
+                        Some(e) => {
+                            ui.add(
+                                Label::new(RichText::new(short(e, 40)).size(11.0).color(RED))
+                                    .truncate(),
+                            );
+                        }
+                        None => status_text(ui, i18n::t("正常"), GREEN),
+                    });
+                });
+            });
+    });
+}
+
+fn tab_families(ui: &mut Ui, families: Option<&Vec<FamilyView>>) {
+    let list = families.map(|v| v.as_slice()).unwrap_or(&[]);
+    if list.is_empty() {
+        card(ui, |ui| muted(ui, i18n::t("暂无模型家族")));
+        return;
+    }
+    ui.label(
+        RichText::new(i18n::tf("共 {} 个模型家族（同一模型在多个供应商提供）", &[&list.len()]))
+        .small()
+        .color(TEXT_MUTED),
+    );
+    ui.add_space(8.0);
+    let mut sorted: Vec<&FamilyView> = list.iter().collect();
+    sorted.sort_by(|a, b| {
+        b.provider_count
+            .cmp(&a.provider_count)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    for f in sorted {
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&f.id).size(13.0).strong());
+                ui.add_space(6.0);
+                badge(ui, &i18n::tf("{} 个供应商", &[&f.provider_count]));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    muted(
+                        ui,
+                        &i18n::tf("最大上下文 {}", &[&fmt_tokens(f.max_context_window)]),
+                    );
+                });
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for p in &f.providers {
+                    badge(ui, p);
+                    ui.add_space(4.0);
+                }
+            });
+        });
+        ui.add_space(6.0);
+    }
+}
+
+fn fmt_price(p: Option<f64>) -> String {
+    match p {
+        None => "—".to_string(),
+        Some(v) if v <= 0.0 => i18n::t("免费").to_string(),
+        Some(v) if v < 0.01 => format!("${v:.4}"),
+        Some(v) => format!("${v:.2}"),
+    }
+}

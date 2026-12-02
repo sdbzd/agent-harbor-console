@@ -1,0 +1,697 @@
+//! 共享 UI 基元（freellmapi 视觉语言：白卡片 + 灰阶 + 语义彩点）
+#![allow(dead_code)]
+
+use crate::kernel::i18n;
+use crate::theme::*;
+use egui::containers::scroll_area::ScrollBarVisibility;
+use egui::style::ScrollStyle;
+use egui::{
+    Align, Button, Color32, CornerRadius, FontId, Frame, Label, Layout, Margin, Pos2, Rect,
+    Response, RichText, ScrollArea, Sense, Stroke, Ui, Vec2,
+};
+use egui_extras::{Column, TableBuilder};
+
+// ── 开关 ─────────────────────────────────────────────────────────────
+
+/// 开关（toggle switch）：胶囊轨道 + 滑块。
+/// egui 没有内置 Switch；`cargo search "egui switch"` 无匹配 crate
+/// （`egui_dip_switch` 是拨码开关、`egui-theme-switch` 是主题切换器），故自建 20 行。
+pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
+    switch_sized(ui, on, 34.0, 20.0, true)
+}
+
+/// 尺寸可调的开关：用于区分层级（provider 大、key 小）。
+/// `interactive=false` 时只画、不响应点击（用于「上级已关闭」的从属状态）。
+pub fn switch_sized(ui: &mut Ui, on: &mut bool, w: f32, h: f32, interactive: bool) -> Response {
+    let sense = if interactive {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(w, h), sense);
+    if interactive && resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let track = if *on {
+        GREEN
+    } else if interactive {
+        BORDER
+    } else {
+        Color32::from_rgb(0xE4, 0xE4, 0xE7)
+    };
+    ui.painter().rect_filled(rect, h * 0.5, track);
+    let pad = (h * 0.16).max(2.0);
+    let r = h * 0.5 - pad;
+    let cx = if *on {
+        rect.right() - pad - r
+    } else {
+        rect.left() + pad + r
+    };
+    let knob = if interactive {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(0xF2, 0xF2, 0xF2)
+    };
+    ui.painter()
+        .circle_filled(Pos2::new(cx, rect.center().y), r, knob);
+    resp
+}
+
+// ── 按钮 ─────────────────────────────────────────────────────────────
+
+/// 黑色主按钮
+pub fn primary_button(ui: &mut Ui, label: &str) -> Response {
+    primary_button_enabled(ui, label, true)
+}
+
+/// 可禁用的主按钮 —— 样式只在这里定义一份，禁用态交给 egui 自己的 fade
+pub fn primary_button_enabled(ui: &mut Ui, label: &str, enabled: bool) -> Response {
+    ui.add_enabled(
+        enabled,
+        Button::new(RichText::new(label).color(Color32::WHITE).size(13.0))
+            .fill(PRIMARY)
+            .corner_radius(CornerRadius::same(6)),
+    )
+}
+
+/// 白底描边按钮
+pub fn outline_button(ui: &mut Ui, label: &str) -> Response {
+    outline_button_enabled(ui, label, true)
+}
+
+/// 可禁用的描边按钮
+pub fn outline_button_enabled(ui: &mut Ui, label: &str, enabled: bool) -> Response {
+    ui.add_enabled(
+        enabled,
+        Button::new(RichText::new(label).color(TEXT).size(13.0))
+            .fill(CARD)
+            .stroke(Stroke::new(1.0_f32, BORDER))
+            .corner_radius(CornerRadius::same(6)),
+    )
+}
+
+/// 弱化文字按钮（行尾图标操作）
+pub fn ghost(ui: &mut Ui, label: &str) -> Response {
+    ui.add(
+        Button::new(RichText::new(label).small().color(TEXT_MUTED))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE),
+    )
+}
+
+/// 黑色激活胶囊
+pub fn pill(ui: &mut Ui, label: &str, active: bool) {
+    let btn = Button::new(RichText::new(label).small().color(if active {
+        Color32::WHITE
+    } else {
+        TEXT_MUTED
+    }))
+    .fill(if active {
+        PRIMARY
+    } else {
+        Color32::TRANSPARENT
+    })
+    .stroke(Stroke::NONE)
+    .corner_radius(CornerRadius::same(12));
+    ui.add(btn);
+}
+
+/// 无外框分段控件，返回新的选中索引
+pub fn segmented(ui: &mut Ui, options: &[&str], active: usize) -> usize {
+    let mut chosen = active;
+    ui.horizontal(|ui| {
+        for (i, o) in options.iter().enumerate() {
+            let sel = i == active;
+            let btn = Button::new(RichText::new(*o).small().color(if sel {
+                Color32::WHITE
+            } else {
+                TEXT_MUTED
+            }))
+            .fill(if sel { PRIMARY } else { Color32::TRANSPARENT })
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(12));
+            if ui.add(btn).clicked() {
+                chosen = i;
+            }
+        }
+    });
+    chosen
+}
+
+/// 可选中小圆片
+pub fn chip(ui: &mut Ui, label: &str, selected: bool) -> Response {
+    ui.add(
+        Button::new(RichText::new(label).small().color(if selected {
+            Color32::WHITE
+        } else {
+            TEXT
+        }))
+        .fill(if selected { PRIMARY } else { SECONDARY })
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(12)),
+    )
+}
+
+// ── 徽标 ─────────────────────────────────────────────────────────────
+
+pub fn badge(ui: &mut Ui, text: &str) {
+    badge_color(ui, text, SECONDARY, TEXT_MUTED);
+}
+
+pub fn badge_color(ui: &mut Ui, text: &str, bg: Color32, fg: Color32) {
+    Frame::new()
+        .fill(bg)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).small().color(fg));
+        });
+}
+
+/// 状态点 + 文字
+pub fn status_text(ui: &mut Ui, text: &str, color: Color32) {
+    ui.horizontal(|ui| {
+        dot(ui, color, 3.5);
+        ui.label(RichText::new(text).small().color(color));
+    });
+}
+
+/// 仅状态点（用于行内联排）
+pub fn status_dot(ui: &mut Ui, color: Color32) {
+    dot(ui, color, 3.5);
+}
+
+// ── 容器 ─────────────────────────────────────────────────────────────
+
+/// 白卡片
+pub fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(14))
+        .show(ui, add);
+}
+
+/// 统计卡：标签 + 大数字 + 副文案（三行）
+///
+/// 【易错点 · 勿回退】数值与副文案必须**分行**。
+/// 2026-11-12 实测：旧实现把 `value`（20px）与 `sub`（11.5px）放在同一个
+/// `ui.horizontal` 里，中间只有 `item_spacing` 的 8px，渲染成
+/// 「6 5 健康」「17 16 可用」「98.9% 2,967 次成功」——用户与视觉模型都会
+/// 读成「65 健康」「1716 可用」。分行是唯一不会被误读的排法，
+/// 不要为了省 14px 高度把它们改回同一行。
+pub fn stat_card(ui: &mut Ui, width: f32, label: &str, value: &str, sub: &str, color: Color32) {
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            // `width` 是卡片外框占位宽度：扣掉左右各 14 的内边距 + 1px 描边，
+            // 否则 N 张卡会超出可用宽度
+            ui.set_width((width - 28.0 - 2.0).max(40.0));
+            ui.label(RichText::new(label).small().color(TEXT_MUTED));
+            ui.add_space(2.0);
+            ui.label(RichText::new(value).size(20.0).strong().color(color));
+            // 副文案行始终占位：同一排卡片高度必须一致，否则描边高低不齐
+            ui.add_space(1.0);
+            if sub.is_empty() {
+                ui.add_space(14.0);
+            } else {
+                ui.label(RichText::new(sub).size(11.0).color(TEXT_MUTED));
+            }
+        });
+}
+
+/// 页头：大标题 + 副标题 + 右侧操作区
+pub fn page_header(ui: &mut Ui, title: &str, subtitle: &str, right: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(RichText::new(title).size(24.0).strong());
+            ui.label(RichText::new(subtitle).small().color(TEXT_MUTED));
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            right(ui);
+        });
+    });
+}
+
+/// 小节标题 + 说明
+pub fn section_title(ui: &mut Ui, title: &str, hint: &str) {
+    ui.label(RichText::new(title).size(14.0).strong());
+    if !hint.is_empty() {
+        ui.label(RichText::new(hint).small().color(TEXT_MUTED));
+    }
+}
+
+pub fn divider(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, BORDER);
+}
+
+pub fn muted(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).small().color(TEXT_MUTED));
+}
+
+/// 键值行（左标签右值）
+pub fn kv(ui: &mut Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [96.0, 18.0],
+            egui::Label::new(RichText::new(label).small().color(TEXT_MUTED)).truncate(),
+        );
+        ui.label(RichText::new(value).small());
+    });
+}
+
+/// 固定列宽容器
+/// 注意：`allocate_ui_with_layout` 只按「内容宽度」收口（scope 用 min_rect 分配），
+/// 内容比列窄时下一列会前移，导致整张表错位。必须显式 `set_width` 占满列宽。
+pub fn col(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, 18.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_width(width);
+            add(ui);
+        },
+    );
+}
+
+/// 表格行内零间距：列宽已含内边距，再叠 item_spacing 会把总宽撑出容器
+pub fn no_spacing(ui: &mut Ui) {
+    ui.spacing_mut().item_spacing.x = 0.0;
+}
+
+// ── 进度条：精确值 + 语义色 ──────────────────────────────────────────
+
+/// 0..1 归一化进度条。条宽 = 列宽 − 数值文本实测宽度（不写死像素），
+/// 数值精确到 2 位小数，颜色由调用方按语义给。
+///
+/// 不用 `egui::ProgressBar` 的默认填充色：浅色主题下它取 `visuals.selection.bg_fill`，
+/// 偏深蓝，看着像黑。
+pub fn axis_bar(ui: &mut Ui, value: f64, color: Color32) {
+    let v = value.clamp(0.0, 1.0) as f32;
+    let text = format!("{v:.2}");
+    let font = FontId::proportional(11.0);
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(text.clone(), font.clone(), TEXT_MUTED)
+        .size()
+        .x;
+    let gap = 6.0;
+    let bar_w = (ui.available_width() - text_w - gap).max(8.0);
+    let h = 16.0;
+    no_spacing(ui);
+    ui.horizontal(|ui| {
+        no_spacing(ui);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, h), Sense::hover());
+        let track = Rect::from_min_size(
+            Pos2::new(rect.left(), rect.center().y - 3.0),
+            Vec2::new(rect.width(), 6.0),
+        );
+        let p = ui.painter();
+        p.rect_filled(track, 3.0, BORDER);
+        p.rect_filled(
+            Rect::from_min_size(track.min, Vec2::new(track.width() * v, 6.0)),
+            3.0,
+            color,
+        );
+        ui.add_space(gap);
+        ui.add(Label::new(RichText::new(text).font(font).color(TEXT_MUTED)));
+    });
+}
+/// 空状态
+pub fn empty_state(ui: &mut Ui, title: &str, hint: &str) {
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(16, 28))
+        .show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(title).size(14.0).color(TEXT_MUTED));
+                ui.add_space(2.0);
+                ui.label(RichText::new(hint).small().color(TEXT_MUTED));
+            });
+        });
+}
+
+// ── 图表 ─────────────────────────────────────────────────────────────
+
+/// 折线 + 面积填充（网格 4 条）
+pub fn sparkline(ui: &mut Ui, values: &[f32], height: f32, color: Color32) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let p = ui.painter();
+    let max = values.iter().cloned().fold(0.0f32, f32::max).max(1.0);
+    for i in 0..=4 {
+        let y = rect.top() + rect.height() * (i as f32 / 4.0);
+        p.line_segment(
+            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+            Stroke::new(1.0_f32, Color32::from_rgb(0xF0, 0xF0, 0xF0)),
+        );
+    }
+    let n = values.len();
+    if n == 0 {
+        return;
+    }
+    let pts: Vec<Pos2> = values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let x = if n == 1 {
+                rect.left()
+            } else {
+                rect.left() + rect.width() * i as f32 / (n - 1) as f32
+            };
+            let y = rect.bottom() - (v / max) * rect.height() * 0.92;
+            Pos2::new(x, y)
+        })
+        .collect();
+    let mut area = pts.clone();
+    area.push(Pos2::new(rect.right(), rect.bottom()));
+    area.push(Pos2::new(rect.left(), rect.bottom()));
+    p.add(egui::epaint::PathShape {
+        points: area,
+        closed: true,
+        fill: color.gamma_multiply(0.10),
+        stroke: Stroke::NONE.into(),
+    });
+    p.add(egui::Shape::line(pts, Stroke::new(1.8_f32, color)));
+}
+
+/// 横向条形：标签 + 条 + 数值
+pub fn hbar(ui: &mut Ui, label: &str, value: f32, max: f32, color: Color32) {
+    let w = ui.available_width();
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [110.0, 18.0],
+            egui::Label::new(RichText::new(label).small().color(TEXT)).truncate(),
+        );
+        let (rect, _) =
+            ui.allocate_exact_size(Vec2::new((w - 170.0).max(40.0), 18.0), Sense::hover());
+        let p = ui.painter();
+        let track = egui::Rect::from_min_size(
+            Pos2::new(rect.left(), rect.center().y - 3.0),
+            Vec2::new(rect.width(), 6.0),
+        );
+        p.rect_filled(track, 3.0, SECONDARY);
+        let ratio = if max > 0.0 {
+            (value / max).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let fill = egui::Rect::from_min_size(track.min, Vec2::new(track.width() * ratio, 6.0));
+        p.rect_filled(fill, 3.0, color);
+        ui.label(
+            RichText::new(format!("{:.0}", value))
+                .small()
+                .color(TEXT_MUTED),
+        );
+    });
+}
+
+/// 柱状图（堆叠：主值 + 错误值）。每根柱子对应一天，标签在下方。
+pub fn bar_chart(
+    ui: &mut Ui,
+    items: &[(String, f32, f32)],
+    height: f32,
+    main: Color32,
+    err: Color32,
+) {
+    if items.is_empty() {
+        muted(ui, i18n::t("暂无数据"));
+        return;
+    }
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height + 14.0), Sense::hover());
+    let chart = egui::Rect::from_min_size(rect.min, Vec2::new(width, height));
+    let p = ui.painter();
+    let max = items
+        .iter()
+        .map(|(_, v, e)| v.max(*e))
+        .fold(0.0f32, f32::max)
+        .max(1.0);
+    for i in 0..=4 {
+        let y = chart.top() + chart.height() * (i as f32 / 4.0);
+        p.line_segment(
+            [Pos2::new(chart.left(), y), Pos2::new(chart.right(), y)],
+            Stroke::new(1.0_f32, Color32::from_rgb(0xF0, 0xF0, 0xF0)),
+        );
+    }
+    let n = items.len();
+    let slot = chart.width() / n as f32;
+    let bw = (slot * 0.5).clamp(2.0, 40.0);
+    for (i, (label, v, e)) in items.iter().enumerate() {
+        let cx = chart.left() + slot * (i as f32 + 0.5);
+        let h = (v / max) * chart.height() * 0.92;
+        if h > 0.5 {
+            p.rect_filled(
+                egui::Rect::from_min_size(
+                    Pos2::new(cx - bw / 2.0, chart.bottom() - h),
+                    Vec2::new(bw, h),
+                ),
+                0.0,
+                main.gamma_multiply(0.75),
+            );
+        }
+        let eh = (e / max) * chart.height() * 0.92;
+        if eh > 0.5 {
+            p.rect_filled(
+                egui::Rect::from_min_size(
+                    Pos2::new(cx - bw / 2.0, chart.bottom() - eh),
+                    Vec2::new(bw, eh),
+                ),
+                0.0,
+                err,
+            );
+        }
+        p.text(
+            Pos2::new(cx, chart.bottom() + 2.0),
+            egui::Align2::CENTER_TOP,
+            label,
+            egui::FontId::proportional(9.5),
+            TEXT_MUTED,
+        );
+    }
+}
+
+/// 建一张数据表（`egui_extras::TableBuilder` 封装）。
+///
+/// - `cols` 直接收 `egui_extras::Column`（`Column` 是 `Copy`，不需要再包一层）
+/// - 列宽由调用方决定：`Column::auto()` 按内容量、`Column::remainder()` 吃满剩余
+/// - 所有列一律 `resizable(true)` —— 不锁死，任意一列都能拖
+/// - id 里带上可用宽度，窗口缩放时重算基线，避免旧精确宽度把表格撑出容器
+pub fn data_table<'a>(ui: &'a mut Ui, id: &str, cols: &[Column], max_h: f32) -> TableBuilder<'a> {
+    data_table_v(ui, id, cols, max_h, ScrollBarVisibility::AlwaysVisible)
+}
+
+/// 同 [`data_table`]，但滚动条可见性由调用方决定。
+/// `Hidden` = 不显示滚动条，滚轮/拖拽滚动仍可用（egui 语义）。
+pub fn data_table_v<'a>(
+    ui: &'a mut Ui,
+    id: &str,
+    cols: &[Column],
+    max_h: f32,
+    scrollbar: ScrollBarVisibility,
+) -> TableBuilder<'a> {
+    // 表格滚动条：实心、占宽度、常驻可见（egui 0.34 的默认是 floating 且休眠时完全透明，
+    // 所以表格看起来i18n::t("没有滚动条")）。这里显式把休眠透明度调回可见。
+    let mut scroll = ScrollStyle::solid();
+    scroll.dormant_handle_opacity = 0.75;
+    scroll.dormant_background_opacity = 0.25;
+    ui.style_mut().spacing.scroll = scroll;
+    let key = format!("{id}|{}", ui.available_width() as i32);
+    let mut tb = TableBuilder::new(ui)
+        .id_salt(key)
+        .striped(true)
+        .resizable(true)
+        .cell_layout(Layout::left_to_right(Align::Center))
+        .auto_shrink([false, false])
+        .scroll_bar_visibility(scrollbar)
+        .min_scrolled_height(0.0)
+        .max_scroll_height(max_h);
+    for c in cols {
+        tb = tb.column(c.at_least(36.0).clip(true).resizable(true));
+    }
+    tb
+}
+
+/// 页面左右页边距（px）：全站只在这里定义一次，各页通过 `Frame` 复用。
+pub const PAGE_PAD_X: i8 = 28;
+/// 页面上下页边距（px）
+pub const PAGE_PAD_Y: i8 = 14;
+
+/// 页面外框：`egui::Frame` 统一页边距，不再每页手写 `Margin { .. }`。
+pub fn page_frame() -> Frame {
+    Frame::new().inner_margin(Margin::symmetric(PAGE_PAD_X, PAGE_PAD_Y))
+}
+
+/// 页面骨架：页边距 + 纵向滚动。
+/// 页面级滚动条用**浮动样式**：覆盖在内容上、不占宽度、仍可见可拖；
+/// 表格自己的滚动条用默认样式（占宽度），两者互不干扰。
+pub fn page(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    page_v(ui, ScrollBarVisibility::AlwaysVisible, add)
+}
+
+/// 同 [`page`]，但页面级滚动条可见性由调用方决定。
+/// `AlwaysHidden` = 不显示页面滚动条（滚轮滚动仍可用）。
+pub fn page_v(ui: &mut Ui, scrollbar: ScrollBarVisibility, add: impl FnOnce(&mut Ui)) {
+    page_frame().show(ui, |ui| {
+        ui.style_mut().spacing.scroll = ScrollStyle::floating();
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(scrollbar)
+            .show(ui, add);
+    });
+}
+
+/// 下拉选择：`selected` 为 None 时显示「全部」并作为空选项。返回是否变更。
+pub fn select_opt(
+    ui: &mut Ui,
+    id_salt: &str,
+    width: f32,
+    selected: &mut Option<String>,
+    options: &[String],
+    all_label: &str,
+) -> bool {
+    let before = selected.clone();
+    let cur = selected.clone().unwrap_or_else(|| all_label.to_string());
+    egui::ComboBox::from_id_salt(id_salt)
+        .width(width)
+        .selected_text(RichText::new(cur).size(12.5).color(TEXT))
+        .show_ui(ui, |ui| {
+            ui.selectable_value(selected, None, all_label);
+            for o in options {
+                ui.selectable_value(selected, Some(o.clone()), o.as_str());
+            }
+        });
+    *selected != before
+}
+
+/// 表格行底部分隔线
+pub fn row_line(ui: &mut Ui, rect: egui::Rect) {
+    ui.painter().line_segment(
+        [
+            Pos2::new(rect.left(), rect.bottom()),
+            Pos2::new(rect.right(), rect.bottom()),
+        ],
+        Stroke::new(1.0_f32, Color32::from_rgb(0xEF, 0xEF, 0xEF)),
+    );
+}
+
+/// 时间戳（epoch 秒）→ 相对时间
+pub fn ago(ts: Option<i64>) -> String {
+    match ts {
+        None => "—".to_string(),
+        Some(t) => {
+            let now = chrono::Utc::now().timestamp();
+            let d = (now - t).max(0);
+            if d < 60 {
+                i18n::tf("{} 秒前", &[&d])
+            } else if d < 3600 {
+                i18n::tf("{} 分前", &[&(d / 60)])
+            } else if d < 86400 {
+                i18n::tf("{} 小时前", &[&(d / 3600)])
+            } else {
+                i18n::tf("{} 天前", &[&(d / 86400)])
+            }
+        }
+    }
+}
+
+/// 时间戳 → 本地 yyyy-MM-dd HH:mm
+pub fn fmt_dt(ts: Option<i64>) -> String {
+    use chrono::TimeZone;
+    match ts {
+        None => "—".to_string(),
+        Some(s) => chrono::Local
+            .timestamp_opt(s, 0)
+            .single()
+            .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_else(|| "—".to_string()),
+    }
+}
+
+// ── 格式化 ───────────────────────────────────────────────────────────
+/// 千分位
+pub fn fmt_num(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out.chars().rev().collect()
+}
+
+pub fn fmt_uptime(secs: u64) -> String {
+    let d = secs / 86400;
+    let h = (secs % 86400) / 3600;
+    let m = (secs % 3600) / 60;
+    if d > 0 {
+        i18n::tf("{}天 {}时", &[&d, &h])
+    } else if h > 0 {
+        i18n::tf("{}时 {}分", &[&h, &m])
+    } else {
+        i18n::tf("{}分", &[&m])
+    }
+}
+
+pub fn fmt_time(secs: Option<u64>) -> String {
+    use chrono::TimeZone;
+    match secs {
+        None => "—".to_string(),
+        Some(s) => chrono::Local
+            .timestamp_opt(s as i64, 0)
+            .single()
+            .map(|t| t.format("%H:%M").to_string())
+            .unwrap_or_else(|| "—".to_string()),
+    }
+}
+
+pub fn fmt_latency(ms: Option<u64>) -> String {
+    match ms {
+        None => "—".to_string(),
+        Some(m) if m >= 1000 => format!("{:.1} s", m as f64 / 1000.0),
+        Some(m) => format!("{m} ms"),
+    }
+}
+
+pub fn short(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(n).collect::<String>())
+    }
+}
+
+/// 上下文窗口：token 数 → 128K / 1M
+pub fn fmt_tokens(n: Option<u64>) -> String {
+    match n {
+        None => "—".to_string(),
+        Some(v) if v >= 1_000_000 => format!("{:.1}M", v as f64 / 1_000_000.0),
+        Some(v) if v >= 1000 => format!("{}K", v / 1000),
+        Some(v) => format!("{v}"),
+    }
+}
+
+// ── 表格行内按钮 ─────────────────────────────────────────────────────
+
+/// 表格行内按钮的紧凑内边距。
+///
+/// egui 默认 `button_padding` 是 8×4，一个 14px 的图标按钮会被撑成 30×24，
+/// 一行放 6 个操作按钮就吃掉 180px，把行高和列宽都挤变形。行内按钮统一走这个
+/// 作用域，内边距压到 3×2，按钮尺寸交给图标字号和 `min_size` 决定。
+pub fn compact<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = Vec2::new(3.0, 2.0);
+        add(ui)
+    })
+    .inner
+}

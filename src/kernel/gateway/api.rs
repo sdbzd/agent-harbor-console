@@ -1,0 +1,1091 @@
+//! HTTP 端点：每个 `fetch_*` 对应一个 `/admin/*` 路由。
+//! 纯逻辑，不碰 egui。
+
+use serde_json::Value;
+use std::collections::HashMap;
+use std::time::Duration;
+
+use super::dto::*;
+use super::parse::{
+    parse_day, parse_life, parse_model, parse_model_usage, parse_status, parse_summary,
+    s, i, strs, u,
+};
+
+pub fn fetch(base: &str) -> Snapshot {
+    let url = format!("{}/admin/status", base.trim_end_matches('/'));
+    match super::auth::request("GET", &url).timeout(Duration::from_secs(6)).call() {
+        Ok(resp) => match resp.into_json::<Value>() {
+            Ok(v) => parse_status(v),
+            Err(e) => Snapshot::err(format!("响应解析失败: {e}")),
+        },
+        Err(ureq::Error::Status(code, _)) => Snapshot::err(format!("HTTP {code}")),
+        Err(e) => Snapshot::err(format!("{e}")),
+    }
+}
+
+fn url_of(base: &str, path: &str) -> String {
+    format!("{}{}", base.trim_end_matches('/'), path)
+}
+
+/// POST 动作（validate / restore / refresh）。provider 名与 key_id（指纹）均为 URL 安全字符。
+pub fn post_url(base: &str, path: &str) -> Result<String, String> {
+    match super::auth::request("POST", &url_of(base, path))
+        .timeout(Duration::from_secs(30))
+        .call()
+    {
+        Ok(resp) => resp.into_string().map_err(|e| e.to_string()),
+        Err(ureq::Error::Status(code, resp)) => {
+            let body = resp.into_string().unwrap_or_default();
+            Err(format!("HTTP {code} {}", truncate(&body, 120)))
+        }
+        Err(e) => Err(truncate(&e.to_string(), 160)),
+    }
+}
+
+/// POST JSON（添加密钥：{"key": "...", "tier": "free"|"paid"}）
+pub fn post_json(base: &str, path: &str, body: Value) -> Result<String, String> {
+    match super::auth::request("POST", &url_of(base, path))
+        .timeout(Duration::from_secs(30))
+        .send_json(body)
+    {
+        Ok(resp) => resp.into_string().map_err(|e| e.to_string()),
+        Err(ureq::Error::Status(code, resp)) => {
+            let body = resp.into_string().unwrap_or_default();
+            Err(format!("HTTP {code} {}", truncate(&body, 160)))
+        }
+        Err(e) => Err(truncate(&e.to_string(), 160)),
+    }
+}
+
+/// PUT JSON（编辑密钥：替换 key 值，{"key": "..."}）
+pub fn put_json(base: &str, path: &str, body: Value) -> Result<String, String> {
+    match super::auth::request("PUT", &url_of(base, path))
+        .timeout(Duration::from_secs(30))
+        .send_json(body)
+    {
+        Ok(resp) => resp.into_string().map_err(|e| e.to_string()),
+        Err(ureq::Error::Status(code, resp)) => {
+            let body = resp.into_string().unwrap_or_default();
+            Err(format!("HTTP {code} {}", truncate(&body, 160)))
+        }
+        Err(e) => Err(truncate(&e.to_string(), 160)),
+    }
+}
+
+/// DELETE（删除密钥）
+pub fn delete_url(base: &str, path: &str) -> Result<String, String> {
+    match super::auth::request("DELETE", &url_of(base, path))
+        .timeout(Duration::from_secs(30))
+        .call()
+    {
+        Ok(resp) => resp.into_string().map_err(|e| e.to_string()),
+        Err(ureq::Error::Status(code, resp)) => {
+            let body = resp.into_string().unwrap_or_default();
+            Err(format!("HTTP {code} {}", truncate(&body, 160)))
+        }
+        Err(e) => Err(truncate(&e.to_string(), 160)),
+    }
+}
+
+/// GET JSON（读取单把 key 的完整值，用于复制：GET /admin/providers/{p}/keys/{id} → {"key": "..."}）
+pub fn get_json(base: &str, path: &str) -> Result<Value, String> {
+    match super::auth::request("GET", &url_of(base, path))
+        .timeout(Duration::from_secs(15))
+        .call()
+    {
+        Ok(resp) => resp.into_json::<Value>().map_err(|e| e.to_string()),
+        Err(ureq::Error::Status(code, _)) => Err(format!("HTTP {code}")),
+        Err(e) => Err(truncate(&e.to_string(), 160)),
+    }
+}
+
+fn truncate(x: &str, n: usize) -> String {
+    x.chars().take(n).collect()
+}
+
+/// 路径段百分号编码：模型名常含 `/`、`@`、空格等，直接拼进 URL 会破坏路径段。
+/// 实测 axum 0.8 对 `%2F` 在路由匹配后解码，故 `01-ai/yi-large` → `01-ai%2Fyi-large`。
+pub fn enc_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// 启用集（唯一事实来源）：GET /v1/models 返回的就是闸内模型。
+/// 集为空时网关 fail-open（返回发现目录），UI 上表现为「全部启用」，与真实行为一致。
+pub fn fetch_enabled_models(base: &str) -> Result<Vec<String>, String> {
+    let v = get_json(base, "/v1/models")?;
+    Ok(v.get("data")
+        .and_then(|d| d.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| m.get("id").and_then(|i| i.as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// RTK 压缩累计统计：GET /admin/keys → rtk_totals + rtk_enabled。
+/// harbor 0.3.0 起才有；旧网关端点 404 / 字段缺失 → Ok(None)（仪表盘不画卡），
+/// 网络错误才返回 Err。
+pub fn fetch_rtk(base: &str) -> Result<Option<super::RtkView>, String> {
+    let v = get_json(base, "/admin/keys")?;
+    let Some(t) = v.get("rtk_totals") else {
+        return Ok(None);
+    };
+    Ok(Some(super::RtkView {
+        enabled: v.get("rtk_enabled").and_then(|b| b.as_bool()).unwrap_or(false),
+        attempted: t.get("attempted").and_then(|x| x.as_u64()).unwrap_or(0),
+        replaced: t.get("replaced").and_then(|x| x.as_u64()).unwrap_or(0),
+        unchanged_or_failed: t
+            .get("unchanged_or_failed")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0),
+        saved_chars: t.get("saved_chars").and_then(|x| x.as_u64()).unwrap_or(0),
+        elapsed_ms: t.get("elapsed_ms").and_then(|x| x.as_u64()).unwrap_or(0),
+        requests: t.get("requests").and_then(|x| x.as_u64()).unwrap_or(0),
+    }))
+}
+
+/// 模型启用/停用（唯一控制点）：POST /admin/providers/{provider}/models/{model}/toggle
+pub fn toggle_model(base: &str, provider: &str, model: &str) -> Result<String, String> {
+    post_url(
+        base,
+        &format!(
+            "/admin/providers/{}/models/{}/toggle",
+            enc_segment(provider),
+            enc_segment(model)
+        ),
+    )
+}
+
+/// 刷新渠道模型（每把 key 做健康检查 + 发现新模型），随后拉取该渠道的最新模型清单。
+/// 供密钥页「刷新模型」弹窗使用：一次往返拿到「刷新摘要 + 该渠道模型行」。
+///
+/// 计数只认刷新响应里真实存在的整数字段；解析不出来时把原始响应前 200 字符
+/// 一并回传（`refresh.raw`），由 UI 如实显示「未知」，绝不拿 0 冒充。
+pub fn refresh_provider_models(base: &str, provider: &str) -> Result<Value, String> {
+    let raw = post_url(
+        base,
+        &format!("/admin/providers/{}/refresh", enc_segment(provider)),
+    )?;
+    let refresh: Value = match serde_json::from_str::<Value>(&raw) {
+        Ok(v @ Value::Object(_)) => v,
+        _ => serde_json::json!({ "raw": truncate(&raw, 200) }),
+    };
+    let all = get_json(base, "/admin/models/available")?;
+    let rows = all["models"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|m| m["provider"].as_str() == Some(provider))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Ok(serde_json::json!({ "refresh": refresh, "models": rows }))
+}
+
+/// 熔断器：全部重置
+pub fn cb_reset_all(base: &str) -> Result<String, String> {
+    post_url(base, "/admin/circuit-breakers/reset-all")
+}
+
+/// 熔断器：单个重置
+pub fn cb_reset(base: &str, key: &str) -> Result<String, String> {
+    post_url(
+        base,
+        &format!("/admin/circuit-breakers/{}/reset", enc_segment(key)),
+    )
+}
+
+/// 熔断器：强制打开
+pub fn cb_force_open(base: &str, key: &str) -> Result<String, String> {
+    post_url(
+        base,
+        &format!("/admin/circuit-breakers/{}/force-open", enc_segment(key)),
+    )
+}
+
+/// 保存当前配置到磁盘：POST /admin/save（无 body）
+pub fn save_state(base: &str) -> Result<String, String> {
+    post_url(base, "/admin/save")
+}
+
+/// 放行清单状态：GET /admin/models/allowlist
+
+pub fn fetch_allowlist(base: &str) -> Result<AllowlistView, String> {
+    let v = get_json(base, "/admin/models/allowlist")?;
+    Ok(AllowlistView {
+        enabled: v["enabled"].as_bool().unwrap_or(false),
+        count: v["count"].as_u64().unwrap_or(0) as usize,
+        entries: strs(&v["entries"]),
+        stale_count: v["stale_count"].as_u64().unwrap_or(0) as usize,
+        unreachable_count: v["unreachable_count"].as_u64().unwrap_or(0) as usize,
+        note: s(&v["note"]),
+    })
+}
+
+/// GET /admin/models/available — 全部模型（728 条，按模型名排序）
+pub fn fetch_models(base: &str) -> Result<Vec<ModelView>, String> {
+    let v = get_json(base, "/admin/models/available")?;
+    let arr = v["models"]
+        .as_array()
+        .ok_or_else(|| "响应缺少 models 数组".to_string())?;
+    let mut out: Vec<ModelView> = arr.iter().map(parse_model).collect();
+
+    // 近 7 天请求成功率：读 `/admin/metadata/usage?days=7`（请求级 model_usage）。
+    // 这是「方案 A」的列：零改动网关，只多一次 GET。
+    // 失败不影响主表 —— 拿不到就把成功率留空，UI 显示「—」。
+    let usage: HashMap<(String, String), (u64, u64)> =
+        get_json(base, "/admin/metadata/usage?days=7")
+            .ok()
+            .and_then(|u| {
+                u["usage"].as_array().map(|arr| {
+                    arr.iter()
+                        .filter_map(|e| {
+                            let provider = e["provider"].as_str()?.to_string();
+                            let model = e["model_id"].as_str()?.to_string();
+                            let req = e["total_requests"].as_u64().unwrap_or(0);
+                            let ok = e["total_success"].as_u64().unwrap_or(0);
+                            Some(((provider, model), (req, ok)))
+                        })
+                        .collect::<HashMap<_, _>>()
+                })
+            })
+            .unwrap_or_default();
+    for m in &mut out {
+        if let Some((req, ok)) = usage.get(&(m.provider.clone(), m.model.clone())) {
+            m.requests_7d = *req;
+            m.success_rate = if *req > 0 {
+                *ok as f64 / *req as f64
+            } else {
+                0.0
+            };
+        }
+    }
+
+    // 生成速度（tok/s）：读 `/admin/models/families`，variants[] 按 (provider, id)
+    // 关联到模型行。与成功率列同款「零改动网关，只多一次 GET」方案；
+    // 拿不到就留空，UI 显示「—」。
+    let perf: HashMap<(String, String), (f64, u64)> = get_json(base, "/admin/models/families")
+        .ok()
+        .and_then(|f| {
+            f["families"].as_array().map(|fams| {
+                fams.iter()
+                    .filter_map(|fam| fam["variants"].as_array())
+                    .flatten()
+                    .filter_map(|vt| {
+                        let provider = vt["provider"].as_str()?.to_string();
+                        let id = vt["id"].as_str()?.to_string();
+                        let t = vt["generation_tokens_per_second"].as_f64()?;
+                        let samples = vt["performance_samples"].as_u64().unwrap_or(0);
+                        Some(((provider, id), (t, samples)))
+                    })
+                    .collect::<HashMap<_, _>>()
+            })
+        })
+        .unwrap_or_default();
+    for m in &mut out {
+        if let Some((t, samples)) = perf.get(&(m.provider.clone(), m.model.clone())) {
+            m.tok_s = Some(*t);
+            m.perf_samples = Some(*samples);
+        }
+    }
+
+    out.sort_by(|a, b| {
+        a.model
+            .to_lowercase()
+            .cmp(&b.model.to_lowercase())
+            .then_with(|| a.provider.cmp(&b.provider))
+    });
+    Ok(out)
+}
+
+
+pub fn fetch_provider_models(base: &str, provider: &str) -> Result<ProviderModelsView, String> {
+    let path = format!("/admin/providers/{}/models", enc_segment(provider));
+    let v = get_json(base, &path)?;
+    let arr = v["models"]
+        .as_array()
+        .ok_or_else(|| "响应缺少 models 数组".to_string())?;
+    let mut models: Vec<ProviderModelView> = arr
+        .iter()
+        .map(|m| ProviderModelView {
+            id: s(&m["id"]),
+            enabled: m["enabled"].as_bool().unwrap_or(false),
+            available: m["available"].as_bool().unwrap_or(false),
+            key_count: u(&m["key_count"]),
+            context_window: m["context_window"].as_u64(),
+        })
+        .collect();
+    models.sort_by(|a, b| a.id.to_lowercase().cmp(&b.id.to_lowercase()));
+    Ok(ProviderModelsView {
+        provider: provider.to_string(),
+        enabled_count: u(&v["enabled_count"]),
+        total: u(&v["total"]),
+        models,
+    })
+}
+
+/// GET /admin/metadata — 元数据统计（错误分类 / 失败模型 / 学习到的限流）
+pub fn fetch_analytics(base: &str) -> Result<AnalyticsView, String> {
+    let v = get_json(base, "/admin/metadata")?;
+    let mut error_categories: Vec<(String, u64)> = v["error_categories"]
+        .as_object()
+        .map(|o| {
+            o.iter()
+                .map(|(k, x)| (k.clone(), x.as_u64().unwrap_or(0)))
+                .collect()
+        })
+        .unwrap_or_default();
+    error_categories.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut top_failing: Vec<(String, u64)> = v["top_failing_models"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|m| (s(&m["model"]), u(&m["errors"])))
+                .collect()
+        })
+        .unwrap_or_default();
+    top_failing.sort_by(|a, b| b.1.cmp(&a.1));
+    Ok(AnalyticsView {
+        total_models: u(&v["total_models"]),
+        usage_records: u(&v["usage_records"]),
+        error_total: u(&v["error_total"]),
+        learned_rate_limits: u(&v["learned_rate_limits"]),
+        with_vision: u(&v["with_vision"]),
+        with_pricing: u(&v["with_pricing"]),
+        with_context_window: u(&v["with_context_window"]),
+        synced_sources: u(&v["synced_sources"]),
+        error_categories,
+        top_failing,
+    })
+}
+
+/// GET /admin/config — 只读配置概览（用于设置页）
+pub fn fetch_config(base: &str) -> Result<ConfigView, String> {
+    let v = get_json(base, "/admin/config")?;
+    let routing = &v["routing"];
+    let adaptive = &v["adaptive_routing"];
+    let watcher = &v["watcher"];
+    let server = &v["server"];
+    let fallback: Vec<String> = v["fallback"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut agent_models: Vec<(String, String)> = v["agents"]
+        .as_object()
+        .map(|o| {
+            o.iter()
+                .map(|(k, x)| (k.clone(), s(&x["default_model"])))
+                .collect()
+        })
+        .unwrap_or_default();
+    agent_models.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(ConfigView {
+        strategy: s(&routing["strategy"]),
+        fail_threshold: u(&routing["fail_threshold"]),
+        cooldown_seconds: u(&routing["cooldown_seconds"]),
+        auto_discover: routing["auto_discover"].as_bool().unwrap_or(false),
+        adaptive_enabled: adaptive["enabled"].as_bool().unwrap_or(false),
+        candidate_limit: u(&adaptive["candidate_limit"]),
+        learning_window_days: u(&adaptive["learning_window_days"]),
+        allow_paid: adaptive["allow_paid"].as_bool().unwrap_or(false),
+        exclude_models: adaptive["exclude_models"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        fallback,
+        provider_count: v["providers"].as_object().map(|o| o.len()).unwrap_or(0),
+        model_count: v["models"].as_object().map(|o| o.len()).unwrap_or(0),
+        watcher_enabled: watcher["enabled"].as_bool().unwrap_or(false),
+        watcher_interval: u(&watcher["interval_seconds"]),
+        server_host: s(&server["host"]),
+        server_port: u(&server["port"]),
+        max_concurrent: u(&server["max_concurrent_requests"]),
+        request_timeout: u(&server["request_timeout"]),
+        log_level: s(&server["log_level"]),
+        agent_models,
+    })
+}
+
+/// 后台轮询线程：默认每 3s 拉一次 /admin/status，收到 Cmd 立即重拉。
+/// 数据经 channel 进 UI 线程；网络永不阻塞 UI。
+
+pub fn fetch_usage(
+    base: &str,
+    range: DashboardRange,
+    heat_range: HeatRange,
+) -> Result<UsageView, String> {
+    let window = range.days();
+    let daily = get_json(base, "/admin/metadata/usage/daily?days=7")?;
+    let days: Vec<DayView> = daily["days"]
+        .as_array()
+        .map(|a| a.iter().map(parse_day).collect())
+        .unwrap_or_default();
+    let hours = get_json(base, "/admin/metadata/usage/hourly?hours=24")
+        .ok()
+        .and_then(|v| {
+            v["hours"].as_array().map(|a| {
+                a.iter()
+                    .map(|h| HourView {
+                        hour: s(&h["hour"]),
+                        requests: u(&h["total_requests"]),
+                        errors: u(&h["total_errors"]),
+                    })
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    // 汇总 + 按模型用量：按所选窗口过滤（网关按 model_usage.date 过滤后再聚合）
+    let meta = get_json(base, &format!("/admin/metadata/usage?days={window}"))
+        .unwrap_or(Value::Null);
+    let life = parse_life(&meta["lifetime"]);
+    let summary = parse_summary(&meta["summary"]);
+    let mut models: Vec<ModelUsage> = meta["usage"]
+        .as_array()
+        .map(|a| a.iter().map(parse_model_usage).collect())
+        .unwrap_or_default();
+    models.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
+    // 活跃天数 / 连续活跃天数：固定 365 天窗口，不随热力图档位变化
+    let long_days: Vec<DayView> = get_json(base, "/admin/metadata/usage/daily?days=365")
+        .ok()
+        .and_then(|v| {
+            v["days"]
+                .as_array()
+                .map(|a| a.iter().map(parse_day).collect())
+        })
+        .unwrap_or_default();
+    // 热力图数据：按热力图档位取，复用已有请求，避免重复往返
+    //   - 年 → 复用 long_days（365 天）
+    //   - 7日 → 复用上面 summary 的 7 天
+    //   - 月 → 单独拉 30 天
+    //   - 日 → 没有日级分桶，改用 hours（24 个小时桶），heat_days 留空
+    let heat_days = match heat_range {
+        HeatRange::Year => long_days.clone(),
+        HeatRange::Week => days.clone(),
+        HeatRange::Month => get_json(base, "/admin/metadata/usage/daily?days=30")
+            .ok()
+            .and_then(|v| {
+                v["days"]
+                    .as_array()
+                    .map(|a| a.iter().map(parse_day).collect())
+            })
+            .unwrap_or_default(),
+        HeatRange::Day => Vec::new(),
+    };
+    Ok(UsageView {
+        days,
+        hours,
+        life,
+        long_days,
+        heat_days,
+        heat_range,
+        summary,
+        models,
+        range,
+    })
+}
+
+// ── 可靠性 ───────────────────────────────────────────────────────────
+
+pub fn fetch_analysis(base: &str) -> Result<AnalysisView, String> {
+    let v = get_json(base, "/admin/metadata/attempts/analyze?limit=200")?;
+    let a = &v["analysis"];
+    let mut top_error_categories: Vec<(String, u64)> = a["top_error_categories"]
+        .as_array()
+        .map(|x| {
+            x.iter()
+                .map(|e| (s(&e["category"]), u(&e["count"])))
+                .collect()
+        })
+        .unwrap_or_default();
+    top_error_categories.sort_by(|a, b| b.1.cmp(&a.1));
+    let recommendations = strs(&a["recommendations"]);
+    let hot_deployments = a["hot_deployments"]
+        .as_array()
+        .map(|x| {
+            x.iter()
+                .map(|h| HotDep {
+                    deployment: s(&h["deployment"]),
+                    provider: s(&h["provider"]),
+                    model_id: s(&h["model_id"]),
+                    key_id: s(&h["key_id"]),
+                    attempts: u(&h["attempts"]),
+                    failures: u(&h["failures"]),
+                    last_error_category: s(&h["last_error_category"]),
+                    last_http_status: h["last_http_status"].as_u64(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(AnalysisView {
+        total_attempts: u(&a["total_attempts"]),
+        successful_attempts: u(&a["successful_attempts"]),
+        failed_attempts: u(&a["failed_attempts"]),
+        fallback_attempts: u(&a["fallback_attempts"]),
+        top_error_categories,
+        recommendations,
+        hot_deployments,
+    })
+}
+
+pub fn fetch_attempts(base: &str) -> Result<Vec<AttemptView>, String> {
+    let v = get_json(base, "/admin/metadata/attempts?limit=200")?;
+    Ok(v["attempts"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|x| AttemptView {
+                    id: u(&x["id"]),
+                    provider: s(&x["provider"]),
+                    model_id: s(&x["model_id"]),
+                    key_id: s(&x["key_id"]),
+                    attempt_index: u(&x["attempt_index"]),
+                    success: x["success"].as_bool().unwrap_or(false),
+                    fallback: x["fallback"].as_bool().unwrap_or(false),
+                    http_status: x["http_status"].as_u64(),
+                    error_category: s(&x["error_category"]),
+                    error_message: s(&x["error_message"]),
+                    cooldown_seconds: u(&x["cooldown_seconds"]),
+                    created_at: i(&x["created_at"]).unwrap_or(0),
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+pub fn fetch_deployments(base: &str) -> Result<Vec<DeploymentView>, String> {
+    let v = get_json(base, "/admin/metadata/deployments")?;
+    Ok(v["deployments"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|x| DeploymentView {
+                    provider: s(&x["provider"]),
+                    model_id: s(&x["model_id"]),
+                    key_id: s(&x["key_id"]),
+                    success_count: u(&x["success_count"]),
+                    error_count: u(&x["error_count"]),
+                    consecutive_failures: u(&x["consecutive_failures"]),
+                    last_error_category: s(&x["last_error_category"]),
+                    last_http_status: x["last_http_status"].as_u64(),
+                    last_error_at: i(&x["last_error_at"]),
+                    last_success_at: i(&x["last_success_at"]),
+                    cooldown_until: i(&x["cooldown_until"]),
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+pub fn fetch_errors(base: &str) -> Result<Vec<ErrRow>, String> {
+    let v = get_json(base, "/admin/metadata/errors")?;
+    Ok(v["errors"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|x| ErrRow {
+                    category: s(&x["category"]),
+                    provider: s(&x["provider"]),
+                    model_id: s(&x["model_id"]),
+                    total: u(&x["total"]),
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+// ── 元数据 / 知识库 ──────────────────────────────────────────────────
+
+pub fn fetch_meta_models(base: &str) -> Result<Vec<MetaModelView>, String> {
+    let v = get_json(base, "/admin/metadata/models")?;
+    Ok(v["models"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|x| MetaModelView {
+                    provider: s(&x["provider"]),
+                    model_id: s(&x["model_id"]),
+                    display_name: s(&x["display_name"]),
+                    context_window: x["context_window"].as_u64(),
+                    max_completion_tokens: x["max_completion_tokens"].as_u64(),
+                    pricing_prompt: x["pricing_prompt"].as_f64(),
+                    pricing_completion: x["pricing_completion"].as_f64(),
+                    supports_tools: x["supports_tools"].as_bool().unwrap_or(false),
+                    supports_vision: x["supports_vision"].as_bool().unwrap_or(false),
+                    supports_reasoning: x["supports_reasoning"].as_bool().unwrap_or(false),
+                    modality: s(&x["architecture_modality"]),
+                    last_updated_at: i(&x["last_updated_at"]),
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+pub fn fetch_sync(base: &str) -> Result<Vec<SyncView>, String> {
+    let v = get_json(base, "/admin/metadata/sync")?;
+    Ok(v["sources"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|x| SyncView {
+                    source: s(&x["source_name"]),
+                    items_found: u(&x["items_found"]),
+                    items_updated: u(&x["items_updated"]),
+                    last_sync_at: i(&x["last_sync_at"]),
+                    error: x["error_message"].as_str().map(String::from),
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+pub fn fetch_families(base: &str) -> Result<Vec<FamilyView>, String> {
+    let v = get_json(base, "/admin/models/families")?;
+    Ok(v["families"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|x| {
+                    // tok/s 取该 family 所有变体里的最大值（family 是跨 provider 的同源模型组，
+                    // 用户关心的是「这个模型最快能跑多快」）。
+                    let mut max_tok_s: Option<f64> = None;
+                    let mut max_samples: Option<u64> = None;
+                    if let Some(variants) = x["variants"].as_array() {
+                        for vt in variants {
+                            if let Some(t) = vt["generation_tokens_per_second"].as_f64() {
+                                max_tok_s = Some(max_tok_s.map_or(t, |m| m.max(t)));
+                            }
+                            if let Some(n) = vt["performance_samples"].as_u64() {
+                                max_samples = Some(max_samples.map_or(n, |m| m.max(n)));
+                            }
+                        }
+                    }
+                    FamilyView {
+                        id: s(&x["id"]),
+                        provider_count: u(&x["provider_count"]),
+                        providers: strs(&x["providers"]),
+                        max_context_window: x["max_context_window"].as_u64(),
+                        max_tok_s,
+                        max_performance_samples: max_samples,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+pub fn fetch_tasks(base: &str) -> Result<Vec<TaskView>, String> {
+    let v = get_json(base, "/admin/metadata/tasks?days=7")?;
+    Ok(v["tasks"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|x| TaskView {
+                    agent: s(&x["agent"]),
+                    model_id: s(&x["model_id"]),
+                    provider: s(&x["provider"]),
+                    request_count: u(&x["request_count"]),
+                    success_count: u(&x["success_count"]),
+                    error_count: u(&x["error_count"]),
+                    avg_latency_ms: u(&x["avg_latency_ms"]),
+                    prompt_tokens: u(&x["prompt_tokens"]),
+                    completion_tokens: u(&x["completion_tokens"]),
+                    last_used_at: i(&x["last_used_at"]),
+                    task_kind: s(&x["task_kind"]),
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+// ── 路由 ─────────────────────────────────────────────────────────────
+
+pub fn fetch_routes(base: &str) -> Result<Vec<RouteView>, String> {
+    let v = get_json(base, "/admin/routing/routes")?;
+    Ok(v["routes"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|x| RouteView {
+                    name: s(&x["name"]),
+                    kind: s(&x["kind"]),
+                    route_prefix: s(&x["route_prefix"]),
+                    chat_route: s(&x["chat_route"]),
+                    models_route: s(&x["models_route"]),
+                    providers: strs(&x["providers"]),
+                    agents: strs(&x["agents"]),
+                    enabled: x["enabled"].as_bool().unwrap_or(true),
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+pub fn fetch_groups(base: &str) -> Result<Vec<RouteGroupView>, String> {
+    let v = get_json(base, "/admin/routing/groups")?;
+    Ok(v["groups"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|x| RouteGroupView {
+                    name: s(&x["name"]),
+                    route_prefix: s(&x["route_prefix"]),
+                    provider_names: strs(&x["provider_names"]),
+                    agents: strs(&x["agents"]),
+                    providers: x["providers"]
+                        .as_array()
+                        .map(|p| {
+                            p.iter()
+                                .map(|g| GroupProvView {
+                                    name: s(&g["name"]),
+                                    configured: g["configured"].as_bool().unwrap_or(false),
+                                    enabled: g["enabled"].as_bool().unwrap_or(false),
+                                    health: s(&g["health_status"]),
+                                    available_keys: u(&g["available_keys"]),
+                                    total_keys: u(&g["total_keys"]),
+                                    models_count: u(&g["models_count"]),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+pub fn fetch_circuits(base: &str) -> Result<Vec<CircuitView>, String> {
+    let v = get_json(base, "/admin/circuit-breakers")?;
+    Ok(v["circuit_breakers"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|x| CircuitView {
+                    key: s(&x["key"]),
+                    state: s(&x["state"]),
+                    failure_count: u(&x["failure_count"]),
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+// ── 热重载 ───────────────────────────────────────────────────────────
+
+/// GET /admin/hot-reload — 结构未知，展平为 键 → 值 供 UI 展示
+pub fn fetch_hot_reload(base: &str) -> Result<Vec<(String, String)>, String> {
+    let v = get_json(base, "/admin/hot-reload")?;
+    let mut out = Vec::new();
+    flatten("", &v, &mut out);
+    Ok(out)
+}
+
+
+fn flatten(prefix: &str, v: &Value, out: &mut Vec<(String, String)>) {
+    match v {
+        Value::Object(m) => {
+            for (k, x) in m {
+                let key = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                flatten(&key, x, out);
+            }
+        }
+        Value::Array(a) => out.push((prefix.to_string(), format!("{} 项", a.len()))),
+        Value::String(s) => out.push((prefix.to_string(), s.clone())),
+        Value::Null => out.push((prefix.to_string(), "null".to_string())),
+        other => out.push((prefix.to_string(), other.to_string())),
+    }
+}
+
+// ── 事件流（SSE） ────────────────────────────────────────────────────
+/// 后台线程订阅 /admin/events，逐行解析 `data: {...}` 送入 channel。
+/// 断流后自动重连；UI 侧只读 channel，永不阻塞。
+
+fn jf64(v: &Value, key: &str, dflt: f64) -> f64 {
+    v.get(key).and_then(|x| x.as_f64()).unwrap_or(dflt)
+}
+
+/// GET {base}/admin/routing/strategy — 生效策略与评分快照
+
+pub fn fetch_strategy(base: &str) -> Result<StrategyView, String> {
+    let v = get_json(base, "/admin/routing/strategy")?;
+    let s = &v["scoring"];
+    let mut entries = Vec::new();
+    if let Some(arr) = v["entries"].as_array() {
+        for e in arr {
+            entries.push(StrategyEntryView {
+                provider: e["provider"].as_str().unwrap_or("").into(),
+                model: e["model"].as_str().unwrap_or("").into(),
+                score: e["score"].as_f64().unwrap_or(0.0),
+                reliability: e["reliability"].as_f64().unwrap_or(0.0),
+                speed: e["speed"].as_f64().unwrap_or(0.0),
+                intelligence: e["intelligence"].as_f64().unwrap_or(0.0),
+                headroom: e["headroom"].as_f64().unwrap_or(0.0),
+                penalty: e["penalty"].as_f64().unwrap_or(0.0),
+            });
+        }
+    }
+    Ok(StrategyView {
+        strategy_effective: v["strategy"]["effective"].as_str().unwrap_or("").into(),
+        strategy_config: v["strategy"]["config"].as_str().unwrap_or("").into(),
+        enabled: s["enabled"].as_bool().unwrap_or(true),
+        weight_reliability: jf64(s, "weight_reliability", 50.0),
+        weight_speed: jf64(s, "weight_speed", 25.0),
+        weight_intelligence: jf64(s, "weight_intelligence", 25.0),
+        min_reliability: jf64(s, "min_reliability", 0.0),
+        penalty_scale: jf64(s, "penalty_scale", 20.0),
+        entries,
+    })
+}
+
+/// PUT {base}/admin/routing/strategy — 调整策略/权重（网关立即生效并落盘）
+pub fn put_strategy(base: &str, body: Value) -> Result<Value, String> {
+    match super::auth::request("PUT", &url_of(base, "/admin/routing/strategy"))
+        .timeout(Duration::from_secs(15))
+        .send_json(body)
+    {
+        Ok(resp) => resp.into_json::<Value>().map_err(|e| e.to_string()),
+        Err(ureq::Error::Status(code, resp)) => Err(format!(
+            "HTTP {code} {}",
+            truncate(&resp.into_string().unwrap_or_default(), 160)
+        )),
+        Err(e) => Err(truncate(&e.to_string(), 160)),
+    }
+}
+
+// ── 日志（GET /admin/logs） ──────────────────────────────────────────
+
+/// 日志级别，顺序与网关 `log_ring::LEVELS` 一致（安静 → 吵）。
+
+pub struct LogQuery {
+    pub levels: Vec<String>,
+    pub q: String,
+    pub provider: String,
+    pub event: String,
+    pub since_id: u64,
+    pub limit: usize,
+}
+
+impl LogQuery {
+    pub fn path(&self) -> String {
+        let levels = if self.levels.is_empty() {
+            "info,warn,error".to_string()
+        } else {
+            self.levels.join(",")
+        };
+        let mut p = format!(
+            "/admin/logs?levels={}&limit={}",
+            enc_segment(&levels),
+            self.limit.max(1)
+        );
+        if !self.q.trim().is_empty() {
+            p.push_str(&format!("&q={}", enc_segment(self.q.trim())));
+        }
+        if !self.provider.trim().is_empty() {
+            p.push_str(&format!("&provider={}", enc_segment(self.provider.trim())));
+        }
+        if !self.event.trim().is_empty() {
+            p.push_str(&format!("&event={}", enc_segment(self.event.trim())));
+        }
+        if self.since_id > 0 {
+            p.push_str(&format!("&sinceId={}", self.since_id));
+        }
+        p
+    }
+}
+
+/// ISO-8601 → Unix 毫秒（网关返回 `2026-11-02T12:00:54.510Z`）。
+
+fn parse_iso_ms(v: &Value) -> i64 {
+    v.as_str()
+        .and_then(|x| chrono::DateTime::parse_from_rfc3339(x).ok())
+        .map(|d| d.timestamp_millis())
+        .unwrap_or(0)
+}
+
+/// GET {base}/admin/logs — 真实 tracing 事件（进程内环形缓冲）。
+/// ㉕ 请求轨迹(按 request_id 分组的节点序列)
+
+pub fn fetch_traces(base: &str, limit: usize) -> Result<(Vec<crate::trace_page::RequestTrace>, usize), String> {
+    let resp = super::auth::request("GET", &url_of(base, &format!("/admin/metadata/attempts/recent?limit={limit}")))
+        .timeout(Duration::from_secs(6))
+        .call()
+        .map_err(|e| match e {
+            ureq::Error::Status(code, _) => format!("HTTP {code}"),
+            other => truncate(&other.to_string(), 160),
+        })?;
+    let v: TracesWire = resp.into_json().map_err(|e| truncate(&e.to_string(), 160))?;
+    Ok((v.traces, v.total))
+}
+
+#[derive(serde::Deserialize)]
+
+struct TracesWire {
+    #[serde(default)]
+    traces: Vec<crate::trace_page::RequestTrace>,
+    #[serde(default)]
+    total: usize,
+}
+
+
+pub fn fetch_logs(base: &str, q: &LogQuery) -> Result<LogsView, String> {
+    let resp = super::auth::request("GET", &url_of(base, &q.path()))
+        .timeout(Duration::from_secs(6))
+        .call()
+        .map_err(|e| match e {
+            ureq::Error::Status(code, _) => format!("HTTP {code}"),
+            other => truncate(&other.to_string(), 160),
+        })?;
+    let v = resp.into_json::<Value>().map_err(|e| e.to_string())?;
+
+    let mut entries = Vec::new();
+    if let Some(arr) = v["entries"].as_array() {
+        for e in arr {
+            let mut fields = serde_json::Map::new();
+            if let Some(o) = e.as_object() {
+                for (k, val) in o {
+                    // 顶层已经建模的字段不再重复收进 fields
+                    if matches!(
+                        k.as_str(),
+                        "id" | "ts" | "level" | "source" | "message"
+                    ) {
+                        continue;
+                    }
+                    fields.insert(k.clone(), val.clone());
+                }
+            }
+            entries.push(LogEntryView {
+                id: u(&e["id"]),
+                ts_ms: parse_iso_ms(&e["ts"]),
+                level: s(&e["level"]),
+                source: s(&e["source"]),
+                message: s(&e["message"]),
+                fields,
+            });
+        }
+    }
+
+    let mut counts = [0u64; 4];
+    for (i, l) in LOG_LEVELS.iter().enumerate() {
+        counts[i] = u(&v["counts"][*l]);
+    }
+
+    Ok(LogsView {
+        entries,
+        next_id: u(&v["nextId"]),
+        counts,
+        capacity: u(&v["capacity"]),
+    })
+}
+
+
+// ── ㉖ 兜底规则可视化配置 + 链路诊断 ────────────────────────────────
+
+/// 兜底候选(与网关 ModelAlias 同构:provider 可为空串)
+
+pub fn fetch_fallbacks(base: &str) -> Result<Vec<(String, Vec<FallbackAlias>)>, String> {
+    let resp = super::auth::request("GET", &url_of(base, "/admin/routing/fallbacks"))
+        .timeout(Duration::from_secs(10))
+        .call()
+        .map_err(|e| truncate(&e.to_string(), 160))?;
+    let v: Value = resp.into_json().map_err(|e| truncate(&e.to_string(), 160))?;
+    let mut rows: Vec<(String, Vec<FallbackAlias>)> = v
+        .get("fallbacks")
+        .and_then(|f| serde_json::from_value::<std::collections::HashMap<
+            String,
+            Vec<FallbackAlias>,
+        >>(f.clone())
+        .ok())
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(rows)
+}
+
+/// PUT /admin/routing/fallbacks → 整表替换(保存后热生效+落盘)
+pub fn put_fallbacks(base: &str, rows: &[(String, Vec<FallbackAlias>)]) -> Result<(), String> {
+    let mut map = serde_json::Map::new();
+    for (trigger, chain) in rows {
+        if trigger.trim().is_empty() || chain.is_empty() {
+            continue; // 空行不提交(网关侧同规则:空候选链会被丢弃)
+        }
+        map.insert(
+            trigger.trim().to_string(),
+            serde_json::to_value(chain).map_err(|e| e.to_string())?,
+        );
+    }
+    put_json(base, "/admin/routing/fallbacks", serde_json::json!({ "fallbacks": map }))?;
+    Ok(())
+}
+
+/// GET /admin/routing/diagnostics/resolve?model=X → 决策链 JSON(原样透传,
+/// trace 页渲染:解析形态/渠道逐闸判定/配置vs实际兜底链/allow_paid)
+pub fn fetch_diagnostics(base: &str, model: &str) -> Result<Value, String> {
+    let path = format!("/admin/routing/diagnostics/resolve?model={}", urlencode(model));
+    let resp = super::auth::request("GET", &url_of(base, &path))
+        .timeout(Duration::from_secs(12))
+        .call()
+        .map_err(|e| truncate(&e.to_string(), 160))?;
+    resp.into_json().map_err(|e| truncate(&e.to_string(), 160))
+}
+
+
+fn urlencode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+/// R49 渠道规则库：拉取全量（平台级预制行 + 各渠道显式覆盖行）。
+/// 返回网关原始 JSON：{platform_rules:[...], providers:{name:[...]}}。
+pub fn fetch_provider_rules(base: &str) -> Result<Value, String> {
+    get_json(base, "/admin/provider-rules")
+}
+
+/// R49 渠道规则库：名字级 upsert（source=manual，优先于平台级预制行）。
+/// 网关同步循环每周期重读规则库——改完即生效，无需重启。
+pub fn put_provider_rule(
+    base: &str,
+    provider: &str,
+    rule_key: &str,
+    rule_value: &str,
+) -> Result<String, String> {
+    put_json(
+        base,
+        "/admin/provider-rules",
+        serde_json::json!({
+            "provider": provider,
+            "rule_key": rule_key,
+            "rule_value": rule_value,
+        }),
+    )
+}

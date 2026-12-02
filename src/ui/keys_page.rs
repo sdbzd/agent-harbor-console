@@ -1,0 +1,1238 @@
+use crate::kernel::i18n;
+use crate::config_io::{ConfigIo, Target};
+use crate::dialogs::{DeleteKey, EditKey, ExportState, KeyDetail};
+use crate::gateway::{Cmd, KeyView, ProviderView, Snapshot};
+use crate::theme::{self, *};
+use crate::widgets::{compact, fmt_num, switch, switch_sized};
+use egui::containers::scroll_area::ScrollBarVisibility;
+use egui::{Button, Color32, CornerRadius, Frame, Margin, RichText, Stroke};
+use egui_phosphor::regular as ph;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::mpsc::Sender;
+use std::time::Instant;
+
+/// 读盘节流：网关每 10s 轮询 mtime，控制台 2s 重读足够跟上。
+const RELOAD_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// 页面交互状态（由 App 持有，跨帧保留）
+///
+/// 启停状态**全部来自文件真值**（`config.yaml` 的 `enabled` / `disabled_keys`），
+/// 不再有本地假开关。用户裁定 2026-11-03：`config.yaml` 与 `keys.yaml` 直读直写。
+pub struct KeysUi {
+    pub search: String,
+    pub filter: usize, // 0 全部 1 健康 2 有问题 3 已停用
+    pub open: HashMap<String, bool>,
+    /// 渠道级启停 —— `config.yaml` 的 `providers.<name>.enabled`
+    pub prov_enabled: HashMap<String, bool>,
+    /// key 级停用 —— `config.yaml` 的 `providers.<name>.disabled_keys`（存指纹）
+    pub key_disabled: HashMap<String, Vec<String>>,
+    /// 直读直写句柄
+    pub io: ConfigIo,
+    /// 上次读盘时刻（节流用）
+    pub loaded_at: Option<Instant>,
+    /// 最近一次读写失败；不吞掉，显示在页顶
+    pub io_error: Option<String>,
+    pub delete_confirm: Option<DeleteKey>, // 行内「删除」→ 模态确认弹窗
+    pub detail: Option<KeyDetail>,         // 行内「详情」→ 模态详情弹窗
+    pub adding: Option<AddKey>,            // 添加密钥弹窗
+    pub add_provider: Option<AddProvider>, // 添加自定义渠道弹窗
+    pub editing: Option<EditKey>,          // 编辑密钥弹窗
+    pub exporting: Option<ExportState>, // 导出弹窗
+    pub picker: Option<ModelPicker>,       // 刷新模型弹窗（多选启用）
+    /// 视图模式：false=分组（渠道分区卡片，默认）/ true=列表（全渠道平铺表格）
+    pub list_mode: bool,
+    /// 列表模式的排序列（点表头切换；再点同列翻转向）
+    pub sort: KeysSort,
+    pub sort_asc: bool,
+}
+
+/// 列表模式可排序列。「操作」列不参与排序（用户 2026-12-02 裁决）。
+#[derive(Clone, Copy, PartialEq)]
+pub enum KeysSort {
+    Provider,
+    Key,
+    Status,
+    Rpm,
+    Rpd,
+    Tpm,
+    Tpd,
+    Tier,
+    NextProbe,
+}
+
+/// 模型选择弹窗的一行（来自 `/admin/models/available` 的该渠道条目）
+#[derive(Clone)]
+pub struct PickerRow {
+    pub model: String,
+    pub status: String, // overall_status: available | degraded | unavailable | ...
+    pub enabled: bool,  // 刷新时的放行状态（用来算差异）
+    pub checked: bool,  // 当前勾选
+}
+
+/// 密钥页「刷新模型」弹窗状态
+pub struct ModelPicker {
+    pub provider: String,
+    pub loading: bool,
+    pub err: Option<String>,
+    pub note: String, // 刷新摘要（模型数 / 新发现数）
+    pub search: String,
+    pub rows: Vec<PickerRow>,
+}
+
+/// 弹窗后台任务的回传
+pub enum PickerMsg {
+    /// 刷新 + 拉取完成
+    Rows(Result<Value, String>),
+    /// 应用（toggle）完成
+    Applied(Result<String, String>),
+}
+
+impl Default for KeysUi {
+    fn default() -> Self {
+        Self {
+            search: String::new(),
+            filter: 0,
+            open: HashMap::new(),
+            prov_enabled: HashMap::new(),
+            key_disabled: HashMap::new(),
+            // 注意：这里必须跟 exe 走（ConfigIo::default() = default_config_dir()），
+            // 不能写死 DEFAULT_GATEWAY_DIR —— 那指向仓库目录，而网关读的是部署目录，
+            // 于是密钥页的开关会写进没人读的那份 config.yaml，点完毫无反应。
+            io: ConfigIo::default(),
+            loaded_at: None,
+            io_error: None,
+            delete_confirm: None,
+            detail: None,
+            adding: None,
+            add_provider: None,
+            editing: None,
+            exporting: None,
+            list_mode: false,
+            sort: KeysSort::Provider,
+            sort_asc: true,
+            picker: None,
+        }
+    }
+}
+
+impl KeysUi {
+    /// 从文件重读启停状态。失败保留旧值并记错误，不静默清空。
+    pub fn reload(&mut self) {
+        match self.io.read_enabled() {
+            Ok(v) => self.prov_enabled = v,
+            Err(e) => self.io_error = Some(e),
+        }
+        match self.io.read_disabled_keys() {
+            Ok(v) => self.key_disabled = v,
+            Err(e) => self.io_error = Some(e),
+        }
+        self.loaded_at = Some(Instant::now());
+    }
+
+    /// 节流重读。写完之后调用 `reload()` 立即生效，不等节流。
+    pub fn maybe_reload(&mut self) {
+        let due = match self.loaded_at {
+            Some(t) => t.elapsed() >= RELOAD_INTERVAL,
+            None => true,
+        };
+        if due {
+            self.reload();
+        }
+    }
+
+    /// 渠道是否启用。文件里没有的渠道按启用处理（网关默认值）。
+    pub fn provider_on(&self, provider: &str) -> bool {
+        self.prov_enabled.get(provider).copied().unwrap_or(true)
+    }
+
+    /// 这把 key 是否被停用。
+    pub fn key_off(&self, provider: &str, key_id: &str) -> bool {
+        self.key_disabled
+            .get(provider)
+            .is_some_and(|v: &Vec<String>| v.iter().any(|id| id == key_id))
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct AddKey {
+    pub provider: String,
+    pub key: String,
+    pub tier_paid: bool,
+}
+
+/// 渠道类型下拉：`(yaml 里的 type 值, 界面显示名)`
+/// 显示名要翻译，所以是函数不是 const（`t()` 不能进 const）。
+pub fn provider_kinds() -> [(&'static str, &'static str); 7] {
+    [
+        ("openai_compatible", i18n::t("OpenAI 兼容")),
+        ("github_models", "GitHub Models"),
+        ("nvidia", "NVIDIA NIM"),
+        ("gemini", "Google Gemini"),
+        ("huggingface", "HuggingFace"),
+        ("ollama", "Ollama"),
+        ("cloudflare", "Cloudflare"),
+    ]
+}
+
+/// 「添加渠道」弹窗：在 `config.yaml` 的 `providers` 段新建自定义渠道，
+/// 可选地把第一把 key 写进 `keys.yaml`。
+#[derive(Clone)]
+pub struct AddProvider {
+    pub name: String,
+    pub kind: usize,      // PROVIDER_KINDS 下标
+    pub base_url: String,
+    pub health_model: String,
+    pub timeout_secs: u32,
+    pub auth: usize,      // 0 = Authorization: Bearer / 1 = x-api-key
+    pub paid: bool,       // key_tier: paid / free
+    pub enabled: bool,
+    pub key: String,
+    pub error: Option<String>,
+}
+
+impl AddProvider {
+    pub fn new() -> Self {
+        Self {
+            name: String::new(),
+            kind: 0,
+            base_url: String::new(),
+            health_model: String::new(),
+            timeout_secs: 30,
+            auth: 0,
+            paid: false,
+            enabled: true,
+            key: String::new(),
+            error: None,
+        }
+    }
+}
+
+/// 连接断开横幅（保留最后已知数据继续显示）
+pub fn offline_banner(ui: &mut egui::Ui, err: &str, last_age_secs: u64) {
+    Frame::new()
+        .fill(Color32::from_rgb(0xFD, 0xF0, 0xEE))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0xF0, 0xC8, 0xC2)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                theme::dot(ui, RED, 4.0);
+                ui.label(
+                    RichText::new(i18n::tf("连接断开：{} —— 显示最后已知状态（{}s 前）", &[&err, &last_age_secs]))
+                    .small()
+                    .color(RED),
+                );
+            });
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn show(
+    ui: &mut egui::Ui,
+    snap: &Snapshot,
+    base: &str,
+    cmd_tx: &Sender<Cmd>,
+    act_tx: &Sender<Result<String, String>>,
+    export_tx: &Sender<Result<String, String>>,
+    copy_tx: &Sender<String>,
+    detail_tx: &Sender<Result<Value, String>>,
+    picker_tx: &Sender<PickerMsg>,
+    kui: &mut KeysUi,
+) {
+    // 2s 节流重读启停状态（文件真值）
+    kui.maybe_reload();
+
+    // 网关对 `enabled: false` 的渠道整体跳过，`/admin/status` 里根本没有它们。
+    // 控制台既然能直读 config.yaml，就把这些渠道补出来——否则关掉就再也点不开了。
+    // 刚新建的渠道在网关热加载（10s）之前也不在 `/admin/status` 里，同样补出来。
+    let mut all: Vec<ProviderView> = snap.providers.clone();
+    for (name, enabled) in &kui.prov_enabled {
+        if all.iter().any(|p| &p.name == name) {
+            continue;
+        }
+        let st = if *enabled { "unknown" } else { "disabled" };
+        all.push(ProviderView {
+            name: name.clone(),
+            status: st.to_string(),
+            computed_status: st.to_string(),
+            ..Default::default()
+        });
+    }
+
+    // 过滤：状态 + 搜索（provider 名或 key 掩码）
+    let q = kui.search.trim().to_lowercase();
+    let visible: Vec<(&ProviderView, Vec<&KeyView>)> = all
+        .iter()
+        .filter(|p| provider_matches(p, kui.filter))
+        .map(|p| {
+            let keys: Vec<&KeyView> = if q.is_empty() || p.name.to_lowercase().contains(&q) {
+                p.keys.iter().collect()
+            } else {
+                p.keys
+                    .iter()
+                    .filter(|k| k.masked.to_lowercase().contains(&q))
+                    .collect()
+            };
+            (p, keys)
+        })
+        .filter(|(p, keys)| q.is_empty() || !keys.is_empty() || p.name.to_lowercase().contains(&q))
+        .collect();
+    let n_prov = visible.len();
+    let n_keys: usize = visible.iter().map(|(_, ks)| ks.len()).sum();
+
+    Frame::new()
+        .inner_margin(Margin { left: 28, right: 28, top: 14, bottom: 20, ..Default::default() })
+        .show(ui, |ui| {
+            // 页面级滚动条不绘制、不占宽度；滚动条交给表格自己
+            egui::ScrollArea::vertical()
+                .scroll_bar_visibility(ScrollBarVisibility::AlwaysVisible)
+                .show(ui, |ui| {
+                // ── 页头：标题 + 描述 + 行动按钮（检查全部 / 导出 / ＋添加密钥） ──
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(i18n::t("密钥")).size(24.0).strong());
+                        ui.label(
+                            RichText::new(
+                                i18n::t("各提供方的凭据：健康状态与操作（状态源 /admin/status，启停源 config.yaml / keys.yaml 直读）"),
+                            )
+                            .small()
+                            .color(TEXT_MUTED),
+                        );
+                        ui.label(
+                            RichText::new(i18n::tf("配置文件目录 {}", &[&kui.io.dir().display()]))
+                            .monospace()
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if primary_button(ui, i18n::t("＋ 添加密钥")).clicked() {
+                            let first = visible.first().map(|(p, _)| p.name.clone()).unwrap_or_default();
+                            kui.adding = Some(AddKey { provider: first, key: String::new(), tier_paid: false });
+                        }
+                        if outline_button(ui, i18n::t("＋ 添加渠道")).clicked() {
+                            kui.add_provider = Some(AddProvider::new());
+                        }
+                        if outline_button(ui, i18n::t("导出")).clicked() {
+                            let items: Vec<(String, String, String)> = visible
+                                .iter()
+                                .flat_map(|(p, keys)| {
+                                    keys.iter().map(move |k| (p.name.clone(), k.key_id.clone(), k.masked.clone()))
+                                })
+                                .collect();
+                            kui.exporting = Some(ExportState::new(items.clone()));
+                            crate::dialogs::spawn_export_fetch(base.to_string(), items, export_tx.clone());
+                        }
+                        if outline_button(ui, i18n::t("检查全部")).clicked() {
+                            let mut n = 0usize;
+                            for (p, keys) in &visible {
+                                for k in keys.iter() {
+                                    let b = base.to_string();
+                                    let prov = p.name.clone();
+                                    let kid = k.key_id.clone();
+                                    let act = act_tx.clone();
+                                    let cmd = cmd_tx.clone();
+                                    let delay = std::time::Duration::from_millis(150 * n as u64);
+                                    std::thread::spawn(move || {
+                                        std::thread::sleep(delay);
+                                        let r = crate::gateway::post_url(
+                                            &b,
+                                            &format!("/admin/providers/{prov}/keys/{kid}/validate"),
+                                        )
+                                        .map(|_| i18n::t("批量验证已触发").to_string());
+                                        let _ = act.send(r);
+                                        let _ = cmd.send(Cmd::Refresh);
+                                    });
+                                    n += 1;
+                                }
+                            }
+                            if n > 0 {
+                                let _ = act_tx.send(Ok(i18n::tf("已触发 {} 把密钥的验证", &[&n])));
+                            }
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+
+                // ── 读写出错：不吞，摆在页顶 ──
+                if let Some(err) = kui.io_error.clone() {
+                    Frame::new()
+                        .fill(Color32::from_rgb(0xFD, 0xF0, 0xEE))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0xF0, 0xC8, 0xC2)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                theme::dot(ui, RED, 4.0);
+                                ui.label(
+                                    RichText::new(i18n::tf("配置文件读写失败：{}", &[&err]))
+                                        .small()
+                                        .color(RED),
+                                );
+                                if ui
+                                    .add(
+                                        Button::new(RichText::new(i18n::t("关闭")).small().color(TEXT_MUTED))
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::NONE),
+                                    )
+                                    .clicked()
+                                {
+                                    kui.io_error = None;
+                                }
+                            });
+                        });
+                    ui.add_space(8.0);
+                }
+
+                // ── Tab 分段（提供方） + 已配置数 ──
+                ui.horizontal(|ui| {
+                    Frame::new()
+                        .stroke(Stroke::new(1.0_f32, BORDER))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(3, 3))
+                        .show(ui, |ui| {
+                            pill(ui, i18n::t("提供方"), true);
+                        });
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(i18n::tf("已配置 {} 个提供方", &[&all.len()]))
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
+                });
+                ui.add_space(14.0);
+
+                // ── 筛选行 ──
+                ui.horizontal(|ui| {
+                    ui.add_sized([250.0, 26.0], egui::TextEdit::singleline(&mut kui.search).hint_text(i18n::t("筛选提供方或密钥…")));
+                    ui.add_space(6.0);
+                    kui.filter = segmented_flat(ui, &[i18n::t("全部"), i18n::t("健康"), i18n::t("有问题"), i18n::t("已禁用")], kui.filter);
+                    // 视图模式切换：分组（渠道分区卡）/ 列表（平铺表格）。切换即落盘偏好。
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .stroke(Stroke::new(1.0_f32, BORDER))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(3, 3))
+                        .show(ui, |ui| {
+                            let idx = if kui.list_mode { 1 } else { 0 };
+                            let picked = segmented_flat(ui, &[i18n::t("分组"), i18n::t("列表")], idx);
+                            let want_list = picked == 1;
+                            if want_list != kui.list_mode {
+                                kui.list_mode = want_list;
+                                if let Err(e) = crate::kernel::store::settings::save_keys_list_mode(want_list) {
+                                    kui.io_error = Some(e.to_string());
+                                }
+                            }
+                        });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(i18n::tf("{} 个提供方 · {} 个密钥", &[&n_prov, &n_keys]))
+                                .small()
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                });
+                ui.add_space(10.0);
+
+                // ── 视图：分组（渠道分区）或列表（全渠道平铺表格）──
+                if kui.list_mode {
+                    keys_table(
+                        ui, &visible, base, cmd_tx, act_tx, copy_tx, detail_tx, picker_tx, kui,
+                    );
+                } else if n_prov == 0 {
+                    ui.add_space(30.0);
+                    ui.label(RichText::new(i18n::t("没有匹配的提供方")).color(TEXT_MUTED));
+                } else {
+                    for (p, keys) in &visible {
+                        provider_section(
+                            ui, p, keys, base, cmd_tx, act_tx, copy_tx, detail_tx, picker_tx, kui,
+                        );
+                        ui.add_space(14.0);
+                    }
+                }
+            });
+        });
+}
+
+/// 打开「刷新模型」弹窗：后台跑渠道刷新 + 拉取该渠道模型清单，结果经 picker_tx 回传。
+fn open_picker(kui: &mut KeysUi, base: &str, name: &str, picker_tx: &Sender<PickerMsg>) {
+    kui.picker = Some(ModelPicker {
+        provider: name.to_string(),
+        loading: true,
+        err: None,
+        note: String::new(),
+        search: String::new(),
+        rows: Vec::new(),
+    });
+    let b = base.to_string();
+    let pname = name.to_string();
+    let ptx = picker_tx.clone();
+    std::thread::spawn(move || {
+        let r = crate::gateway::refresh_provider_models(&b, &pname);
+        let _ = ptx.send(PickerMsg::Rows(r));
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn provider_section(
+    ui: &mut egui::Ui,
+    p: &ProviderView,
+    keys: &[&KeyView],
+    base: &str,
+    cmd_tx: &Sender<Cmd>,
+    act_tx: &Sender<Result<String, String>>,
+    copy_tx: &Sender<String>,
+    detail_tx: &Sender<Result<Value, String>>,
+    picker_tx: &Sender<PickerMsg>,
+    kui: &mut KeysUi,
+) {
+    let open = *kui.open.get(&p.name).unwrap_or(&true);
+    let ok_count = p.keys.iter().filter(|k| k.status == "available").count();
+
+    // 分区头：名称 + 徽章 + 健康数 | ··· 收起
+    ui.horizontal(|ui| {
+        // 开关：provider 级（大号）。直写 `config.yaml` 的 `enabled:`。
+        // 网关遇到 `enabled: false` 会整体跳过该渠道，其下所有 key 自然不可用——
+        // 所以级联不需要往 disabled_keys 里写一堆指纹，视觉上跟着关即可。
+        let mut on = kui.provider_on(&p.name);
+        let resp = switch(ui, &mut on)
+            .on_hover_text(i18n::t("渠道启用/停用（写 config.yaml 的 enabled，网关 10s 内热重载）"));
+        if resp.changed() {
+            match kui.io.mutate(Target::Config, &p.name, |e| {
+                e.set_scalar("enabled", if on { "true" } else { "false" })
+            }) {
+                Ok(()) => {
+                    kui.prov_enabled.insert(p.name.clone(), on);
+                    kui.io_error = None;
+                    let _ = act_tx.send(Ok(i18n::tf("{} 已{}", &[&p.name, &if on { i18n::t("已启用") } else { i18n::t("已停用") }])));
+                }
+                Err(e) => {
+                    kui.io_error = Some(e.clone());
+                    let _ = act_tx.send(Err(e));
+                }
+            }
+        }
+        ui.add_space(2.0);
+        ui.label(RichText::new(&p.name).size(15.0).strong());
+        badge(ui, &p.total_keys.to_string());
+        ui.add_space(4.0);
+        theme::dot(ui, if ok_count > 0 { GREEN } else { RED }, 4.0);
+        ui.label(
+            RichText::new(i18n::tf("{} 个正常", &[&ok_count]))
+                .small()
+                .color(if ok_count > 0 { GREEN } else { RED }),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(
+                    Button::new(
+                        RichText::new(if open { i18n::t("收起") } else { i18n::t("展开") })
+                            .small()
+                            .color(TEXT_MUTED),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE),
+                )
+                .clicked()
+            {
+                let e = kui.open.entry(p.name.clone()).or_insert(true);
+                *e = !*e;
+            }
+            if ui
+                .add(
+                    Button::new(RichText::new(i18n::t("刷新模型")).small().color(TEXT_MUTED))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(1.0_f32, BORDER)),
+                )
+                .on_hover_text(i18n::t("刷新该渠道的模型清单，并多选要启用的模型"))
+                .clicked()
+            {
+                open_picker(kui, base, &p.name, picker_tx);
+            }
+            ui.menu_button("···", |ui| {
+                if ui.button(i18n::t("刷新模型清单")).clicked() {
+                    ui.close();
+                    open_picker(kui, base, &p.name, picker_tx);
+                }
+                if ui.button(i18n::t("测试连通性")).clicked() {
+                    ui.close();
+                    let b = base.to_string();
+                    let name = p.name.clone();
+                    let act = act_tx.clone();
+                    let cmd = cmd_tx.clone();
+                    std::thread::spawn(move || {
+                        let r =
+                            crate::gateway::post_url(&b, &format!("/admin/providers/{name}/test"))
+                                .map(|body| i18n::tf("测试 {}：{}", &[&name, &brief(&body)]));
+                        let _ = act.send(r);
+                        let _ = cmd.send(Cmd::Refresh);
+                    });
+                }
+                ui.separator();
+                let (pl, pc) = provider_status_meta(&p.computed_status);
+                ui.label(
+                    RichText::new(i18n::tf("状态：{} · 延迟 {}", &[&pl, &fmt_latency(p.latency_ms)]))
+                        .small()
+                        .color(pc),
+                );
+                if let Some(err) = &p.last_error {
+                    ui.label(RichText::new(short(err, 80)).small().color(RED));
+                }
+            });
+        });
+    });
+    ui.add_space(6.0);
+
+    if !open {
+        return;
+    }
+
+    // 密钥列表卡片
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(6, 4))
+        .show(ui, |ui| {
+            if keys.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(i18n::t("（无密钥）")).small().color(TEXT_MUTED));
+                });
+            }
+            for (i, k) in keys.iter().enumerate() {
+                if i > 0 {
+                    ui.separator();
+                }
+                key_row(
+                    ui, p, k, base, cmd_tx, act_tx, copy_tx, detail_tx, picker_tx, kui,
+                );
+            }
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn key_row(
+    ui: &mut egui::Ui,
+    p: &ProviderView,
+    k: &KeyView,
+    base: &str,
+    cmd_tx: &Sender<Cmd>,
+    act_tx: &Sender<Result<String, String>>,
+    copy_tx: &Sender<String>,
+    detail_tx: &Sender<Result<Value, String>>,
+    picker_tx: &Sender<PickerMsg>,
+    kui: &mut KeysUi,
+) {
+    Frame::new()
+        .inner_margin(Margin::symmetric(8, 7))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                // 开关：key 级（小号，与渠道级区分层级）。直写 `config.yaml` 的
+                // `disabled_keys`（存指纹）。上级渠道停用时开关强制为关且不可点 ——
+                // 级联由上级单独控制，不重复往列表里写指纹。
+                let prov_on = kui.provider_on(&p.name);
+                // 上级停用时开关必须显示为关：否则会出现「渠道已关、密钥却还绿着」的假象。
+                let mut on = prov_on && !kui.key_off(&p.name, &k.key_id);
+                let resp = switch_sized(ui, &mut on, 26.0, 15.0, prov_on);
+                if resp.changed() {
+                    if let Err(e) = kui.io.mutate(Target::Config, &p.name, |e| {
+                        if on {
+                            e.list_remove("disabled_keys", &k.key_id)
+                        } else {
+                            e.list_add("disabled_keys", &k.key_id)
+                        }
+                    }) {
+                        let msg = e.clone();
+                        kui.io_error = Some(e);
+                        let _ = act_tx.send(Err(msg));
+                    } else {
+                        let list = kui.key_disabled.entry(p.name.clone()).or_default();
+                        if on {
+                            list.retain(|id| id != &k.key_id);
+                        } else if !list.contains(&k.key_id) {
+                            list.push(k.key_id.clone());
+                        }
+                        kui.io_error = None;
+                        let _ = act_tx.send(Ok(i18n::tf("{} 的密钥 {} 已{}", &[&p.name, &k.masked, &if on { i18n::t("已启用") } else { i18n::t("已停用") }])));
+                    }
+                }
+                if prov_on {
+                    resp.on_hover_text(
+                        i18n::t("密钥启用/停用（写 config.yaml 的 disabled_keys，网关 10s 内热重载）"),
+                    );
+                } else {
+                    resp.on_hover_text(i18n::t("渠道已停用，密钥一并停用"));
+                }
+
+                // 状态文案：本地已停用就立刻显示「已停用」，不等网关热重载
+                let (word, color) = if on {
+                    key_status_meta(&k.status)
+                } else {
+                    (i18n::t("已停用"), GRAY)
+                };
+                ui.add_space(2.0);
+
+                theme::dot(ui, color, 4.0);
+                ui.label(RichText::new(&k.masked).monospace().size(12.5));
+                ui.add_space(6.0);
+                ui.label(RichText::new(word).small().color(color));
+                // 追加不可用原因：状态词只回答「能不能用」，不回答「为什么」。
+                // 401 鉴权失败与 429 配额耗尽必须能区分，否则用户不知道该换 key 还是等额度。
+                if let Some(reason) = k
+                    .availability_reason
+                    .as_deref()
+                    .and_then(theme::key_reason_label)
+                {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("· {reason}"))
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
+                }
+                // 冷却倒计时：cooldown_until 在未来 → 显示剩余时间（每帧重算，egui 逐帧刷新天然实时）。
+                // 已过期（网关尚未跑下一轮 recover_expired）就不显示，避免负数误导。
+                if let Some(until) = k.cooldown_until {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    if until > now {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("· {} 后自动恢复", fmt_remaining(until - now)))
+                                .small()
+                                .color(TEXT_MUTED),
+                        );
+                    }
+                }
+                // 配额明细：与 key 同一行（用户 2026-12-02 裁定，不再占第二行）。
+                // 紧凑灰字：`· RPM 0/20 · RPD 86/1000 · TPM 0/— · TPD 27,617,581 · free`。
+                // 旧网关无这些字段 → 整段不渲染，零噪声。
+                if let Some(q) = quota_inline(k) {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(q).small().color(TEXT_MUTED));
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    key_actions(ui, p, k, &word, base, cmd_tx, act_tx, copy_tx, detail_tx, picker_tx, kui, false);
+                    ui.label(
+                        RichText::new(fmt_time(k.last_success_at))
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
+                });
+            });
+        });
+}
+
+/// 分组视图行内配额串（与 key 同一行的紧凑灰字）：
+/// `RPM 0/20 · RPD 86/1000 · TPM 0/— · TPD 27,617,581 · free`
+/// 旧网关无字段 → None（不渲染，行保持单行）。
+fn quota_inline(k: &KeyView) -> Option<String> {
+    let has_quota = k.rpm_used.is_some()
+        || k.rpm_limit.is_some()
+        || k.rpd_used.is_some()
+        || k.rpd_limit.is_some()
+        || k.tpm_used.is_some()
+        || k.tpm_limit.is_some()
+        || k.tpd_used.is_some()
+        || k.tpd_limit.is_some();
+    if !has_quota && k.tier.is_none() {
+        return None;
+    }
+    let q = |(used, limit): (Option<u64>, Option<u64>)| -> String {
+        match (used, limit) {
+            (None, None) => "—".to_string(),
+            (u, l) => format!(
+                "{}/{}",
+                u.map(fmt_num).unwrap_or_else(|| "?".into()),
+                l.map(fmt_num).unwrap_or_else(|| "—".into())
+            ),
+        }
+    };
+    let mut s = format!(
+        "RPM {} · RPD {}",
+        q((k.rpm_used, k.rpm_limit)),
+        q((k.rpd_used, k.rpd_limit))
+    );
+    if k.tpm_used.is_some() || k.tpm_limit.is_some() {
+        s.push_str(&format!(" · TPM {}", q((k.tpm_used, k.tpm_limit))));
+    }
+    if k.tpd_used.is_some() || k.tpd_limit.is_some() {
+        s.push_str(&format!(" · TPD {}", q((k.tpd_used, k.tpd_limit))));
+    }
+    if let Some(t) = &k.tier {
+        s.push_str(&format!(" · {t}"));
+    }
+    Some(s)
+}
+
+/// 单把 key 的行内操作按钮（恢复/详情/删除/验证/复制/编辑）。
+/// 分组视图与列表表格共用 —— 同一套动作、同一套接线，两处渲染不漂移。
+/// `picker_tx` + `with_models`：列表模式下额外给一个「刷新模型」按钮（分组模式的
+/// 刷新模型挂在渠道分区头上；列表没有分区头，缺了就没入口 —— 用户反馈）。
+#[allow(clippy::too_many_arguments)]
+fn key_actions(
+    ui: &mut egui::Ui,
+    p: &ProviderView,
+    k: &KeyView,
+    word: &str,
+    base: &str,
+    cmd_tx: &Sender<Cmd>,
+    act_tx: &Sender<Result<String, String>>,
+    copy_tx: &Sender<String>,
+    detail_tx: &Sender<Result<Value, String>>,
+    picker_tx: &Sender<PickerMsg>,
+    kui: &mut KeysUi,
+    with_models: bool,
+) {
+    // 操作（自右向左布局）：删除 ← 恢复 ← 详情 ← 验证 ← 复制 ← 编辑
+    // 「删除」「详情」打开模态弹窗；「恢复」对应 freellmapi 行内启停开关的重新启用方向（gateway 无禁用 API）
+    if with_models && icon_btn(ui, ph::SPIRAL, i18n::t("刷新模型")).clicked() {
+        open_picker(kui, base, &p.name, picker_tx);
+    }
+    if !matches!(k.status.as_str(), "available" | "probing")
+        && icon_btn(ui, ph::ARROW_COUNTER_CLOCKWISE, i18n::t("恢复")).clicked()
+    {
+        let b = base.to_string();
+        let prov = p.name.clone();
+        let kid = k.key_id.clone();
+        let act = act_tx.clone();
+        let cmd = cmd_tx.clone();
+        std::thread::spawn(move || {
+            let r = crate::gateway::post_url(
+                &b,
+                &format!("/admin/providers/{prov}/keys/{kid}/restore"),
+            )
+            .map(|_| i18n::tf("已恢复 {} 的密钥（回探测）", &[&prov]));
+            let _ = act.send(r);
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            let _ = cmd.send(Cmd::Refresh);
+        });
+    }
+    if icon_btn(ui, ph::INFO, i18n::t("详情")).clicked() {
+        kui.detail = Some(KeyDetail {
+            provider: p.name.clone(),
+            key_id: k.key_id.clone(),
+            masked: k.masked.clone(),
+            status_word: word.to_string(),
+            usage: k.display_percent,
+            rpd_used: k.rpd_used,
+            rpd_limit: k.rpd_limit,
+            success: k.success_count,
+            fail: k.fail_count,
+            last_error: k.last_error_status,
+            data: None,
+            loading: true,
+        });
+        let b = base.to_string();
+        let prov = p.name.clone();
+        let kid = k.key_id.clone();
+        let dtx = detail_tx.clone();
+        std::thread::spawn(move || {
+            let r =
+                crate::gateway::get_json(&b, &format!("/admin/providers/{prov}/keys/{kid}"));
+            let _ = dtx.send(r);
+        });
+    }
+    if icon_btn(ui, ph::TRASH, i18n::t("删除")).clicked() {
+        kui.delete_confirm = Some(DeleteKey {
+            provider: p.name.clone(),
+            key_id: k.key_id.clone(),
+            masked: k.masked.clone(),
+        });
+    }
+    if icon_btn(ui, ph::SHIELD_CHECK, i18n::t("验证")).clicked() {
+        let b = base.to_string();
+        let prov = p.name.clone();
+        let kid = k.key_id.clone();
+        let act = act_tx.clone();
+        let cmd = cmd_tx.clone();
+        std::thread::spawn(move || {
+            let r = crate::gateway::post_url(
+                &b,
+                &format!("/admin/providers/{prov}/keys/{kid}/validate"),
+            )
+            .map(|_| i18n::t("验证已触发（状态稍后刷新）").to_string());
+            let _ = act.send(r);
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            let _ = cmd.send(Cmd::Refresh);
+        });
+    }
+    if icon_btn(ui, ph::COPY, i18n::t("复制")).clicked() {
+        // 直读 keys.yaml，不走网络
+        match kui.io.find_value(&p.name, &k.key_id) {
+            Ok(full) => {
+                let _ = copy_tx.send(full);
+            }
+            Err(e) => {
+                let _ = act_tx.send(Err(e));
+            }
+        }
+    }
+    if icon_btn(ui, ph::PENCIL, i18n::t("编辑")).clicked() {
+        // 预填直接读 keys.yaml，不走网络
+        let (draft, err) = match kui.io.find_value(&p.name, &k.key_id) {
+            Ok(v) => (v, None),
+            Err(e) => (String::new(), Some(e)),
+        };
+        kui.editing = Some(EditKey {
+            provider: p.name.clone(),
+            key_id: k.key_id.clone(),
+            masked: k.masked.clone(),
+            draft,
+            tier_paid: false,
+        });
+        if let Some(e) = err {
+            let _ = act_tx.send(Err(e));
+        }
+    }
+}
+
+// ── 列表模式（全渠道平铺表格，用户 2026-12-02 要求）──────────────────
+
+/// 列表模式：全渠道密钥平铺成一张表。列头可排序（再点同列翻转向），
+/// 「操作」列固定不排序（用户裁决）。行内操作与分组视图共用 `key_actions`。
+#[allow(clippy::too_many_arguments)]
+fn keys_table(
+    ui: &mut egui::Ui,
+    visible: &[(&ProviderView, Vec<&KeyView>)],
+    base: &str,
+    cmd_tx: &Sender<Cmd>,
+    act_tx: &Sender<Result<String, String>>,
+    copy_tx: &Sender<String>,
+    detail_tx: &Sender<Result<Value, String>>,
+    picker_tx: &Sender<PickerMsg>,
+    kui: &mut KeysUi,
+) {
+    use egui_extras::Column;
+    // 平铺 + 排序（稳定排序，同值保持渠道内原顺序）
+    let mut rows: Vec<(&ProviderView, &KeyView)> = visible
+        .iter()
+        .flat_map(|(p, ks)| ks.iter().map(move |k| (*p, *k)))
+        .collect();
+    let sort = kui.sort;
+    let asc = kui.sort_asc;
+    let opt_cmp =
+        |a: Option<u64>, b: Option<u64>| -> std::cmp::Ordering { a.unwrap_or(0).cmp(&b.unwrap_or(0)) };
+    rows.sort_by(|a, b| {
+        let (pa, ka) = (a.0, a.1);
+        let (pb, kb) = (b.0, b.1);
+        let ord = match sort {
+            KeysSort::Provider => {
+                pa.name.to_lowercase().cmp(&pb.name.to_lowercase()).then_with(|| ka.masked.cmp(&kb.masked))
+            }
+            KeysSort::Key => ka.masked.cmp(&kb.masked),
+            KeysSort::Status => ka.status.cmp(&kb.status),
+            KeysSort::Rpm => opt_cmp(ka.rpm_used, kb.rpm_used),
+            KeysSort::Rpd => opt_cmp(ka.rpd_used, kb.rpd_used),
+            KeysSort::Tpm => opt_cmp(ka.tpm_used, kb.tpm_used),
+            KeysSort::Tpd => opt_cmp(ka.tpd_used, kb.tpd_used),
+            KeysSort::Tier => ka
+                .tier
+                .as_deref()
+                .unwrap_or("")
+                .cmp(kb.tier.as_deref().unwrap_or("")),
+            KeysSort::NextProbe => opt_cmp(ka.next_probe_at, kb.next_probe_at),
+        };
+        if asc { ord } else { ord.reverse() }
+    });
+
+    // 列定义：(表头, 排序键, 可排序)。「操作」列 sortable=false，点击无响应。
+    let cols: Vec<(&str, Option<KeysSort>, bool)> = vec![
+        (i18n::t("渠道"), Some(KeysSort::Provider), true),
+        (i18n::t("密钥"), Some(KeysSort::Key), true),
+        (i18n::t("状态"), Some(KeysSort::Status), true),
+        (i18n::t("RPM"), Some(KeysSort::Rpm), true),
+        (i18n::t("RPD"), Some(KeysSort::Rpd), true),
+        (i18n::t("TPM"), Some(KeysSort::Tpm), true),
+        (i18n::t("TPD"), Some(KeysSort::Tpd), true),
+        (i18n::t("分级"), Some(KeysSort::Tier), true),
+        (i18n::t("下次探测"), Some(KeysSort::NextProbe), true),
+        (i18n::t("操作"), None, false),
+    ];
+    let cols_w: Vec<Column> = vec![
+        Column::auto(),         // 渠道
+        Column::initial(220.0), // 密钥（紧凑：只显示掩码）
+        Column::auto(),         // 状态
+        Column::auto(),         // RPM
+        Column::auto(),         // RPD
+        Column::auto(),         // TPM
+        Column::auto(),         // TPD
+        Column::auto(),         // 分级
+        Column::auto(),         // 下次探测
+        Column::auto(),         // 操作
+    ];
+    let sort_idx = cols.iter().position(|c| c.1 == Some(sort));
+    let header_h = ui.spacing().interact_size.y + 8.0;
+    let max_h = ui.available_height().max(160.0);
+    let table = crate::widgets::data_table(ui, "keys_table", &cols_w, max_h);
+
+    let mut sort_clicked: Option<KeysSort> = None;
+    let table = table.header(header_h, |mut header| {
+        for (i, (label, key, sortable)) in cols.iter().enumerate() {
+            let arrow = match sort_idx {
+                Some(s) if s == i => {
+                    if kui.sort_asc { " ↑" } else { " ↓" }
+                }
+                _ => "",
+            };
+            let text = RichText::new(format!("{label}{arrow}")).size(11.5).color(
+                if sort_idx == Some(i) { TEXT } else { TEXT_MUTED },
+            );
+            let (_, resp) = header.col(|ui| {
+                let r = ui.max_rect();
+                ui.painter().hline(
+                    r.x_range(),
+                    r.bottom() - 0.5,
+                    Stroke::new(1.0_f32, BORDER),
+                );
+                ui.label(text);
+            });
+            if *sortable && resp.clicked() {
+                sort_clicked = *key;
+            }
+        }
+    });
+
+    let row_h = 26.0; // 单行：掩码一行，配额在各自列里
+    table.body(|body| {
+        body.rows(row_h, rows.len(), |mut row| {
+            let (p, k) = rows[row.index()];
+            row.col(|ui| {
+                ui.label(RichText::new(&p.name).size(12.5));
+            });
+            row.col(|ui| {
+                ui.label(RichText::new(&k.masked).monospace().size(12.0));
+            });
+            // 状态：本地已停用优先（与分组视图同一口径）
+            let on = kui.provider_on(&p.name) && !kui.key_off(&p.name, &k.key_id);
+            let (word, color) = if on {
+                key_status_meta(&k.status)
+            } else {
+                (i18n::t("已停用"), GRAY)
+            };
+            row.col(|ui| {
+                theme::dot(ui, color, 4.0);
+                ui.label(RichText::new(word).small().color(color));
+            });
+            let q = |(used, limit): (Option<u64>, Option<u64>)| -> String {
+                match (used, limit) {
+                    (None, None) => "—".to_string(),
+                    (u, l) => format!(
+                        "{}/{}",
+                        u.map(fmt_num).unwrap_or_else(|| "?".into()),
+                        l.map(fmt_num).unwrap_or_else(|| "—".into())
+                    ),
+                }
+            };
+            row.col(|ui| {
+                ui.label(RichText::new(q((k.rpm_used, k.rpm_limit))).small().color(TEXT));
+            });
+            row.col(|ui| {
+                ui.label(RichText::new(q((k.rpd_used, k.rpd_limit))).small().color(TEXT));
+            });
+            row.col(|ui| {
+                ui.label(RichText::new(q((k.tpm_used, k.tpm_limit))).small().color(TEXT));
+            });
+            row.col(|ui| {
+                ui.label(RichText::new(q((k.tpd_used, k.tpd_limit))).small().color(TEXT));
+            });
+            row.col(|ui| {
+                match &k.tier {
+                    Some(t) => {
+                        let c = if t == "free" { GREEN } else { AMBER };
+                        ui.label(RichText::new(t.as_str()).small().color(c));
+                    }
+                    None => {
+                        ui.label(RichText::new("—").small().color(TEXT_MUTED));
+                    }
+                }
+            });
+            row.col(|ui| {
+                match k.next_probe_at {
+                    Some(at) => {
+                        ui.label(RichText::new(fmt_time(Some(at))).small().color(TEXT));
+                    }
+                    None => {
+                        ui.label(RichText::new("—").small().color(TEXT_MUTED));
+                    }
+                }
+            });
+            row.col(|ui| {
+                key_actions(ui, p, k, &word, base, cmd_tx, act_tx, copy_tx, detail_tx, picker_tx, kui, true);
+            });
+        });
+    });
+    // 点表头：同列翻转向，异列换列（升序起步）——与模型页同一交互
+    if let Some(s) = sort_clicked {
+        if kui.sort == s {
+            kui.sort_asc = !kui.sort_asc;
+        } else {
+            kui.sort = s;
+            kui.sort_asc = true;
+        }
+    }
+}
+
+// ── 小部件 ───────────────────────────────────────────────────────────
+
+fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        Button::new(RichText::new(label).color(Color32::WHITE).size(13.0))
+            .fill(PRIMARY)
+            .corner_radius(CornerRadius::same(6)),
+    )
+}
+
+/// 白底描边按钮（freellmapi 的 outline 按钮）
+fn outline_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        Button::new(RichText::new(label).color(TEXT).size(13.0))
+            .fill(CARD)
+            .stroke(Stroke::new(1.0_f32, BORDER))
+            .corner_radius(CornerRadius::same(6)),
+    )
+}
+
+/// 图标按钮（Phosphor 图标 + 悬停提示），行尾紧凑操作
+fn icon_btn(ui: &mut egui::Ui, icon: &str, tip: &str) -> egui::Response {
+    let resp = compact(ui, |ui| {
+        ui.add(
+            Button::new(RichText::new(icon).size(12.0).color(TEXT_MUTED))
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(4))
+                .min_size(egui::Vec2::new(16.0, 16.0)),
+        )
+    });
+    resp.on_hover_text(tip)
+}
+
+/// 黑色激活胶囊
+fn pill(ui: &mut egui::Ui, label: &str, active: bool) {
+    let btn = Button::new(RichText::new(label).small().color(if active {
+        Color32::WHITE
+    } else {
+        TEXT_MUTED
+    }))
+    .fill(if active {
+        PRIMARY
+    } else {
+        Color32::TRANSPARENT
+    })
+    .stroke(Stroke::NONE)
+    .corner_radius(CornerRadius::same(12));
+    ui.add(btn);
+}
+
+/// 无外框分段控件，返回新的选中索引
+fn segmented_flat(ui: &mut egui::Ui, options: &[&str], active: usize) -> usize {
+    let mut chosen = active;
+    ui.horizontal(|ui| {
+        for (i, o) in options.iter().enumerate() {
+            let sel = i == active;
+            let btn = Button::new(RichText::new(*o).small().color(if sel {
+                Color32::WHITE
+            } else {
+                TEXT_MUTED
+            }))
+            .fill(if sel { PRIMARY } else { Color32::TRANSPARENT })
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(12));
+            if ui.add(btn).clicked() {
+                chosen = i;
+            }
+        }
+    });
+    chosen
+}
+
+/// 可选中的小圆片（弹窗内使用；页面侧的同名实现见 dialogs.rs）
+#[allow(dead_code)]
+fn chip(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+    ui.add(
+        Button::new(RichText::new(label).small().color(if selected {
+            Color32::WHITE
+        } else {
+            TEXT
+        }))
+        .fill(if selected { PRIMARY } else { SECONDARY })
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(12)),
+    )
+}
+
+fn badge(ui: &mut egui::Ui, text: &str) {
+    Frame::new()
+        .fill(SECONDARY)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).small().color(TEXT_MUTED));
+        });
+}
+
+// ── 格式化 ───────────────────────────────────────────────────────────
+
+fn fmt_time(secs: Option<u64>) -> String {
+    use chrono::TimeZone;
+    match secs {
+        None => "—".to_string(),
+        Some(s) => chrono::Local
+            .timestamp_opt(s as i64, 0)
+            .single()
+            .map(|t| t.format("%H:%M").to_string())
+            .unwrap_or_else(|| "—".to_string()),
+    }
+}
+
+fn fmt_latency(ms: Option<u64>) -> String {
+    match ms {
+        None => "—".to_string(),
+        Some(m) if m >= 1000 => format!("{:.1} s", m as f64 / 1000.0),
+        Some(m) => format!("{} ms", m),
+    }
+}
+
+/// 冷却剩余时长格式化：<60s 显示秒，<1h 显示分秒，其余显示时分。
+fn fmt_remaining(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+fn provider_matches(p: &ProviderView, filter: usize) -> bool {
+    match filter {
+        1 => p.computed_status == "healthy",
+        2 => matches!(
+            p.computed_status.as_str(),
+            "degraded" | "exhausted" | "unhealthy"
+        ),
+        3 => p.computed_status == "disabled",
+        _ => true,
+    }
+}
+
+fn short(x: &str, n: usize) -> String {
+    if x.chars().count() <= n {
+        x.to_string()
+    } else {
+        format!("{}…", x.chars().take(n).collect::<String>())
+    }
+}
+
+fn brief(body: &str) -> String {
+    if body.contains("\"success\":true") || body.contains("\"success\": true") {
+        i18n::t("成功").to_string()
+    } else {
+        short(body, 60)
+    }
+}

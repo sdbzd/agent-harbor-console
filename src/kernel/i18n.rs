@@ -110,6 +110,13 @@ fn table() -> &'static HashMap<&'static str, &'static str> {
 ///
 /// 按页面分组，新增文案时把对应条目加到对应分组里。
 pub static EN: &[(&str, &str)] = &[
+    ("含匹配的失败尝试", "Matching failed attempt"),
+    ("清除筛选", "Clear filters"),
+    ("{} 条请求结果未知", "{} requests with unknown outcome"),
+    ("尝试记录", "Recorded attempts"),
+    ("查看此渠道的请求", "Inspect requests for this channel"),
+    ("查看此 Key 的请求", "Inspect requests for this key"),
+    ("Key 未知", "Unknown key"),
     ("近365天活跃统计", "Activity statistics: last 365 days"),
     ("固定请求：不在当前筛选或最新样本中", "Pinned request: outside the current filter or latest sample"),
     ("显示上次统计周期的数据", "Showing previous statistics period"),

@@ -353,8 +353,9 @@ pub fn fetch_models(base: &str) -> Result<Vec<ModelView>, String> {
                         .filter_map(|e| {
                             let provider = e["provider"].as_str()?.to_string();
                             let model = e["model_id"].as_str()?.to_string();
-                            let req = e["total_requests"].as_u64().unwrap_or(0);
-                            let ok = e["total_success"].as_u64().unwrap_or(0);
+                            let req = e["total_requests"].as_u64()?;
+                            let ok = e["total_success"].as_u64()?;
+                            if ok > req { return None; }
                             Some(((provider, model), (req, ok)))
                         })
                         .collect::<HashMap<_, _>>()
@@ -400,12 +401,7 @@ pub fn fetch_models(base: &str) -> Result<Vec<ModelView>, String> {
         }
     }
 
-    out.sort_by(|a, b| {
-        a.model
-            .to_lowercase()
-            .cmp(&b.model.to_lowercase())
-            .then_with(|| a.provider.cmp(&b.provider))
-    });
+    out.sort_by_cached_key(|m| (m.model.to_lowercase(), m.provider.clone()));
     Ok(out)
 }
 

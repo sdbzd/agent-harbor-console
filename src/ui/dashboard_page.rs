@@ -223,22 +223,7 @@ fn gateway_summary(ui: &mut Ui, snap: &Snapshot) {
     ];
     // 等宽卡片用 `ui.columns`：列宽由 egui 算（含间距），不手写
     // `(available_width - 36) / 4` 这类算式，也不留行尾多余间距。
-    dashboard_cards(ui, &cards);
-}
-
-/// Keep numbers and labels readable when the sidebar or DPI scaling reduces content width.
-fn dashboard_cards(ui: &mut Ui, cards: &[(&str, String, String, Color32)]) {
-    let cols = if ui.available_width() >= 860.0 { 4 }
-        else if ui.available_width() >= 360.0 { 2 } else { 1 };
-    for row in cards.chunks(cols) {
-        ui.columns(cols, |columns| {
-            for (i, (label, value, sub, color)) in row.iter().enumerate() {
-                let w = columns[i].available_width();
-                stat_card(&mut columns[i], w, label, value, sub, *color);
-            }
-        });
-        ui.add_space(8.0);
-    }
+    stat_grid(ui, &cards);
 }
 
 // ── ② 健康快照 ───────────────────────────────────────────────────────
@@ -365,7 +350,7 @@ fn metric_grid(ui: &mut Ui, usage: Option<&UsageView>, long_days: Option<&[DayVi
         (i18n::t("当前连续"), display(activity.map(|v| v.1)), i18n::t("近365天").to_string(), AMBER),
         (i18n::t("最长连续"), display(activity.map(|v| v.2)), i18n::t("近365天").to_string(), GREEN),
     ];
-    dashboard_cards(ui, &cards);
+    stat_grid(ui, &cards);
     ui.add_space(2.0);
     muted(
         ui,

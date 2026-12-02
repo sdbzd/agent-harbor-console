@@ -246,6 +246,21 @@ pub fn stat_card(ui: &mut Ui, width: f32, label: &str, value: &str, sub: &str, c
         });
 }
 
+/// Shared adaptive stat-card layout, based on logical content width.
+pub fn stat_grid(ui: &mut Ui, cards: &[(&str, String, String, Color32)]) {
+    let cols = if ui.available_width() >= 860.0 { 4 }
+        else if ui.available_width() >= 360.0 { 2 } else { 1 };
+    for row in cards.chunks(cols) {
+        ui.columns(cols, |columns| {
+            for (i, (label, value, sub, color)) in row.iter().enumerate() {
+                let width = columns[i].available_width();
+                stat_card(&mut columns[i], width, label, value, sub, *color);
+            }
+        });
+        ui.add_space(8.0);
+    }
+}
+
 /// 页头：大标题 + 副标题 + 右侧操作区
 pub fn page_header(ui: &mut Ui, title: &str, subtitle: &str, right: impl FnOnce(&mut Ui)) {
     // Keep page actions visible when a long subtitle or DPI scaling reduces width.

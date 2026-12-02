@@ -180,7 +180,7 @@ struct App {
     logs: logs_page::LogsState,
     trace: trace_page::TraceState,
     snapshot: Option<std::sync::Arc<Snapshot>>,
-    models: Option<Vec<ModelView>>,
+    models: Option<std::sync::Arc<Vec<ModelView>>>,
     models_loading: bool,
     models_err: Option<String>,
     /// 上次发起模型清单拉取的时刻（用于定时静默刷新）
@@ -1020,7 +1020,7 @@ impl eframe::App for App {
         while let Ok(r) = self.models_rx.try_recv() {
             self.models_loading = false;
             match r {
-                Ok(v) => { self.models = Some(v); self.models_err = None; }
+                Ok(v) => { self.models = Some(std::sync::Arc::new(v)); self.models_err = None; }
                 Err(e) => self.models_err = Some(e),
             }
         }
@@ -1280,7 +1280,7 @@ impl eframe::App for App {
                                 }
                                 Page::Analytics => self.refresh_analytics_tab(),
                                 Page::Logs => self.spawn_logs(true),
-                                Page::Trace => self.spawn_traces(),
+                                Page::Trace if self.trace.tab != 2 => self.spawn_traces(),
                                 Page::Settings => self.spawn_config(),
                                 Page::Strategy => self.spawn_strategy(),
                                 Page::Reliability => self.refresh_reliability_tab(),
@@ -1755,8 +1755,7 @@ impl eframe::App for App {
                     && self.models_refreshed_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
                     self.spawn_models();
                 }
-                let catalog: Vec<gateway::ModelView> =
-                    self.models.clone().unwrap_or_default();
+                let catalog = self.models.clone().unwrap_or_default();
                 let (act, fb_act) = strategy_page::show(
                     ui,
                     self.strategy.as_ref(),

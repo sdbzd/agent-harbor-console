@@ -92,35 +92,13 @@ fn tab_usage(ui: &mut Ui, usage: Option<&UsageView>, history: &crate::gateway::U
     let life_tokens = usage
         .map(|u| fmt_num(u.life.tokens()))
         .unwrap_or_else(|| "—".to_string());
-    ui.columns(4, |c| {
-        let w = c[0].available_width();
-        stat_card(&mut c[0], w, i18n::t("累计请求"), &total_display, i18n::t("次"), TEXT);
-        stat_card(
-            &mut c[1],
-            w,
-            i18n::t("成功率"),
-            &if total > 0 { format!("{rate:.1}%") } else { "—".to_string() },
-            "",
-            if total == 0 {
-                TEXT_MUTED
-            } else if rate >= 95.0 {
-                GREEN
-            } else if rate >= 60.0 {
-                AMBER
-            } else {
-                RED
-            },
-        );
-        stat_card(
-            &mut c[2],
-            w,
-            i18n::t("累计错误"),
-            &errors_display,
-            i18n::t("次"),
-            if errors > 0 { RED } else { TEXT_MUTED },
-        );
-        stat_card(&mut c[3], w, i18n::t("累计 token"), &life_tokens, "", TEXT);
-    });
+    stat_grid(ui, &[
+        (i18n::t("累计请求"), total_display, i18n::t("次").into(), TEXT),
+        (i18n::t("成功率"), if total > 0 { format!("{rate:.1}%") } else { "—".into() }, String::new(),
+            if total == 0 { TEXT_MUTED } else if rate >= 95.0 { GREEN } else if rate >= 60.0 { AMBER } else { RED }),
+        (i18n::t("累计错误"), errors_display, i18n::t("次").into(), if errors > 0 { RED } else { TEXT_MUTED }),
+        (i18n::t("累计 token"), life_tokens, String::new(), TEXT),
+    ]);
     ui.add_space(14.0);
 
     card(ui, |ui| {
@@ -229,20 +207,13 @@ fn tab_tasks(ui: &mut Ui, tasks: Option<&Vec<TaskView>>, aui: &mut AnalyticsUi) 
         .map(|t| t.prompt_tokens + t.completion_tokens)
         .sum();
     // 等宽卡片用 `ui.columns`：列宽由 egui 算（含间距），不手写算式，也不留行尾多余间距。
-    ui.columns(4, |c| {
-        let w = c[0].available_width();
-        stat_card(&mut c[0], w, i18n::t("任务记录"), &all.len().to_string(), i18n::t("条"), TEXT);
-        stat_card(&mut c[1], w, i18n::t("总请求"), &fmt_num(req), i18n::t("次"), TEXT);
-        stat_card(
-            &mut c[2],
-            w,
-            i18n::t("错误"),
-            &fmt_num(err),
-            i18n::t("次"),
-            if err > 0 { RED } else { TEXT_MUTED },
-        );
-        stat_card(&mut c[3], w, "token", &fmt_num(tok), "", TEXT);
-    });
+    let display = |value: u64| if tasks.is_some() { fmt_num(value) } else { "—".into() };
+    stat_grid(ui, &[
+        (i18n::t("任务记录"), display(all.len() as u64), i18n::t("条").into(), TEXT),
+        (i18n::t("总请求"), display(req), i18n::t("次").into(), TEXT),
+        (i18n::t("错误"), display(err), i18n::t("次").into(), if err > 0 { RED } else { TEXT_MUTED }),
+        ("token", display(tok), String::new(), TEXT),
+    ]);
     ui.add_space(12.0);
 
     ui.horizontal(|ui| {
@@ -335,13 +306,12 @@ fn tab_models(ui: &mut Ui, analytics: Option<&AnalyticsView>) {
     let learned = analytics
         .map(|a| fmt_num(a.learned_rate_limits))
         .unwrap_or_else(|| "—".to_string());
-    ui.columns(4, |c| {
-        let w = c[0].available_width();
-        stat_card(&mut c[0], w, i18n::t("错误总数"), &err_total, i18n::t("次"), RED);
-        stat_card(&mut c[1], w, i18n::t("失败模型"), &failing, i18n::t("个"), AMBER);
-        stat_card(&mut c[2], w, i18n::t("错误分类"), &cats, i18n::t("类"), TEXT);
-        stat_card(&mut c[3], w, i18n::t("学习到限流"), &learned, i18n::t("条"), TEXT);
-    });
+    stat_grid(ui, &[
+        (i18n::t("错误总数"), err_total, i18n::t("次").into(), RED),
+        (i18n::t("失败模型"), failing, i18n::t("个").into(), AMBER),
+        (i18n::t("错误分类"), cats, i18n::t("类").into(), TEXT),
+        (i18n::t("学习到限流"), learned, i18n::t("条").into(), TEXT),
+    ]);
     ui.add_space(14.0);
 
     ui.horizontal_top(|ui| {
@@ -442,13 +412,12 @@ fn tab_meta(ui: &mut Ui, snap: &Snapshot, analytics: Option<&AnalyticsView>) {
     let learned = analytics
         .map(|a| fmt_num(a.learned_rate_limits))
         .unwrap_or_else(|| "—".to_string());
-    ui.columns(4, |c| {
-        let w = c[0].available_width();
-        stat_card(&mut c[0], w, i18n::t("模型总数"), &models, i18n::t("个"), TEXT);
-        stat_card(&mut c[1], w, i18n::t("用量记录"), &usage_rec, i18n::t("条"), TEXT);
-        stat_card(&mut c[2], w, i18n::t("同步源"), &sources, i18n::t("个"), TEXT);
-        stat_card(&mut c[3], w, i18n::t("学习到限流"), &learned, i18n::t("条"), TEXT);
-    });
+    stat_grid(ui, &[
+        (i18n::t("模型总数"), models, i18n::t("个").into(), TEXT),
+        (i18n::t("用量记录"), usage_rec, i18n::t("条").into(), TEXT),
+        (i18n::t("同步源"), sources, i18n::t("个").into(), TEXT),
+        (i18n::t("学习到限流"), learned, i18n::t("条").into(), TEXT),
+    ]);
     ui.add_space(14.0);
 
     ui.horizontal(|ui| {

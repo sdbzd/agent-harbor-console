@@ -1418,12 +1418,12 @@ impl eframe::App for App {
                             Ok(true) => {
                                 let _ = self
                                     .act_tx
-                                    .send(Ok(i18n::tf("已从自动路由排除：{} / {}", &[&p, &m])));
+                                    .send(Ok(i18n::tf("已写入自动路由排除配置，待热加载：{} / {}", &[&p, &m])));
                             }
                             Ok(false) => {
                                 let _ = self
                                     .act_tx
-                                    .send(Ok(i18n::tf("已重新纳入自动路由：{} / {}", &[&p, &m])));
+                                    .send(Ok(i18n::tf("已写入自动路由恢复配置，待热加载：{} / {}", &[&p, &m])));
                             }
                             Err(e) => {
                                 let _ = self
@@ -1521,8 +1521,8 @@ impl eframe::App for App {
                         match d.save(&io) {
                             Ok(n) => {
                                 self.toast = Some((
-                                    i18n::tf("路由配置已保存（{} 项）", &[&n]),
-                                    theme::GREEN,
+                                    i18n::tf("路由配置已写入（{} 项），待网关热加载", &[&n]),
+                                    theme::AMBER,
                                     Instant::now(),
                                 ));
                                 let base = self.base_url.clone();
@@ -1532,9 +1532,11 @@ impl eframe::App for App {
                             Err(e) => self.toast = Some((e, theme::RED, Instant::now())),
                         }
                     }
-                    routes_page::RoutesAction::Note(msg) => {
-                        // 分组写入已在 routes_page 内经 ConfigIo 完成，这里只回执 + 让网关重载
-                        self.toast = Some((msg.clone(), theme::GREEN, Instant::now()));
+                    routes_page::RoutesAction::Note(Err(e)) => {
+                        self.toast = Some((e, theme::RED, Instant::now()));
+                    }
+                    routes_page::RoutesAction::Note(Ok(msg)) => {
+                        self.toast = Some((i18n::tf("本地配置已写入，待网关热加载：{}", &[&msg]), theme::AMBER, Instant::now()));
                         let base = self.base_url.clone();
                         // 启停是写 config.yaml 的，写complete后三张表都要跟新：
                         // 路由卡（rtt）、分组（rtg）、热重载视图（hot）
@@ -1642,14 +1644,11 @@ impl eframe::App for App {
                 );
                 match act {
                     settings_page::Action::Svc(a) => self.apply_svc(a),
-                    settings_page::Action::Note(msg) => {
-                        // 本地 config.yaml 写入回执（F1 回退链/Agent 模型）
-                        let col = if msg.contains("失败") || msg.contains("不存在") {
-                            theme::RED
-                        } else {
-                            theme::GREEN
-                        };
-                        self.toast = Some((msg, col, Instant::now()));
+                    settings_page::Action::Note(result) => {
+                        self.toast = Some(match result {
+                            Ok(msg) => (msg, theme::AMBER, Instant::now()),
+                            Err(e) => (e, theme::RED, Instant::now()),
+                        });
                     }
                     settings_page::Action::None => {}
                     settings_page::Action::ApplyUrl(u) => {

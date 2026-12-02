@@ -11,6 +11,12 @@ Use an isolated copy of the existing Gateway and configuration, or a safe mainte
 ## Actual runtime gate (not satisfied by CI)
 
 - [ ] Open the candidate on normal Windows desktop; dashboard, models, key list, logs and trace work.
+- [ ] Verify EXE/Explorer icon, window and taskbar icon, and notification-area icon; verify all tray states and localized menu items.
+- [ ] With Gateway stopped, start two Console instances concurrently; only one should launch the listener. Confirm already-running, occupied-port, bad-auth, missing-config and --no-autostart behavior.
+- [ ] Minimize, close to tray, restore by double-click and menu, then explicitly exit Console. Gateway remains running; disabling close-to-tray makes X exit. Confirm fallback if the native tray cannot initialize.
+- [ ] Restart Explorer in an isolated desktop session and verify the tray icon is recreated. Test tray start/stop/restart only in a safe environment.
+- [ ] Observe idle foreground, minimized, and tray states separately; compare network counts, CPU, GPU (Task Manager GPU engine), threads and memory. No business page fetches or periodic listener probes while hidden; one admin check per 30s/60s excluding an in-flight request or explicit operation.
+- [ ] Start a Playground stream, hide the window, confirm response completion and persistence, then restore. Check delayed background operation results on restore.
 - [ ] Start with Gateway offline; start it and verify notice auto-closes only after authenticated management success.
 - [ ] Stop/restart Gateway in a safe test environment; verify recovery, fresh data and log cursor reset.
 - [ ] Test incorrect management authentication in an isolated environment; public heartbeat must not close the notice.

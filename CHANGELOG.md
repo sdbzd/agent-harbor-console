@@ -10,6 +10,9 @@
 - Fix same-attempt filtering, model metric sort order and log cursor rewind handling.
 
 ### Improved
+- Windows desktop: one-shot local Gateway autostart with cross-process launch guard; persisted autostart and close-to-tray preferences; native notification-area menu and state icon.
+- Minimized and tray modes suspend page refresh, independent heartbeat and periodic listener probes; slow management polling and immediate refresh on restore. Explicit service operations continue to completion.
+- Unified generated application icon for EXE, window, taskbar and tray. Reuse the already locked Windows system bindings.
 - Reuse HTTP connections and repaint after asynchronous reads; coalesce repeated status refreshes with a minimum one-second quiet interval.
 - Refresh usage summary, 7-day, 24-hour and annual history independently. Annual history refreshes every five minutes, with month view reusing the latest 30 daily buckets.
 - Share immutable status/model snapshots. Reuse adaptive statistic cards in ordinary window layouts.

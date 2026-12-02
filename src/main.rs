@@ -2,6 +2,7 @@
 
 mod kernel;
 mod ui;
+mod desktop;
 
 // 内核层（纯逻辑，零 egui）。用 `pub use` 把旧路径原样保留，
 // 让 UI 文件在 Phase 1 一行都不用改：
@@ -118,6 +119,7 @@ struct App {
     repaint: kernel::repaint::Repaint,
     poll_mode: PollMode,
     startup_pending: bool,
+    desktop: desktop::Desktop,
     page: Page,
     titled: Option<Page>,
     nav_collapsed: bool,
@@ -315,8 +317,10 @@ impl App {
         let io = config_io::ConfigIo::new(PathBuf::from(&cfg_dir));
 
 
+        let desktop = desktop::Desktop::new(repaint.clone());
         Self {
             repaint: repaint.clone(),
+            desktop,
             poll_mode: PollMode::Foreground,
             startup_pending: stt.auto_start_gateway.unwrap_or(true) && !args.iter().any(|a| a == "--no-autostart"),
             page: start_page,
@@ -794,16 +798,29 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         playground_page::tick(ctx, &mut self.pui);
 
-        let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
-        let mode = if !minimized || self.startup_pending || self.svc.busy() || self.svc.starting.is_some() {
-            PollMode::Foreground
-        } else { PollMode::Minimized };
-        self.set_poll_mode(mode);
+        // Process native messages in logic, even with no visible UI.
+        for action in self.desktop.actions() {
+            match action {
+                desktop::Action::Open => {
+                    self.desktop.restore(ctx);
+                    self.refresh_after_reconnect();
+                    let _ = self.cmd_tx.send(Cmd::Refresh);
+                }
+                desktop::Action::Exit => self.desktop.exit(ctx),
+                desktop::Action::Start => self.apply_svc(gwsrv::SvcAction::Start, ctx),
+                desktop::Action::Stop => self.apply_svc(gwsrv::SvcAction::Stop, ctx),
+                desktop::Action::Restart => self.apply_svc(gwsrv::SvcAction::Restart, ctx),
+            }
+        }
+        if self.desktop.exiting() { return; }
+        self.desktop.handle_close(ctx, self.sui.close_to_tray);
+        let window_mode = self.desktop.mode(ctx);
+        let active_service = self.startup_pending || self.svc.busy() || self.svc.starting.is_some();
+        self.set_poll_mode(if active_service { PollMode::Foreground } else { window_mode });
 
         let service_was_busy = self.svc.busy();
-        let active_service = self.startup_pending || self.svc.busy() || self.svc.starting.is_some();
-        self.svc.scan_with_probe(false, !minimized || active_service);
-        if self.svc.local && (!minimized || active_service) {
+        self.svc.scan_with_probe(false, window_mode.foreground() || active_service);
+        if self.svc.local && (window_mode.foreground() || active_service) {
             ctx.request_repaint_after(Duration::from_millis(if active_service { 200 } else { 1500 }));
         }
         if let Some(result) = self.svc.msg.take() {
@@ -864,11 +881,25 @@ impl eframe::App for App {
                 ctx.request_repaint();
             }
         }
+        // Only validated management status is green.
+        let status = if self.svc.busy() || self.svc.starting.is_some() {
+            desktop::Status::Busy
+        } else if self.conn_ok {
+            desktop::Status::Ready
+        } else if self.connection.live == Some(true) || self.svc.running {
+            desktop::Status::Warning
+        } else {
+            desktop::Status::Offline
+        };
+        let managed = self.svc.local && self.svc.exe.is_some() && !self.svc.busy();
+        let running = self.svc.running || self.svc.has_child() || self.svc.api_ok || self.conn_ok;
+        self.desktop.update(status, managed && !running && self.svc.starting.is_none(),
+            managed && running);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if ctx.input(|i| i.viewport().minimized == Some(true)) { return; }
+        if self.desktop.exiting() || !self.desktop.mode(&ctx).foreground() { return; }
 
         while let Ok(r) = self.strategy_rx.try_recv() {
             self.strategy_loading = false;
@@ -2306,6 +2337,7 @@ fn main() -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Agent Harbor Console")
+            .with_icon(desktop::window_icon())
             .with_inner_size([1280.0, 840.0])
             .with_min_inner_size([860.0, 560.0]),
         ..Default::default()

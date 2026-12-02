@@ -40,6 +40,7 @@ pub struct KeysUi {
     pub editing: Option<EditKey>,          // 编辑密钥弹窗
     pub exporting: Option<ExportState>, // 导出弹窗
     pub picker_applying: bool,
+    pub navigate_to_provider: Option<String>,
     pub picker: Option<ModelPicker>,       // 刷新模型弹窗（多选启用）
     /// 视图模式：false=分组（渠道分区卡片，默认）/ true=列表（全渠道平铺表格）
     pub list_mode: bool,
@@ -117,6 +118,7 @@ impl Default for KeysUi {
             batch_check: None,
             picker: None,
             picker_applying: false,
+            navigate_to_provider: None,
         }
     }
 }
@@ -126,6 +128,8 @@ impl KeysUi {
         self.search = name.to_string();
         self.filter = 0;
         self.open.insert(name.to_string(), true);
+        // Show even a newly created provider whose runtime key list is not loaded yet.
+        self.list_mode = false;
     }
 
     /// 从文件重读启停状态。失败保留旧值并记错误，不静默清空。

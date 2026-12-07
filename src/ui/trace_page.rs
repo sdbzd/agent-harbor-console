@@ -23,6 +23,8 @@ pub struct AttemptNode {
     #[serde(default)]
     pub fallback: Option<bool>,
     #[serde(default)]
+    pub dispatched: Option<bool>,
+    #[serde(default)]
     pub created_at: i64,
 }
 
@@ -259,6 +261,7 @@ pub fn show(ui: &mut Ui, st: &mut TraceState) -> TraceAction {
                         st.filter = widgets::segmented(ui, &[i18n::t("全部"), i18n::t("单次成功"), i18n::t("多次尝试有成功"), i18n::t("尚无成功记录"), i18n::t("兜底"), i18n::t("未知")], st.filter);
                     });
                 });
+                widgets::muted(ui, i18n::t("点选请求，在详情中查看请求链路图"));
                 let query = st.search.trim().to_lowercase();
                 let rows: Vec<_> = st.traces.iter().filter(|r| matches(r, st.filter, st.provider.as_deref(), st.key.as_deref(), st.failed_attempts_only, &query)).collect();
                 let mut selected = st.expanded.clone();
@@ -359,6 +362,53 @@ fn request_table(ui: &mut Ui, rows: &[&RequestTrace], selected: &mut Option<Stri
     if rows.is_empty() { widgets::muted(ui, i18n::t("没有匹配的请求记录")); }
 }
 
+// This is dispatch sequence, not a time axis. Negative attempt indices are
+// admission records on the Gateway; do not draw them as outgoing requests.
+fn dispatch_path<'a>(nodes: &[&'a AttemptNode]) -> Vec<&'a AttemptNode> {
+    let mut path: Vec<_> = nodes.iter().copied().filter(|n| {
+        n.attempt_index > 0
+            && n.dispatched.unwrap_or_else(|| !matches!(
+                n.error_category.as_deref(), Some("no_available_key" | "circuit_open")
+            ))
+    }).collect();
+    path.sort_by_key(|n| n.attempt_index);
+    path
+}
+
+fn draw_attempt_graph(ui: &mut Ui, nodes: &[&AttemptNode]) {
+    widgets::section_title(ui, i18n::t("请求链路图"),
+        i18n::t("仅显示实际派发，按尝试序号连接，不代表耗时"));
+    let path = dispatch_path(nodes);
+    if path.is_empty() {
+        widgets::muted(ui, i18n::t("暂无已派发节点；其余记录见下方"));
+        return;
+    }
+    let mut previous = None;
+    for n in path {
+        let color = if n.success { theme::GREEN } else { theme::RED };
+        let row = ui.horizontal(|ui| {
+            ui.allocate_space(egui::vec2(18.0, 22.0));
+            ui.vertical(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("#{}", n.attempt_index)).monospace());
+                    ui.label(RichText::new(&n.provider).strong());
+                    ui.colored_label(color, if n.success { i18n::t("成功") } else { i18n::t("失败") });
+                    if n.fallback == Some(true) { ui.colored_label(theme::AMBER, i18n::t("兜底")); }
+                });
+                ui.add(egui::Label::new(RichText::new(&n.model).small().color(theme::TEXT_MUTED))
+                    .truncate()).on_hover_text(&n.model);
+            });
+        });
+        let center = row.response.rect.left_top() + egui::vec2(9.0, 11.0);
+        if let Some(p) = previous {
+            let cap = egui::vec2(0.0, 4.5);
+            ui.painter().line_segment([p + cap, center - cap], egui::Stroke::new(1.5, theme::TEXT_MUTED));
+        }
+        ui.painter().circle_filled(center, 4.5, color);
+        previous = Some(center);
+    }
+}
+
 fn detail(ui: &mut Ui, tr: &RequestTrace, diag_loading: bool) -> TraceAction {
     let mut action = TraceAction::None;
     let nodes = ordered(tr);
@@ -397,6 +447,8 @@ fn detail(ui: &mut Ui, tr: &RequestTrace, diag_loading: bool) -> TraceAction {
             widgets::kv(ui, i18n::t("最近成功尝试的模型"), &last.model);
         }
     });
+    ui.add_space(6.0);
+    widgets::section_card(ui, |ui| draw_attempt_graph(ui, &nodes));
     ui.add_space(6.0);
     widgets::section_card(ui, |ui| {
         widgets::section_title(ui, i18n::t("尝试记录"), "");
@@ -518,6 +570,55 @@ fn traffic(ui: &mut Ui, traces: &[RequestTrace]) -> Option<TrafficScope> {
 #[cfg(test)]
 mod trace_tests {
     use super::*;
+
+    #[test]
+    fn graph_draws_real_dispatches_in_sequence() {
+        let tr: RequestTrace = serde_json::from_value(serde_json::json!({
+            "request_id": "req-test", "success": true,
+            "attempts": [
+                {"attempt_index": 2, "provider": "backup", "model": "m", "success": true,
+                 "fallback": true, "dispatched": true, "created_at": 12},
+                {"attempt_index": -2, "provider": "negative-index", "model": "m", "success": false,
+                 "dispatched": true, "created_at": 12},
+                {"attempt_index": 3, "provider": "skipped-explicitly", "model": "m",
+                 "success": false, "dispatched": false},
+                {"attempt_index": 4, "provider": "legacy-skip", "model": "m",
+                 "success": false, "error_category": "no_available_key"},
+                {"attempt_index": 1, "provider": "primary", "model": "m", "success": false,
+                 "http_status": 429, "created_at": 15}
+            ]
+        })).unwrap();
+        let nodes = ordered(&tr);
+        let path = dispatch_path(&nodes);
+        assert_eq!(path.iter().map(|n| n.provider.as_str()).collect::<Vec<_>>(),
+            ["primary", "backup"]);
+        assert!(!path[0].success && path[1].success && path[1].fallback == Some(true));
+        assert!(dispatch_path(&[]).is_empty());
+
+        let ctx = egui::Context::default();
+        for width in [360.0, 850.0] {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO, egui::vec2(width, 640.0))), ..Default::default() };
+            let output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| draw_attempt_graph(ui, &nodes));
+            });
+            let mut markers = Vec::new();
+            let mut links = Vec::new();
+            for clipped in &output.shapes {
+                match &clipped.shape {
+                    egui::Shape::Circle(s) if s.radius == 4.5 => markers.push((s.center, s.fill)),
+                    egui::Shape::LineSegment { points, stroke } if stroke.width == 1.5 => links.push(*points),
+                    _ => (),
+                }
+            }
+            assert_eq!(markers.len(),2);
+            assert_eq!(markers[0].1,theme::RED);
+            assert_eq!(markers[1].1,theme::GREEN);
+            assert!(markers[0].0.y < markers[1].0.y);
+            let cap = egui::vec2(0.0, 4.5);
+            assert_eq!(links, [[markers[0].0 + cap, markers[1].0 - cap]]);
+        }
+    }
     #[test]
     fn explicit_fallback_and_observed_outcome() {
         let mut tr = RequestTrace { success: true, attempts: vec![AttemptNode { model: "same".into(), fallback: Some(true), success: true, ..Default::default() }], ..Default::default() };

@@ -31,6 +31,9 @@ pub(crate) fn parse_key(k: &Value) -> KeyView {
     KeyView {
         key_id: s(&k["key_id"]),
         masked: s(&k["key"]),
+        operator_disabled: k["operator_disabled"].as_bool(),
+        disabled_by_config: k["disabled_by_config"].as_bool(),
+        in_flight: k["in_flight"].as_u64(),
         status: s(&k["status"]),
         success_count: u(&k["success_count"]),
         fail_count: u(&k["fail_count"]),
@@ -81,6 +84,7 @@ pub(crate) fn parse_status(v: Value) -> Snapshot {
     // DashMap 遍历顺序随机——按名称排序（大小写不敏感）保证 UI 稳定
     providers.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     Snapshot {
+        sample_started: None,
         ok: true,
         error: None,
         version: s(&v["version"]),

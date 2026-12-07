@@ -27,6 +27,7 @@ pub fn fetch(base: &str) -> Snapshot {
 pub fn fetch_admin_snapshot(base: &str) -> Snapshot {
     let started = std::time::Instant::now();
     let mut snapshot = fetch_status(base);
+    snapshot.sample_started = Some(started);
     snapshot.status_ms = started.elapsed().as_millis() as u64;
     if snapshot.ok { snapshot.live = Some(true); }
     snapshot
@@ -224,6 +225,58 @@ pub fn fetch_rtk(base: &str) -> Result<Option<super::RtkView>, String> {
         elapsed_ms: t.get("elapsed_ms").and_then(|x| x.as_u64()).unwrap_or(0),
         requests: t.get("requests").and_then(|x| x.as_u64()).unwrap_or(0),
     }))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KeyOperatorState {
+    pub(crate) disabled: bool,
+    pub(crate) disabled_by_config: Option<bool>,
+    pub(crate) in_flight: Option<u64>,
+}
+
+pub(crate) struct KeyToggleUpdate {
+    pub(crate) live_completed_at: std::time::Instant,
+    pub(crate) write: Result<Option<bool>, String>,
+    pub(crate) live: Result<KeyOperatorState, String>,
+}
+
+fn key_operator_state(v: &Value, provider: &str, fingerprint: &str) -> Result<KeyOperatorState, String> {
+    if v["provider"].as_str() != Some(provider) {
+        return Err("Unexpected provider in key state response".into());
+    }
+    let mut rows = v["keys"].as_array().ok_or("Missing key status list")?
+        .iter().filter(|k| k["fingerprint"].as_str() == Some(fingerprint));
+    let row = rows.next().ok_or("Key was not present in Gateway status")?;
+    if rows.next().is_some() { return Err("Duplicate key fingerprint in Gateway status".into()); }
+    let disabled = row["operator_disabled"].as_bool().ok_or("Missing operator-disabled status")?;
+    Ok(KeyOperatorState {
+        disabled,
+        disabled_by_config: row["disabled_by_config"].as_bool(),
+        in_flight: row["in_flight"].as_u64(),
+    })
+}
+
+/// A desired-state write and an independent authoritative read, even on rejection or timeout.
+/// No retry: the transport may have lost a response after the Gateway applied the change.
+pub(crate) fn set_key_disabled(base: &str, provider: &str, fingerprint: &str, disabled: bool) -> KeyToggleUpdate {
+    let path = format!("/admin/providers/{}/keys", enc_segment(provider));
+    let write = put_json(base, &format!("{path}/{}/disabled", enc_segment(fingerprint)),
+        serde_json::json!({"disabled": disabled})).and_then(|raw| {
+        let v: Value = serde_json::from_str(&raw).map_err(|_| "Invalid key switch response")?;
+        if v["ok"].as_bool() != Some(true)
+            || v["fingerprint"].as_str() != Some(fingerprint)
+            || v["disabled"].as_bool() != Some(disabled)
+        {
+            return Err("Gateway did not acknowledge the requested key switch".into());
+        }
+        match v.get("persisted") {
+            Some(value) => value.as_bool().map(Some).ok_or_else(|| "Invalid key switch persistence status".into()),
+            None => Ok(None), // Legacy success response.
+        }
+    });
+    let live = get_json(base, &format!("{path}/status"))
+        .and_then(|value| key_operator_state(&value, provider, fingerprint));
+    KeyToggleUpdate { write, live, live_completed_at: std::time::Instant::now() }
 }
 
 /// 模型启用/停用（唯一控制点）：POST /admin/providers/{provider}/models/{model}/toggle
@@ -1331,5 +1384,101 @@ mod connection_http_tests {
         let recovered = fetch_admin_snapshot(&base);
         worker.join().unwrap();
         assert!(recovered.ok);
+    }
+}
+
+#[cfg(test)]
+mod key_switch_http_tests {
+    use super::*;
+    use std::{io::{BufRead, BufReader, Read, Write}, net::TcpListener, time::Instant};
+
+    const PUT: &str = "PUT /admin/providers/mock%2Fprovider/keys/test-fingerprint/disabled HTTP/1.1";
+    const GET: &str = "GET /admin/providers/mock%2Fprovider/keys/status HTTP/1.1";
+    const GREEN: &str = r#"{"provider":"mock/provider","keys":[{"fingerprint":"other","operator_disabled":true},{"fingerprint":"test-fingerprint","operator_disabled":false,"in_flight":0}]}"#;
+    const DRAIN: &str = r#"{"provider":"mock/provider","keys":[{"fingerprint":"test-fingerprint","operator_disabled":true,"disabled_by_config":false,"in_flight":1}]}"#;
+
+    fn turn(disabled: bool, write_status: &str, write_body: &str, live: &str) -> KeyToggleUpdate {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let terminal = [(PUT, write_status.to_string(), write_body.to_string()), (GET, "200 OK".into(), live.to_string())];
+        let server = std::thread::spawn(move || {
+            for (expected, status, body) in terminal {
+                let until = Instant::now() + Duration::from_secs(3);
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((sock, _)) => break sock,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until =>
+                            std::thread::sleep(Duration::from_millis(5)),
+                        Err(e) => panic!("key-switch stub: {e}"),
+                    }
+                };
+                socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim(), expected);
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" { break; }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") { length = v.trim().parse().unwrap(); }
+                    }
+                }
+                let mut data = vec![0; length];
+                if length > 0 { reader.read_exact(&mut data).unwrap(); }
+                if expected == PUT {
+                    let body: Value = serde_json::from_slice(&data).unwrap();
+                    assert_eq!(body, serde_json::json!({"disabled":disabled}));
+                } else {
+                    assert!(data.is_empty());
+                }
+                assert!(!body.is_empty());
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+            assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        });
+        let result = set_key_disabled(&base, "mock/provider", "test-fingerprint", disabled);
+        server.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn disable_write_round_trips_then_confirms_runtime_drain() {
+        let result = turn(true, "200 OK", r#"{"ok":true,"disabled":true,"fingerprint":"test-fingerprint","persisted":true}"#, DRAIN);
+        assert_eq!(result.write, Ok(Some(true)));
+        assert_eq!(result.live, Ok(KeyOperatorState { disabled:true, disabled_by_config:Some(false), in_flight:Some(1) }));
+    }
+
+    #[test]
+    fn persistence_warning_keeps_confirmed_runtime_state() {
+        let result = turn(true, "200 OK", r#"{"ok":true,"disabled":true,"fingerprint":"test-fingerprint","persisted":false}"#, DRAIN);
+        assert_eq!(result.write, Ok(Some(false)));
+        assert_eq!(result.live.unwrap().in_flight, Some(1));
+    }
+
+    #[test]
+    fn rejections_still_read_real_state_without_resending_put() {
+        for (status, body) in [("503 Service Unavailable", r#"{"error":"busy"}"#),
+            ("200 OK", r#"{"error":"write refused"}"#),
+            ("200 OK", r#"{"ok":true,"disabled":true,"fingerprint":"wrong"}"#)] {
+            let result = turn(true, status, body, GREEN);
+            assert!(result.write.is_err());
+            assert!(!result.live.unwrap().disabled);
+        }
+        let result = turn(false, "200 OK", r#"{"error":"disabled by file"}"#,
+            r#"{"provider":"mock/provider","keys":[{"fingerprint":"test-fingerprint","operator_disabled":true,"disabled_by_config":true}]}"#);
+        assert!(result.write.is_err());
+        assert_eq!(result.live.unwrap().disabled_by_config, Some(true));
+    }
+
+    #[test]
+    fn legacy_acknowledgement_has_no_fabricated_lease_or_persistence() {
+        let result = turn(false, "200 OK", r#"{"ok":true,"disabled":false,"fingerprint":"test-fingerprint"}"#,
+            r#"{"provider":"mock/provider","keys":[{"fingerprint":"test-fingerprint","operator_disabled":false}]}"#);
+        assert_eq!(result.write, Ok(None));
+        assert_eq!(result.live, Ok(KeyOperatorState { disabled:false, disabled_by_config:None, in_flight:None }));
     }
 }

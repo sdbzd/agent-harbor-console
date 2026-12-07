@@ -866,7 +866,7 @@ pub fn show(
                                     } else {
                                         TEXT_MUTED
                                     }),
-                            );
+                            ).on_hover_text(i18n::t("这里只显示密钥数量；请在「密钥」页切换单个密钥"));
                         }
                         None => {}
                     });

@@ -8,6 +8,11 @@ use serde_json::Value;
 pub struct KeyView {
     pub key_id: String,
     pub masked: String,
+    /// Operator intent, distinct from temporary auth/quota disablement.
+    pub operator_disabled: Option<bool>,
+    pub disabled_by_config: Option<bool>,
+    /// Runtime settled lease count. Missing on older Gateways.
+    pub in_flight: Option<u64>,
     pub status: String, // available | probing | cooldown | rate_limited | disabled
     pub success_count: u64,
     pub fail_count: u64,
@@ -69,6 +74,8 @@ pub struct ProviderView {
 
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
+    /// Local request start; a pre-mutation snapshot must not override read-back.
+    pub sample_started: Option<std::time::Instant>,
     pub ok: bool,
     pub error: Option<String>,
     /// Independent lightweight liveness check on a failed management snapshot.

@@ -3,13 +3,13 @@ use crate::config_io::{ConfigIo, Target};
 use crate::dialogs::{DeleteKey, EditKey, ExportState, KeyDetail};
 use crate::gateway::{Cmd, KeyView, ProviderView, Snapshot};
 use crate::theme::{self, *};
-use crate::widgets::{compact, fmt_num, switch, switch_sized};
+use crate::widgets::{compact, confirmed_switch_sized, fmt_num, switch};
 use egui::containers::scroll_area::ScrollBarVisibility;
 use egui::{Button, Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use egui_phosphor::regular as ph;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::Instant;
 
 /// 读盘节流：网关每 10s 轮询 mtime，控制台 2s 重读足够跟上。
@@ -17,8 +17,8 @@ const RELOAD_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// 页面交互状态（由 App 持有，跨帧保留）
 ///
-/// 启停状态**全部来自文件真值**（`config.yaml` 的 `enabled` / `disabled_keys`），
-/// 不再有本地假开关。用户裁定 2026-11-03：`config.yaml` 与 `keys.yaml` 直读直写。
+/// 渠道及显式配置编辑仍使用文件；单密钥启停使用 Gateway 运行态接口。
+/// 文件只在旧网关缺少运行态字段时作为明确标注的配置提示。
 pub struct KeysUi {
     pub search: String,
     pub filter: usize, // 0 全部 1 健康 2 有问题 3 已停用
@@ -27,6 +27,9 @@ pub struct KeysUi {
     pub prov_enabled: HashMap<String, bool>,
     /// key 级停用 —— `config.yaml` 的 `providers.<name>.disabled_keys`（存指纹）
     pub key_disabled: HashMap<String, Vec<String>>,
+    pub(crate) key_switch: Option<PendingKeySwitch>,
+    pub(crate) key_reads: HashMap<String, HashMap<String, (Instant, crate::gateway::KeyOperatorState)>>,
+    pub(crate) key_runtime_accessible: bool,
     /// 直读直写句柄
     pub io: ConfigIo,
     /// 上次读盘时刻（节流用）
@@ -48,6 +51,18 @@ pub struct KeysUi {
     pub sort: KeysSort,
     pub sort_asc: bool,
     pub(crate) batch_check: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+pub(crate) struct PendingKeySwitch {
+    provider: String,
+    fingerprint: String,
+    masked: String,
+    desired: bool,
+    rx: Receiver<crate::gateway::KeyToggleUpdate>,
+}
+
+fn draining_count(disabled: Option<bool>, count: Option<u64>) -> Option<u64> {
+    count.filter(|count| disabled == Some(true) && *count > 0)
 }
 
 /// 列表模式可排序列。「操作」列不参与排序（用户 2026-12-02 裁决）。
@@ -100,6 +115,9 @@ impl Default for KeysUi {
             open: HashMap::new(),
             prov_enabled: HashMap::new(),
             key_disabled: HashMap::new(),
+            key_switch: None,
+            key_reads: HashMap::new(),
+            key_runtime_accessible: false,
             // 注意：这里必须跟 exe 走（ConfigIo::default() = default_config_dir()），
             // 不能写死 DEFAULT_GATEWAY_DIR —— 那指向仓库目录，而网关读的是部署目录，
             // 于是密钥页的开关会写进没人读的那份 config.yaml，点完毫无反应。
@@ -162,7 +180,84 @@ impl KeysUi {
         self.prov_enabled.get(provider).copied().unwrap_or(true)
     }
 
-    /// 这把 key 是否被停用。
+    fn key_display(&self, provider: &str, key: &KeyView) -> (Option<bool>, Option<bool>, Option<u64>) {
+        if let Some((at, state)) = self.key_reads.get(provider).and_then(|m| m.get(&key.key_id)) {
+            // Legacy status snapshots have no count. Don't show an indefinitely stale drain count.
+            let count = state.in_flight.filter(|_| at.elapsed() <= RELOAD_INTERVAL * 3);
+            return (Some(state.disabled), state.disabled_by_config, count);
+        }
+        (key.operator_disabled, key.disabled_by_config, key.in_flight)
+    }
+
+    pub(crate) fn observe_key_snapshot(&mut self, snap: &Snapshot) {
+        let Some(start) = snap.sample_started else { return; };
+        self.key_reads.retain(|provider, states| {
+            let Some(p) = snap.providers.iter().find(|p| &p.name == provider) else { return false; };
+            states.retain(|key, (confirmed_at, _)| {
+                if let Some(k) = p.keys.iter().find(|k| &k.key_id == key) {
+                    start < *confirmed_at || k.operator_disabled.is_none()
+                } else {
+                    start < *confirmed_at
+                }
+            });
+            !states.is_empty()
+        });
+    }
+
+    fn send_key_switch(&mut self, ctx: &egui::Context, base: &str, provider: &str, masked: &str,
+        fingerprint: &str, desired: bool) -> Result<(), String> {
+        if self.key_switch.is_some() || !self.key_runtime_accessible || fingerprint.is_empty() { return Ok(()); }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (base, p, k) = (base.to_string(), provider.to_string(), fingerprint.to_string());
+        let repaint = ctx.clone();
+        std::thread::Builder::new().name("harbor-key-switch".into()).spawn(move || {
+            let _ = tx.send(crate::gateway::set_key_disabled(&base, &p, &k, desired));
+            repaint.request_repaint();
+        }).map_err(|e| e.to_string())?;
+        self.key_switch = Some(PendingKeySwitch {
+            provider: provider.to_string(), fingerprint: fingerprint.to_string(), masked: masked.to_string(), desired, rx,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn poll_key_switch(&mut self) -> Option<Result<String, String>> {
+        let request = self.key_switch.as_ref()?;
+        let update = match request.rx.try_recv() {
+            Ok(update) => update,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => {
+                self.key_switch = None;
+                return Some(Err(i18n::tf("网关启停未确认：{}", &[&"Key switch worker disconnected"])));
+            }
+        };
+        let request = self.key_switch.take()?;
+        let msg = match update.live {
+            Ok(state) => {
+                self.key_reads.entry(request.provider.clone()).or_default()
+                    .insert(request.fingerprint, (update.live_completed_at, state));
+                let live = if state.disabled { i18n::t("网关运行态已停用") } else { i18n::t("网关运行态已启用") };
+                match update.write {
+                    Err(error) => Err(i18n::tf("网关启停未确认：{}（回读：{}）", &[&error, &live])),
+                    Ok(_) if state.disabled != request.desired => Err(i18n::tf("网关启停结果与请求不一致：{}", &[&live])),
+                    Ok(Some(false)) => Err(i18n::tf("网关已应用运行态设置，但未持久化：{}", &[&live])),
+                    Ok(_) => Ok(i18n::tf("网关已确认：{} / {} · {}", &[&request.provider, &request.masked, &live])),
+                }
+            }
+            Err(read_error) => {
+                match update.write {
+                    Ok(Some(false)) => Err(i18n::tf("网关报告未持久化，且无法回读状态：{}", &[&read_error])),
+                    Err(write) => {
+                        let error = format!("{write}; {read_error}");
+                        Err(i18n::tf("网关启停未确认：{}", &[&error]))
+                    }
+                    Ok(_) => Err(i18n::tf("网关启停未确认：{}", &[&read_error])),
+                }
+            }
+        };
+        Some(msg)
+    }
+
+    /// 这把 key 是否在本地文件被停用（旧网关的只读参考）。
     pub fn key_off(&self, provider: &str, key_id: &str) -> bool {
         self.key_disabled
             .get(provider)
@@ -273,6 +368,7 @@ pub fn show(
     ui: &mut egui::Ui,
     snap: &Snapshot,
     base: &str,
+    runtime_accessible: bool,
     cmd_tx: &Sender<Cmd>,
     act_tx: &Sender<Result<String, String>>,
     export_tx: &Sender<Result<String, String>>,
@@ -281,7 +377,8 @@ pub fn show(
     picker_tx: &Sender<PickerMsg>,
     kui: &mut KeysUi,
 ) {
-    // 2s 节流重读启停状态（文件真值）
+    // 本地配置用于渠道开关及旧网关提示。
+    kui.key_runtime_accessible = runtime_accessible;
     kui.maybe_reload();
 
     // 网关对 `enabled: false` 的渠道整体跳过，`/admin/status` 里根本没有它们。
@@ -671,46 +768,38 @@ fn key_row(
         .inner_margin(Margin::symmetric(8, 7))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                // 开关：key 级（小号，与渠道级区分层级）。直写 `config.yaml` 的
-                // `disabled_keys`（存指纹）。上级渠道停用时开关强制为关且不可点 ——
-                // 级联由上级单独控制，不重复往列表里写指纹。
-                let prov_on = kui.provider_on(&p.name);
-                // 上级停用时开关必须显示为关：否则会出现「渠道已关、密钥却还绿着」的假象。
-                let mut on = prov_on && !kui.key_off(&p.name, &k.key_id);
-                let resp = switch_sized(ui, &mut on, 26.0, 15.0, prov_on);
-                if resp.changed() {
-                    if let Err(e) = kui.io.mutate(Target::Config, &p.name, |e| {
-                        if on {
-                            e.list_remove("disabled_keys", &k.key_id)
-                        } else {
-                            e.list_add("disabled_keys", &k.key_id)
-                        }
-                    }) {
-                        let msg = e.clone();
-                        kui.io_error = Some(e);
-                        let _ = act_tx.send(Err(msg));
-                    } else {
-                        let list = kui.key_disabled.entry(p.name.clone()).or_default();
-                        if on {
-                            list.retain(|id| id != &k.key_id);
-                        } else if !list.contains(&k.key_id) {
-                            list.push(k.key_id.clone());
-                        }
-                        kui.io_error = None;
-                        let _ = act_tx.send(Ok(i18n::tf("{} / {}：本地启停配置已写入，待热加载（{}）", &[&p.name, &k.masked, &if on { i18n::t("已启用") } else { i18n::t("已停用") }])));
+                // Do not update the displayed state from the clicked value. Only a
+                // confirmed server response (or a fresh snapshot) may replace it.
+                let (runtime_disabled, config_disabled, in_flight) = kui.key_display(&p.name, k);
+                let prov_on = p.computed_status != "disabled" && p.status != "disabled"
+                    && (runtime_disabled.is_some() || kui.provider_on(&p.name));
+                let displayed_off = runtime_disabled.unwrap_or_else(|| kui.key_off(&p.name, &k.key_id));
+                let displayed_on = prov_on && !displayed_off;
+                let toggle_allowed = prov_on && kui.key_runtime_accessible && kui.key_switch.is_none()
+                    && config_disabled != Some(true) && !k.key_id.is_empty();
+                let tip = if !prov_on { i18n::t("渠道已停用，密钥一并停用") }
+                    else if config_disabled == Some(true) { i18n::t("配置文件停用，需显式修改配置才能恢复") }
+                    else if !kui.key_runtime_accessible { i18n::t("网关未连接或未通过管理认证，不能切换密钥") }
+                    else if kui.key_switch.is_some() { i18n::t("密钥启停状态正在确认…") }
+                    else { i18n::t("启用 / 停用密钥（由网关处理）") };
+                let changed = confirmed_switch_sized(ui, displayed_on, 26.0, 15.0, toggle_allowed)
+                    .on_hover_text(tip).on_disabled_hover_text(tip).changed();
+                if changed {
+                    if let Err(err) = kui.send_key_switch(ui.ctx(), base, &p.name, &k.masked, &k.key_id, displayed_on) {
+                        let _ = act_tx.send(Err(err));
                     }
                 }
-                if prov_on {
-                    resp.on_hover_text(
-                        i18n::t("密钥启用/停用（写 config.yaml 的 disabled_keys，网关 10s 内热重载）"),
-                    );
-                } else {
-                    resp.on_hover_text(i18n::t("渠道已停用，密钥一并停用"));
+                if kui.key_switch.as_ref().is_some_and(|pending| pending.provider == p.name && pending.fingerprint == k.key_id) {
+                    ui.spinner().on_hover_text(i18n::t("密钥启停状态正在确认…"));
                 }
-
-                // 状态文案：本地已停用就立刻显示「已停用」，不等网关热重载
-                let (word, color) = key_status_meta(&k.status);
-                if !on { ui.label(RichText::new(i18n::t("配置停用")).small().color(TEXT_MUTED)); }
+                let (word, color) = key_status_meta(if runtime_disabled == Some(true) { "disabled" } else { &k.status });
+                if let Some(count) = draining_count(runtime_disabled, in_flight) {
+                    ui.label(RichText::new(i18n::tf("停用新请求，{} 个在途", &[&count])).small().color(AMBER));
+                } else if config_disabled == Some(true) {
+                    ui.label(RichText::new(i18n::t("配置停用")).small().color(TEXT_MUTED));
+                } else if runtime_disabled.is_none() {
+                    ui.label(RichText::new(i18n::t("仅本地配置，运行态未确认")).small().color(TEXT_MUTED));
+                }
                 ui.add_space(2.0);
 
                 theme::dot(ui, color, 4.0);
@@ -1047,13 +1136,21 @@ fn keys_table(
             row.col(|ui| {
                 ui.label(RichText::new(&k.masked).monospace().size(12.0));
             });
-            // 状态：本地已停用优先（与分组视图同一口径）
-            let on = kui.provider_on(&p.name) && !kui.key_off(&p.name, &k.key_id);
-            let (word, color) = key_status_meta(&k.status);
+            let (runtime_disabled, config_disabled, in_flight) = kui.key_display(&p.name, k);
+            let (word, color) = key_status_meta(if runtime_disabled == Some(true) { "disabled" } else { &k.status });
             row.col(|ui| {
                 theme::dot(ui, color, 4.0);
-                ui.label(RichText::new(word).small().color(color))
-                    .on_hover_text(if on { i18n::t("本地配置启用") } else { i18n::t("配置停用") });
+                if let Some(count) = draining_count(runtime_disabled, in_flight) {
+                    ui.label(RichText::new(i18n::tf("停用新请求，{} 个在途", &[&count])).small().color(AMBER));
+                } else {
+                    let tip = if config_disabled == Some(true) { i18n::t("配置文件停用，需显式修改配置才能恢复") }
+                        else { match runtime_disabled {
+                            Some(true) => i18n::t("网关运行态已停用"),
+                            Some(false) => i18n::t("网关运行态已启用"),
+                            None => i18n::t("仅本地配置，运行态未确认"),
+                        }};
+                    ui.label(RichText::new(word).small().color(color)).on_hover_text(tip);
+                }
             });
             let q = |(used, limit): (Option<u64>, Option<u64>)| -> String {
                 match (used, limit) {
@@ -1268,5 +1365,39 @@ mod radar_draft_tests {
         assert!(!draft.enabled && draft.paid);
         let unknown = AddProvider::radar_draft("bad/name", "requires_review");
         assert!(unknown.name.is_empty() && unknown.base_url.is_empty() && !unknown.enabled);
+    }
+}
+
+#[cfg(test)]
+mod key_switch_ui_tests {
+    use super::*;
+
+    #[test]
+    fn draining_requires_verified_disabled_state_and_positive_count() {
+        assert_eq!(draining_count(Some(true), Some(2)), Some(2));
+        assert_eq!(draining_count(Some(false), Some(2)), None);
+        assert_eq!(draining_count(None, Some(2)), None);
+        assert_eq!(draining_count(Some(true), None), None);
+        assert_eq!(draining_count(Some(true), Some(0)), None);
+    }
+
+    #[test]
+    fn old_snapshot_cannot_revert_a_confirmed_key_state_and_fresh_snapshot_ends_drain() {
+        let mut ui = KeysUi::default();
+        let confirmed = Instant::now();
+        ui.key_reads.entry("p".into()).or_default().insert("fp".into(), (confirmed,
+            crate::gateway::KeyOperatorState { disabled: true, disabled_by_config: Some(false), in_flight: Some(1) }));
+        let mut snapshot = Snapshot {
+            sample_started: Some(confirmed - std::time::Duration::from_millis(1)),
+            providers: vec![ProviderView { name: "p".into(), keys: vec![
+                KeyView { key_id: "fp".into(), operator_disabled: Some(false), in_flight: Some(0), ..Default::default() }
+            ], ..Default::default() }], ..Default::default()
+        };
+        ui.observe_key_snapshot(&snapshot);
+        assert_eq!(ui.key_display("p", &snapshot.providers[0].keys[0]), (Some(true), Some(false), Some(1)));
+        snapshot.sample_started = Some(confirmed + std::time::Duration::from_millis(1));
+        snapshot.providers[0].keys[0].operator_disabled = Some(true);
+        ui.observe_key_snapshot(&snapshot);
+        assert_eq!(ui.key_display("p", &snapshot.providers[0].keys[0]), (Some(true), None, Some(0)));
     }
 }

@@ -15,6 +15,10 @@ pub struct Request {
     pub id: String,
     pub elapsed_ms: u64,
     pub last_response_ms: Option<u64>,
+    #[serde(default)]
+    pub last_upstream_ms: Option<u64>,
+    #[serde(default)]
+    pub upstream_bytes: u64,
     pub chunks: u64,
     pub bytes: u64,
     pub status: String,
@@ -23,8 +27,12 @@ pub struct Request {
 impl Request {
     fn active(&self) -> bool { matches!(self.status.as_str(), "waiting" | "responding") }
     fn returning(&self) -> bool { self.active() && self.last_response_ms.is_some_and(|ms| ms < 5000) }
+    fn upstream_returning(&self) -> bool { self.active() && self.last_upstream_ms.is_some_and(|ms| ms < 5000) }
     fn label(&self) -> &str {
         match self.status.as_str() {
+            "waiting" if self.upstream_returning() => "上游返回 / 等待下游",
+            "waiting" if self.attempts.last().is_some_and(|a| a.status=="quality_buffer") => "上游质量检查",
+            "waiting" if self.attempts.last().is_some_and(|a| a.status=="upstream_ready") => "上游已响应 / 等待转发",
             "waiting" => "等待响应",
             "responding" if self.returning() => "近期有响应",
             "responding" => "近期无新数据",
@@ -96,14 +104,15 @@ impl LiveUi {
         let Some(s) = &self.snapshot else { ui.label("等待支持 /admin/live-flow 的 Harbor 内核"); return; };
         let active: Vec<_> = s.requests.iter().filter(|r| r.active()).collect();
         let returning = active.iter().filter(|r| r.returning()).count();
-        ui.label(format!("采集并发 {}  ·  近期返回 {}  ·  其他活跃 {}  ·  丢弃事件 {}", active.len(), returning, active.len()-returning, s.dropped));
+        let upstream = active.iter().filter(|r| r.upstream_returning()).count();
+        ui.label(format!("采集并发 {}  ·  上游近期返回 {}  ·  下游近期入队 {}  ·  无近期下游响应 {}  ·  丢弃事件 {}", active.len(), upstream, returning, active.len()-returning, s.dropped));
         ui.label("响应为网关转发的数据块，不代表客户端已消费；无新数据不等于超时。");
         let mut groups: BTreeMap<String,(usize,usize)> = BTreeMap::new();
         for r in &active {
             let name = r.attempts.last().map(|a| a.provider.as_str()).unwrap_or("未派发");
             let v = groups.entry(name.into()).or_default();
             v.0 += 1;
-            v.1 += usize::from(r.returning());
+            v.1 += usize::from(r.upstream_returning());
         }
         let animate = fresh && !active.is_empty();
         if animate { ui.ctx().request_repaint_after(Duration::from_millis(50)); }
@@ -140,9 +149,10 @@ impl LiveUi {
             ui.strong("单请求实际执行链");
             if let Some(r) = self.selected.as_ref().and_then(|id| s.requests.iter().find(|r| &r.id==id)) {
                 ui.label(format!("{} · {} · 最近响应距今 {}",r.id,r.label(),r.last_response_ms.map(|ms|format!("{:.1}s",ms as f64/1000.0)).unwrap_or_else(||"尚无记录".into())));
+                ui.label(format!("上游转发层接收 {} B · 下游入队 {} B · 最近上游数据距今 {}",r.upstream_bytes,r.bytes,r.last_upstream_ms.map(|ms|format!("{:.1}s",ms as f64/1000.0)).unwrap_or_else(||"尚无记录".into())));
                 for (i,a) in r.attempts.iter().enumerate() {
                     let current = i+1==r.attempts.len() && r.active();
-                    let color = match a.status.as_str() { "waiting" | "quality_buffer" => Color32::from_rgb(210,140,35), "upstream_ready" | "success" => Color32::from_rgb(20,160,95), _ => Color32::from_rgb(210,65,65) };
+                    let color = match a.status.as_str() { "waiting" | "quality_buffer" => Color32::from_rgb(210,140,35), "upstream_ready" | "success" | "completed" => Color32::from_rgb(20,160,95), _ => Color32::from_rgb(210,65,65) };
                     ui.colored_label(color,format!("{} #{}  {} / {}  ·  {}{}",if i==0 {"→"} else {"↓"},a.index,a.provider,a.model,a.status,if current {" · 当前尝试"} else {""}));
                 }
                 ui.label("仅展示已观测到的实际尝试；未调用的配置候选暂不显示。");
@@ -177,7 +187,7 @@ mod tests {
     use super::*;
     #[test]
     fn stale_response_is_not_active_return() {
-        let mut r=Request{id:"r".into(),elapsed_ms:8000,last_response_ms:None,chunks:0,bytes:0,status:"waiting".into(),attempts:vec![]};
+        let mut r=Request{id:"r".into(),elapsed_ms:8000,last_response_ms:None,last_upstream_ms:None,upstream_bytes:0,chunks:0,bytes:0,status:"waiting".into(),attempts:vec![]};
         assert!(!r.returning()); r.last_response_ms=Some(20); r.status="responding".into(); assert!(r.returning());
         r.last_response_ms=Some(6000); assert!(!r.returning()); r.status="finished".into(); r.last_response_ms=Some(0); assert!(!r.returning());
     }

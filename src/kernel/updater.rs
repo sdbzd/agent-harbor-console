@@ -150,11 +150,28 @@ fn select_newer(component: Component, releases: Vec<Release>, channel: Channel, 
 }
 
 #[cfg(windows)]
-fn powershell(script: &str, envs: &[(&str, &str)]) -> Result<String, String> {
+fn windows_powershell(script: &str) -> Result<Command, String> {
     use std::os::windows::process::CommandExt;
-    let mut cmd = Command::new("powershell.exe");
+    let root = std::env::var_os("SystemRoot").filter(|v| !v.is_empty())
+        .ok_or("Windows SystemRoot unavailable")?;
+    let binary = PathBuf::from(root)
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    // A caller launched from PowerShell 7 can inherit a module path for the
+    // wrong edition. Import only the in-box modules for this interpreter.
+    const MODULES: &str = r#"
+Import-Module -Name ([IO.Path]::Combine($PSHOME,'Modules','Microsoft.PowerShell.Management','Microsoft.PowerShell.Management.psd1')) -ErrorAction Stop
+Import-Module -Name ([IO.Path]::Combine($PSHOME,'Modules','Microsoft.PowerShell.Utility','Microsoft.PowerShell.Utility.psd1')) -ErrorAction Stop
+"#;
+    let mut cmd = Command::new(binary);
     cmd.creation_flags(0x08000000);
-    cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script]);
+    cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
+    cmd.arg(format!("{MODULES}\n{script}"));
+    Ok(cmd)
+}
+
+#[cfg(windows)]
+fn powershell(script: &str, envs: &[(&str, &str)]) -> Result<String, String> {
+    let mut cmd = windows_powershell(script)?;
     for (key, val) in envs { cmd.env(key, val); }
     let out = cmd.output().map_err(|e| e.to_string())?;
     if !out.status.success() { return Err(String::from_utf8_lossy(&out.stderr).trim().chars().take(500).collect()); }
@@ -363,19 +380,16 @@ try {
 fn installer_command(
     target: &std::path::Path, staged: &std::path::Path, digest: &str,
     pid: u32, started: i64, cwd: &std::path::Path, line: &str,
-) -> Command {
-    use std::os::windows::process::CommandExt;
-    let mut command = Command::new("powershell.exe");
-    command.creation_flags(0x08000000)
-        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", CONSOLE_INSTALL_SCRIPT])
-        .env("AH_TARGET", target)
+) -> Result<Command, String> {
+    let mut command = windows_powershell(CONSOLE_INSTALL_SCRIPT)?;
+    command.env("AH_TARGET", target)
         .env("AH_SOURCE", staged)
         .env("AH_SHA", digest)
         .env("AH_PID", pid.to_string())
         .env("AH_STARTED", started.to_string())
         .env("AH_CWD", cwd)
         .env("AH_ARG_LINE", line);
-    command
+    Ok(command)
 }
 
 /// Spawn a short-lived installer. It waits for the specific Console process,
@@ -397,7 +411,7 @@ pub fn install_console(candidate: &Candidate, staged: &std::path::Path) -> Resul
         &[("AH_LOOKUP_PID", &pid.to_string())],
     )?.trim().parse::<i64>().map_err(|_| "Cannot confirm Console process identity".to_string())?;
     if started <= 0 { return Err("Cannot confirm Console process identity".into()); }
-    installer_command(&exe, staged, &candidate.sha256, pid, started, &cwd, &line)
+    installer_command(&exe, staged, &candidate.sha256, pid, started, &cwd, &line)?
         .spawn().map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -476,7 +490,7 @@ mod restart_tests {
             assert!(exited.wait().unwrap().success());
             let line = windows_command_line(["--ignored", "--exact", "kernel::updater::restart_tests::installer_child_fixture", "--skip", "测试 path with spaces\\"]);
             if mode == "pid_reuse" { pid = std::process::id(); } // live process, deliberately different creation time
-            let status = installer_command(&target, &staged, &digest, pid, 0, &cwd, &line)
+            let status = installer_command(&target, &staged, &digest, pid, 0, &cwd, &line).unwrap()
                 .env("AH_TEST_ROOT", &dir).env("AH_TEST_MODE", mode).status().unwrap();
             assert_eq!(status.success(), mode == "success");
             let marker = dir.join(if mode == "success" { "new" } else { "old" });

@@ -74,6 +74,7 @@ pub fn show(
     snap: Option<&Snapshot>,
     conn_ok: bool,
     conn_err: Option<&str>,
+    core_version: Option<&str>,
     cfg: Option<&ConfigView>,
     base: &str,
     sui: &mut SettingsUi,
@@ -118,7 +119,7 @@ pub fn show(
 
                     card(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        sui.updater.show(ui, snap.map(|s| s.version.as_str()));
+                        sui.updater.show(ui, core_version);
                     });
                     ui.add_space(14.0);
                     // ── 连接 ──

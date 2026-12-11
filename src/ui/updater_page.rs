@@ -1,8 +1,8 @@
-use crate::kernel::updater::{self, Candidate, Channel, Component, Preferences};
+use crate::kernel::updater::{self, Candidate, Channel, Component, Preferences, Release};
 use egui::Ui;
 use std::{path::PathBuf, sync::mpsc};
 
-type CheckResult = Vec<(Component, Result<Option<Candidate>, String>)>;
+type CheckResult = Vec<(Component, Result<Vec<Release>, String>)>;
 pub struct UpdateUi {
     prefs: Preferences,
     checks: Option<mpsc::Receiver<CheckResult>>,
@@ -21,14 +21,13 @@ impl Default for UpdateUi {
 impl UpdateUi {
     fn check(&mut self, ctx: &egui::Context) {
         if self.checks.is_some() || self.staging.is_some() { return; }
-        let channel = self.prefs.selected_channel();
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         self.checks = Some(rx);
         self.results.clear();
         std::thread::spawn(move || {
             let rows = [Component::Console, Component::Core].into_iter()
-                .map(|component| (component, updater::discover(component, channel))).collect();
+                .map(|component| (component, updater::discover(component))).collect();
             let _ = tx.send(rows);
             ctx.request_repaint();
         });
@@ -84,22 +83,30 @@ impl UpdateUi {
         if let Some(sha) = env!("HARBOR_CONSOLE_BUILD_SHA").get(..12) {
             ui.small(format!("Console 构建提交：{sha}"));
         }
-        ui.label(format!("Harbor 当前版本：{}", core_version.unwrap_or("未连接")));
+        ui.label(format!("Harbor 当前版本：{}", core_version.unwrap_or("未确认")));
         let mut stage = None;
         for (component, result) in &self.results {
             ui.separator();
             ui.strong(match component { Component::Console => "Console", Component::Core => "Harbor Core" });
-            match result {
+            let current = updater::current_for_channel(*component, channel, core_version);
+            match result.as_ref().map(|releases| updater::select_newer(*component, releases, channel, current)) {
                 Ok(Some(candidate)) => {
+                    if *component == Component::Core {
+                        ui.label(if current.is_some() {
+                            "检测到同通道较新版本（仅下载）"
+                        } else {
+                            "可下载；当前版本未确认或与所选通道不同，不能比较新旧"
+                        });
+                    }
                     ui.label(format!("发布版本：{}  {}", candidate.release.tag_name, if candidate.release.prerelease { "实验版" } else { "正式版" }));
                     ui.label(format!("发布时间：{}", candidate.release.published_at.as_deref().unwrap_or("—")));
                     ui.label(format!("构建目标：{}", candidate.release.target_commitish));
                     if let Some(body) = &candidate.release.body {
                         egui::CollapsingHeader::new("版本说明").id_salt(component.repo()).show(ui, |ui| { ui.label(body.chars().take(4000).collect::<String>()); });
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("下载并校验")).clicked() { stage = Some(candidate.clone()); }
+                    if ui.add_enabled(!busy, egui::Button::new("下载并校验")).clicked() { stage = Some(candidate); }
                 },
-                Ok(None) => { ui.label("此通道没有可校验的发布包"); },
+                Ok(None) => { ui.label(if current.is_some() { "此通道没有较新的可校验发布包" } else { "此通道没有可校验的发布包" }); },
                 Err(e) => { ui.label(e); },
             }
         }

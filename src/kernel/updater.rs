@@ -124,10 +124,10 @@ fn verified_digest(a: &Asset) -> Option<String> {
 }
 #[cfg(test)]
 fn select(component: Component, releases: Vec<Release>, channel: Channel) -> Option<Candidate> {
-    select_newer(component, releases, channel, None)
+    select_newer(component, &releases, channel, None)
 }
 
-fn select_newer(component: Component, releases: Vec<Release>, channel: Channel, current: Option<&str>) -> Option<Candidate> {
+pub fn select_newer(component: Component, releases: &[Release], channel: Channel, current: Option<&str>) -> Option<Candidate> {
     // The user may deliberately change channels. Compare to the currently
     // installed version only within the selected channel, never across lanes.
     let comparable = current.and_then(version_key).filter(|(lane, _)| *lane == channel).map(|(_, key)| key);
@@ -182,15 +182,27 @@ fn powershell(_: &str, _: &[(&str, &str)]) -> Result<String, String> {
     Err("Portable updater currently supports Windows only".into())
 }
 
-pub fn discover(component: Component, channel: Channel) -> Result<Option<Candidate>, String> {
+// Only a fresh, successful management response from the current gateway can
+// provide a version floor. A retained snapshot alone does not prove connection.
+pub fn fresh_core_version(version: Option<&str>, connected: bool, age: Option<std::time::Duration>, max_age: std::time::Duration) -> Option<&str> {
+    if connected && age.is_some_and(|age| age <= max_age) { version.filter(|s| !s.is_empty()) } else { None }
+}
+
+pub fn current_for_channel(component: Component, channel: Channel, core_version: Option<&str>) -> Option<&str> {
+    let version = match component {
+        Component::Console => option_env!("HARBOR_CONSOLE_BUILD_VERSION"),
+        Component::Core => core_version,
+    };
+    version.filter(|v| version_key(v).is_some_and(|(lane, _)| lane == channel))
+}
+
+pub fn discover(component: Component) -> Result<Vec<Release>, String> {
     let url = format!("https://api.github.com/repos/sdbzd/{}/releases?per_page=30", component.repo());
     let json = powershell(
         "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; (Invoke-WebRequest -UseBasicParsing -Uri $env:HARBOR_UPDATE_URL -Headers @{'User-Agent'='Agent-Harbor-Console';'Accept'='application/vnd.github+json'} -TimeoutSec 25).Content",
         &[("HARBOR_UPDATE_URL", &url)]
     )?;
-    let releases: Vec<Release> = serde_json::from_str(json.trim_start_matches('\u{feff}').trim()).map_err(|e| e.to_string())?;
-    let installed = if component == Component::Console { option_env!("HARBOR_CONSOLE_BUILD_VERSION") } else { None };
-    Ok(select_newer(component, releases, channel, installed))
+    serde_json::from_str(json.trim_start_matches('\u{feff}').trim()).map_err(|e| e.to_string())
 }
 
 pub fn stage(candidate: &Candidate) -> Result<PathBuf, String> {
@@ -265,7 +277,7 @@ mod tests {
             release("v1.0.0-test.10", true, "2026-01-01"),
             release("v1.0.0-test.01", true, "2026-01-09"),
         ];
-        let pick = |current| select_newer(Component::Console, rows.clone(), Channel::Test, current).map(|v| v.release.tag_name);
+        let pick = |current| select_newer(Component::Console, &rows, Channel::Test, current).map(|v| v.release.tag_name);
         assert_eq!(pick(None).as_deref(), Some("v1.0.0-test.10"));
         assert_eq!(pick(Some("v1.0.0-test.9")).as_deref(), Some("v1.0.0-test.10"));
         assert_eq!(pick(Some("v1.0.0-test.10")), None);
@@ -434,6 +446,68 @@ pub fn install_console(candidate: &Candidate, staged: &std::path::Path) -> Resul
 #[cfg(not(windows))]
 pub fn install_console(_: &Candidate, _: &std::path::Path) -> Result<(), String> {
     Err("Windows only".into())
+}
+
+#[cfg(test)]
+mod core_discovery_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn release(tag: &str) -> Release {
+        let name = "agent-harbor-fixture-windows-x64-portable.zip";
+        Release {
+            tag_name: tag.into(),
+            published_at: None,
+            target_commitish: "fixture".into(),
+            prerelease: version_key(tag).unwrap().0 != Channel::Stable,
+            draft: false,
+            assets: vec![Asset {
+                name: name.into(),
+                size: 42,
+                browser_download_url: format!("https://github.com/sdbzd/agent-harbor/releases/download/{tag}/{name}"),
+                digest: Some(format!("sha256:{}", "a".repeat(64))),
+            }],
+            body: None,
+        }
+    }
+
+    #[test]
+    fn core_check_filters_same_channel_and_labels_unknown_or_switched() {
+        let installed = "v2.0.0-test.10";
+        let max_age = Duration::from_secs(9);
+        let fresh = fresh_core_version(Some(installed), true, Some(max_age), max_age);
+        let current = current_for_channel(Component::Core, Channel::Test, fresh);
+        assert_eq!(current, Some(installed));
+        for (tag, expected) in [
+            ("v2.0.0-test.9", false),
+            ("v2.0.0-test.10", false),
+            ("v2.0.0-test.11", true),
+        ] {
+            assert_eq!(
+                select_newer(Component::Core, &[release(tag)], Channel::Test, current).is_some(),
+                expected,
+                "{tag}",
+            );
+        }
+        let rows = [release("v2.0.0-test.10"), release("v2.0.0-test.9")];
+        for version in [
+            fresh_core_version(Some(installed), false, Some(Duration::ZERO), max_age),
+            fresh_core_version(Some(installed), true, Some(max_age + Duration::from_millis(1)), max_age),
+            fresh_core_version(Some(installed), true, None, max_age),
+            fresh_core_version(None, false, None, max_age),
+            Some("unrecognized.version"),
+        ] {
+            let current = current_for_channel(Component::Core, Channel::Test, version);
+            assert_eq!(current, None);
+            assert_eq!(select_newer(Component::Core, &rows, Channel::Test, current).unwrap().release.tag_name, installed);
+        }
+        // A deliberate channel switch still shows downloads without claiming
+        // a newer build; the previous Test result is not a Preview candidate.
+        let current = current_for_channel(Component::Core, Channel::Preview, fresh);
+        assert_eq!(current, None);
+        assert!(select_newer(Component::Core, &rows, Channel::Preview, current).is_none());
+        assert!(select_newer(Component::Core, &[release("v2.0.0-rc.1")], Channel::Preview, current).is_some());
+    }
 }
 
 #[cfg(test)]

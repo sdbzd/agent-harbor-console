@@ -1805,11 +1805,18 @@ impl eframe::App for App {
                 }
             }
             Page::Settings => {
+                let core_version = kernel::updater::fresh_core_version(
+                    self.snapshot.as_deref().map(|s| s.version.as_str()),
+                    self.conn_ok,
+                    self.last_ok_at.map(|t| t.elapsed()),
+                    Duration::from_secs(self.poll_secs.saturating_add(6)),
+                );
                 let act = settings_page::show(
                     ui,
                     self.snapshot.as_deref(),
                     self.conn_ok,
                     self.conn_err.as_deref(),
+                    core_version,
                     self.config.as_ref(),
                     &self.base_url,
                     &mut self.sui,

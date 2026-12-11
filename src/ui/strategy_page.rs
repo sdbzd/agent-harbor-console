@@ -666,6 +666,14 @@ pub struct FallbackRow {
     pub chain: Vec<gateway::FallbackAlias>,
 }
 
+/// Locally retained candidate; only active candidates are sent to the gateway.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct SuspendedCandidate {
+    trigger: String,
+    alias: gateway::FallbackAlias,
+    position: usize,
+}
+
 /// 兜底规则编辑态
 #[derive(Default)]
 pub struct FallbacksState {
@@ -676,6 +684,54 @@ pub struct FallbacksState {
     pub last_attempt: Option<std::time::Instant>,
     pub err: Option<String>,
     pub saved: Option<String>,
+    suspended: Vec<SuspendedCandidate>,
+    archive_path: Option<std::path::PathBuf>,
+    archive_error: Option<String>,
+}
+
+impl FallbacksState {
+    pub fn load_archive(&mut self, base: &str) {
+        let path = crate::kernel::store::settings::path().with_file_name(format!(
+            "fallback-suspended-{}.json", crate::config_io::key_fingerprint(base)
+        ));
+        if self.archive_path.as_ref() == Some(&path) { return; }
+        self.archive_path = Some(path.clone());
+        self.suspended.clear();
+        self.archive_error = None;
+        match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(rows) => self.suspended = rows,
+                Err(e) => self.archive_error = Some(format!("Invalid suspended fallback archive: {e}")),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+            Err(e) => self.archive_error = Some(e.to_string()),
+        }
+    }
+
+    fn write_archive(&self, rows: &[SuspendedCandidate]) -> Result<(), String> {
+        if let Some(e) = &self.archive_error { return Err(e.clone()); }
+        let path = self.archive_path.as_ref().ok_or("Missing fallback archive path")?;
+        let tmp = path.with_extension("tmp");
+        let bytes = serde_json::to_vec_pretty(rows).map_err(|e| e.to_string())?;
+        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    }
+
+    fn is_active(&self, item: &SuspendedCandidate) -> bool {
+        self.rows.iter().any(|r| r.trigger == item.trigger &&
+            r.chain.iter().any(|a| a.model == item.alias.model))
+    }
+
+    // Called only after a successful GET, never for an optimistic UI edit.
+    pub fn reconcile_archive(&mut self) {
+        let retained: Vec<_> = self.suspended.iter().filter(|a| !self.is_active(a)).cloned().collect();
+        if retained.len() != self.suspended.len() {
+            match self.write_archive(&retained) {
+                Ok(()) => self.suspended = retained,
+                Err(e) => self.archive_error = Some(e),
+            }
+        }
+    }
 }
 
 pub enum FallbacksAction {
@@ -790,6 +846,7 @@ pub fn fallbacks_section(
         // 删除/添加/拖拽移动延后统一执行（避免借用冲突）
         let mut remove_row: Option<usize> = None;
         let mut remove_cand: Option<(usize, usize)> = None;
+        let mut suspend_cand: Option<(usize, usize)> = None;
         let mut add_cand: Option<usize> = None;
         let mut move_row: Option<(usize, usize)> = None; // (from_rule, insert_at)
         let mut move_cand: Option<((usize, usize), (usize, usize))> = None; // ((from_rule,from_cand),(to_rule,insert_at))
@@ -906,6 +963,11 @@ pub fn fallbacks_section(
                             {
                                 ui.label(RichText::new(i18n::t("未启用")).size(11.0).color(RED));
                             }
+                            if ui.add_enabled(st.archive_error.is_none() && st.archive_path.is_some()
+                                && !row.trigger.is_empty() && !cand.model.is_empty(),
+                                egui::Button::new(i18n::t("停用")).small()).clicked() {
+                                suspend_cand = Some((i, j));
+                            }
                             if ui
                                 .small_button(RichText::new(ph::X).size(12.0))
                                 .on_hover_text(i18n::t("删除该候选"))
@@ -963,15 +1025,44 @@ pub fn fallbacks_section(
             ui.add_space(4.0);
         }
 
+        if let Some((i, j)) = suspend_cand {
+            let item = SuspendedCandidate {
+                trigger: st.rows[i].trigger.clone(),
+                alias: st.rows[i].chain[j].clone(),
+                position: j,
+            };
+            let mut archive = st.suspended.clone();
+            archive.retain(|a| a.trigger != item.trigger || a.alias.model != item.alias.model);
+            archive.push(item);
+            match st.write_archive(&archive) {
+                Ok(()) => {
+                    st.suspended = archive;
+                    remove_cand = Some((i, j));
+                }
+                Err(e) => { st.err = Some(e); return; }
+            }
+        }
+
         if let Some((i, j)) = remove_cand {
             if let Some(row) = st.rows.get_mut(i) {
                 if j < row.chain.len() {
                     row.chain.remove(j);
+                    // The gateway omits empty chains; removing the last candidate
+                    // must remove the entire rule rather than submit an invalid draft.
+                    if row.chain.is_empty() {
+                        st.rows.remove(i);
+                    }
+                    st.saved = None;
+                    act = FallbacksAction::Save;
+                    return;
                 }
             }
         }
         if let Some(i) = remove_row {
             st.rows.remove(i);
+            st.saved = None;
+            act = FallbacksAction::Save;
+            return;
         }
         // 拖拽移动（remove 后按插入点回填；落到原位则原样放回）
         if let Some(((si, sj), (di, at))) = move_cand {
@@ -1008,6 +1099,40 @@ pub fn fallbacks_section(
         }
 
         ui.add_space(4.0);
+        if let Some(e) = &st.archive_error {
+            ui.label(RichText::new(e).color(RED));
+        }
+        let mut restore = None;
+        let mut forget = None;
+        for (idx, item) in st.suspended.iter().enumerate() {
+            if st.is_active(item) { continue; }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(i18n::t("已停用")).color(TEXT_MUTED));
+                ui.label(format!("{} → {}/{}", item.trigger, item.alias.provider, item.alias.model));
+                if ui.small_button(i18n::t("启用")).clicked() { restore = Some(idx); }
+                if ui.small_button(i18n::t("删除")).clicked() { forget = Some(idx); }
+            });
+        }
+        if let Some(idx) = forget {
+            let mut archive = st.suspended.clone();
+            archive.remove(idx);
+            match st.write_archive(&archive) {
+                Ok(()) => st.suspended = archive,
+                Err(e) => st.err = Some(e),
+            }
+        }
+        if let Some(idx) = restore {
+            let item = st.suspended[idx].clone();
+            if let Some(row) = st.rows.iter_mut().find(|r| r.trigger == item.trigger) {
+                let pos = item.position.min(row.chain.len());
+                row.chain.insert(pos, item.alias);
+            } else {
+                st.rows.push(FallbackRow { trigger: item.trigger, chain: vec![item.alias] });
+            }
+            st.saved = None;
+            act = FallbacksAction::Save;
+            return;
+        }
         if ui.button(i18n::t("+ 添加规则")).clicked() {
             st.rows.push(FallbackRow {
                 trigger: String::new(),

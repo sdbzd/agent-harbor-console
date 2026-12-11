@@ -625,6 +625,7 @@ impl App {
 
     /// 拉取兜底规则(㉖)
     fn spawn_fallbacks(&mut self) {
+        self.fb.load_archive(&self.base_url);
         if self.fb.loading || self.fb.saving {
             return;
         }
@@ -861,6 +862,7 @@ impl eframe::App for App {
                             chain,
                         })
                         .collect();
+                    self.fb.reconcile_archive();
                     self.fb.err = None;
                 }
                 Err(e) => {
@@ -880,7 +882,10 @@ impl eframe::App for App {
                 Err(e) => {
                     self.fb.saved = None;
                     self.fb.err = Some(e);
-                    self.toast = Some((i18n::t("兜底规则保存失败").into(), theme::RED, Instant::now()));
+                    self.toast = Some((format!("{}: {}", i18n::t("兜底规则保存失败"), self.fb.err.as_deref().unwrap_or_default()), theme::RED, Instant::now()));
+                    // A failed confirmation may still have applied; reload before further edits.
+                    self.fb.loaded = false;
+                    self.spawn_fallbacks();
                 }
             }
         }

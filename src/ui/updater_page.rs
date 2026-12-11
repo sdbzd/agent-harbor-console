@@ -80,7 +80,10 @@ impl UpdateUi {
         }
         if ui.add_enabled(!busy && cfg!(windows), egui::Button::new("检查更新")).clicked() { self.check(ui.ctx()); }
         if busy { ui.spinner(); }
-        ui.label(format!("Console 当前版本：{}", option_env!("HARBOR_BUILD_TAG").unwrap_or(env!("CARGO_PKG_VERSION"))));
+        ui.label(format!("Console 当前版本：{}", env!("HARBOR_CONSOLE_BUILD_VERSION")));
+        if let Some(sha) = env!("HARBOR_CONSOLE_BUILD_SHA").get(..12) {
+            ui.small(format!("Console 构建提交：{sha}"));
+        }
         ui.label(format!("Harbor 当前版本：{}", core_version.unwrap_or("未连接")));
         let mut stage = None;
         for (component, result) in &self.results {

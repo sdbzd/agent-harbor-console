@@ -45,6 +45,28 @@ impl Request {
         }
     }
 }
+// Request counters span the whole request. Attribute their delta to a provider
+// only when both samples cover the same attempt; status changes are expected.
+fn same_attempt_rate(old: &Request, new: &Request, seconds: f64) -> Option<f64> {
+    if !old.active() || !new.active() || old.attempts.is_empty()
+        || old.attempts.len() != new.attempts.len()
+        || !old.attempts.iter().zip(&new.attempts).all(|(a, b)| {
+            a.index == b.index && a.provider == b.provider && a.model == b.model
+        })
+        || !(0.5..=6.0).contains(&seconds)
+    {
+        return None;
+    }
+    Some(new.upstream_bytes.checked_sub(old.upstream_bytes)? as f64 / seconds)
+}
+
+// The vertical scroll area can inherit a wide minimum from earlier widgets;
+// graph and detail layout must not use that width beyond the actual viewport.
+fn visible_width(ui: &Ui) -> f32 {
+    let right = ui.clip_rect().intersect(ui.ctx().content_rect()).right();
+    ui.available_width().min(right - ui.cursor().left()).max(1.0)
+}
+
 #[derive(Clone, Deserialize)]
 pub struct Counters {
     instance: String,
@@ -102,7 +124,7 @@ pub struct LiveUi {
     provider: Option<String>,
     paused: bool,
     graph_only: bool,
-    rates: BTreeMap<String, (f64, f64)>,
+    rates: BTreeMap<String, f64>,
     previous_at: Option<Instant>,
     interval: Option<Interval>,
 }
@@ -118,14 +140,18 @@ impl LiveUi {
                     let now = Instant::now();
                     self.rates.clear();
                     if let (Some(old), Some(at)) = (&self.snapshot, self.previous_at) {
-                        let secs = now.duration_since(at).as_secs_f64();
-                        if (0.5..=6.0).contains(&secs) {
+                        let seconds = match (&old.counters, &s.counters) {
+                            (Some(a), Some(b)) if a.instance == b.instance => {
+                                b.sample_ms.checked_sub(a.sample_ms).map(|ms| ms as f64 / 1000.0)
+                            }
+                            (None, None) => Some(now.duration_since(at).as_secs_f64()),
+                            _ => None,
+                        };
+                        if let Some(seconds) = seconds.filter(|v| (0.5..=6.0).contains(v)) {
                             let old_rows: BTreeMap<_,_> = old.requests.iter().map(|r|(&r.id,r)).collect();
                             for r in &s.requests {
-                                if let Some(prev) = old_rows.get(&r.id) {
-                                    let up = r.upstream_bytes.saturating_sub(prev.upstream_bytes) as f64 / secs;
-                                    let down = r.bytes.saturating_sub(prev.bytes) as f64 / secs;
-                                    self.rates.insert(r.id.clone(), (up,down));
+                                if let Some(rate) = old_rows.get(&r.id).and_then(|prev| same_attempt_rate(prev, r, seconds)) {
+                                    self.rates.insert(r.id.clone(), rate);
                                 }
                             }
                         }
@@ -186,7 +212,6 @@ impl LiveUi {
         let mut latencies: Vec<_> = s.requests.iter().filter_map(|r|r.first_data_ms).collect();
         latencies.sort_unstable();
         let p95=latencies.get((latencies.len()*95).div_ceil(100).saturating_sub(1)).map(|v|format!("{:.2}s",*v as f64/1000.0)).unwrap_or("—".into());
-        let rate_sum = self.rates.values().fold((0.0,0.0),|(u,d),v|(u+v.0,d+v.1));
         let sample = self.interval.as_ref().filter(|_|fresh);
         let rate = |f: fn(&Interval)->f64| sample.map(|v|format!("{:.1}",f(v))).unwrap_or_else(||"—".into());
         let success = sample.and_then(|v| {
@@ -205,7 +230,7 @@ impl LiveUi {
         });
         ui.small(format!("采集丢弃 {} · 全局速率来自内核累积计数差值；请求速率为短区间折算值，非完整60秒RPM；成功率排除取消；渠道速率为共同样本估算；— 表示暂不可测",s.dropped));
         // Active traffic and retained failure evidence are distinct counters.
-        let mut channel_rates: BTreeMap<String,f64> = BTreeMap::new();
+        let mut channel_rates: BTreeMap<String,Option<f64>> = BTreeMap::new();
         let mut groups: BTreeMap<String,(usize,usize,usize)> = BTreeMap::new();
         for r in &s.requests {
             if r.active() {
@@ -213,7 +238,8 @@ impl LiveUi {
                 let v = groups.entry(name.into()).or_default();
                 v.0 += 1;
                 v.1 += usize::from(r.upstream_returning());
-                *channel_rates.entry(name.into()).or_default() += self.rates.get(&r.id).map(|v|v.0).unwrap_or(0.0);
+                let total = channel_rates.entry(name.into()).or_insert(Some(0.0));
+                *total = total.zip(self.rates.get(&r.id).copied().filter(|_| fresh)).map(|(a, b)| a + b);
             }
             if r.status=="failed" {
                 let names: std::collections::BTreeSet<_> = r.attempts.iter().map(|a|a.provider.as_str()).collect();
@@ -229,7 +255,7 @@ impl LiveUi {
                 ui.horizontal(|ui| { ui.strong("全局动态热力流向"); ui.small(if fresh {"实时"} else {"快照"}); });
                 ui.horizontal_wrapped(|ui| { ui.colored_label(blue,"→ 活跃请求（粗细=并发）"); ui.colored_label(green,"← 返回（热度=实测字节速率）"); ui.colored_label(red,"● 保留失败"); });
                 if active.is_empty() { ui.small("当前无活跃请求；红色节点表示保留的失败记录，不代表正在运行。"); }
-                let w=ui.available_width().max(1.0);
+                let w=visible_width(ui);
                 if w>=380.0 {
                     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, (groups.len().min(24).max(1) as f32)*58.0+24.0), egui::Sense::hover());
                     let p = ui.painter_at(rect);
@@ -240,14 +266,16 @@ impl LiveUi {
                     node(&p,entry,&format!("请求入口 {}",active.len()),tc);
                     node(&p,hub,"Harbor",tc);
                     arrow(&p,entry+Vec2::new(43.0,-6.0),hub+Vec2::new(-43.0,-6.0),blue,active.len(),animate,phase,0.0);
-                    arrow(&p,hub+Vec2::new(-43.0,6.0),entry+Vec2::new(43.0,6.0),green,returning,animate,phase,sample.map(|v|v.downstream_bps).unwrap_or(rate_sum.1));
+                    arrow(&p,hub+Vec2::new(-43.0,6.0),entry+Vec2::new(43.0,6.0),green,returning,animate,phase,sample.map_or(0.0, |v| v.downstream_bps));
                     for (i,(name,(n,ret,err))) in groups.iter().take(24).enumerate() {
                         let end = Pos2::new(rect.left()+w*0.81,rect.top()+40.0+i as f32*58.0);
                         let color=if *n==0 && *err>0 {red} else {tc};
                         node(&p,end,&name.chars().take(13).collect::<String>(),color);
-                        p.text(end+Vec2::new(0.0,23.0),egui::Align2::CENTER_CENTER,format!("运行 {n} · 失败 {err} · {:.0} B/s",channel_rates.get(name).copied().unwrap_or(0.0)),egui::FontId::proportional(11.0),color);
+                        let channel_rate = channel_rates.get(name).copied().flatten();
+                        let rate_label = channel_rate.map_or_else(|| "—".to_owned(), |v| format!("{v:.0} B/s"));
+                        p.text(end+Vec2::new(0.0,23.0),egui::Align2::CENTER_CENTER,format!("运行 {n} · 失败 {err} · {rate_label}"),egui::FontId::proportional(11.0),color);
                         arrow(&p,hub+Vec2::new(43.0,-6.0),end+Vec2::new(-43.0,-6.0),blue,*n,animate,phase,0.0);
-                        arrow(&p,end+Vec2::new(-43.0,6.0),hub+Vec2::new(43.0,6.0),green,*ret,animate,phase,*channel_rates.get(name).unwrap_or(&0.0));
+                        arrow(&p,end+Vec2::new(-43.0,6.0),hub+Vec2::new(43.0,6.0),green,*ret,animate,phase,channel_rate.unwrap_or(0.0));
                         if ui.interact(Rect::from_center_size(end,Vec2::new(90.0,35.0)),ui.id().with(("live_provider",name)),egui::Sense::click()).clicked() { self.provider=Some(name.clone()); }
                     }
                 } else {
@@ -293,7 +321,7 @@ impl LiveUi {
                 }
                 ui.small("仅显示真实派发路径，未调用的配置候选暂不显示。");
             };
-            if ui.available_width()>=670.0 {
+            if visible_width(ui)>=670.0 {
                 ui.columns(2,|cols| {
                     egui::Frame::group(cols[0].style()).inner_margin(10.0).show(&mut cols[0],|ui|list(ui,&mut self.selected));
                     egui::Frame::group(cols[1].style()).inner_margin(10.0).show(&mut cols[1],|ui|detail(ui,&self.selected));

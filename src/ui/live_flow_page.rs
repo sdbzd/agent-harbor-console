@@ -45,9 +45,46 @@ impl Request {
         }
     }
 }
+#[derive(Clone, Deserialize)]
+pub struct Counters {
+    instance: String,
+    sample_ms: u64,
+    started: u64,
+    finished: u64,
+    failed: u64,
+    cancelled: u64,
+    upstream_bytes: u64,
+    downstream_bytes: u64,
+}
+#[derive(Default)]
+struct Interval {
+    seconds: f64,
+    started: u64,
+    finished: u64,
+    failed: u64,
+    cancelled: u64,
+    upstream_bps: f64,
+    downstream_bps: f64,
+}
+fn interval(old: &Counters, new: &Counters) -> Option<Interval> {
+    if old.instance != new.instance { return None; }
+    let seconds = new.sample_ms.checked_sub(old.sample_ms)? as f64 / 1000.0;
+    if !(0.5..=6.0).contains(&seconds) { return None; }
+    Some(Interval {
+        seconds,
+        started: new.started.checked_sub(old.started)?,
+        finished: new.finished.checked_sub(old.finished)?,
+        failed: new.failed.checked_sub(old.failed)?,
+        cancelled: new.cancelled.checked_sub(old.cancelled)?,
+        upstream_bps: new.upstream_bytes.checked_sub(old.upstream_bytes)? as f64 / seconds,
+        downstream_bps: new.downstream_bytes.checked_sub(old.downstream_bytes)? as f64 / seconds,
+    })
+}
 #[derive(Deserialize)]
 pub struct Snapshot {
     pub available: bool,
+    #[serde(default)]
+    pub counters: Option<Counters>,
     #[serde(default)]
     pub dropped: u64,
     #[serde(default)]
@@ -67,6 +104,7 @@ pub struct LiveUi {
     graph_only: bool,
     rates: BTreeMap<String, (f64, f64)>,
     previous_at: Option<Instant>,
+    interval: Option<Interval>,
 }
 impl LiveUi {
     fn poll(&mut self, ctx: &egui::Context, base: &str) {
@@ -92,6 +130,7 @@ impl LiveUi {
                             }
                         }
                     }
+                    self.interval = self.snapshot.as_ref().and_then(|old| interval(old.counters.as_ref()?, s.counters.as_ref()?));
                     self.previous_at = Some(now);
                     self.snapshot = Some(s); self.received = Some(now); self.error = None; self.worker = None;
                 }
@@ -148,17 +187,23 @@ impl LiveUi {
         latencies.sort_unstable();
         let p95=latencies.get((latencies.len()*95).div_ceil(100).saturating_sub(1)).map(|v|format!("{:.2}s",*v as f64/1000.0)).unwrap_or("—".into());
         let rate_sum = self.rates.values().fold((0.0,0.0),|(u,d),v|(u+v.0,d+v.1));
+        let sample = self.interval.as_ref().filter(|_|fresh);
+        let rate = |f: fn(&Interval)->f64| sample.map(|v|format!("{:.1}",f(v))).unwrap_or_else(||"—".into());
+        let success = sample.and_then(|v| {
+            let total = v.finished.saturating_add(v.failed);
+            (total > 0).then(||format!("{:.1}%",100.0*v.finished as f64/total as f64))
+        }).unwrap_or_else(||"—".into());
         ui.horizontal_wrapped(|ui| {
             for (label,value) in [
-                ("上游接收 B/s", if fresh && !self.rates.is_empty(){format!("{:.0}",rate_sum.0)}else{"—".into()}),
-                ("下游入队 B/s", if fresh && !self.rates.is_empty(){format!("{:.0}",rate_sum.1)}else{"—".into()}),
+                ("上游接收 B/s", rate(|v|v.upstream_bps)),
+                ("下游入队 B/s", rate(|v|v.downstream_bps)),
                 ("保留样本首数据 P95",p95),
-                ("Token/s","—".into()),("RPM / TPM","—".into()),("TTFT","—".into())
+                ("请求速率 / min",rate(|v|60.0*v.started as f64/v.seconds)),("完成 / s",rate(|v|v.finished as f64/v.seconds)),("区间成功率",success),("区间取消",rate(|v|v.cancelled as f64)),("Token/s","—".into()),("TPM","—".into()),("TTFT","—".into())
             ] {
                 egui::Frame::group(ui.style()).inner_margin(8.0).show(ui,|ui|{ui.set_min_width(100.0);ui.small(label);ui.label(egui::RichText::new(value).size(19.0).strong());});
             }
         });
-        ui.small(format!("采集丢弃 {} · 速率为相邻快照中共同请求的字节增量；— 表示暂不可测",s.dropped));
+        ui.small(format!("采集丢弃 {} · 全局速率来自内核累积计数差值；请求速率为短区间折算值，非完整60秒RPM；成功率排除取消；渠道速率为共同样本估算；— 表示暂不可测",s.dropped));
         // Active traffic and retained failure evidence are distinct counters.
         let mut channel_rates: BTreeMap<String,f64> = BTreeMap::new();
         let mut groups: BTreeMap<String,(usize,usize,usize)> = BTreeMap::new();
@@ -195,7 +240,7 @@ impl LiveUi {
                     node(&p,entry,&format!("请求入口 {}",active.len()),tc);
                     node(&p,hub,"Harbor",tc);
                     arrow(&p,entry+Vec2::new(43.0,-6.0),hub+Vec2::new(-43.0,-6.0),blue,active.len(),animate,phase,0.0);
-                    arrow(&p,hub+Vec2::new(-43.0,6.0),entry+Vec2::new(43.0,6.0),green,returning,animate,phase,rate_sum.1);
+                    arrow(&p,hub+Vec2::new(-43.0,6.0),entry+Vec2::new(43.0,6.0),green,returning,animate,phase,sample.map(|v|v.downstream_bps).unwrap_or(rate_sum.1));
                     for (i,(name,(n,ret,err))) in groups.iter().take(24).enumerate() {
                         let end = Pos2::new(rect.left()+w*0.81,rect.top()+40.0+i as f32*58.0);
                         let color=if *n==0 && *err>0 {red} else {tc};
@@ -301,6 +346,16 @@ fn arrow(p:&egui::Painter,a:Pos2,b:Pos2,color:Color32,count:usize,animate:bool,p
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interval_rejects_restarts_and_counter_regressions() {
+        let old = Counters { instance:"a".into(),sample_ms:1000,started:100,finished:80,failed:5,cancelled:1,upstream_bytes:1000,downstream_bytes:500 };
+        let mut new=old.clone();
+        new.sample_ms=3000; new.started+=4; new.finished+=3; new.failed+=1; new.upstream_bytes+=1000;
+        let v=interval(&old,&new).unwrap();
+        assert_eq!(v.started,4); assert_eq!(v.finished,3); assert_eq!(v.upstream_bps,500.0);
+        new.instance="b".into(); assert!(interval(&old,&new).is_none());
+        new.instance="a".into(); new.started=0; assert!(interval(&old,&new).is_none());
+    }
     #[test]
     fn stale_response_is_not_active_return() {
         let mut r=Request{id:"r".into(),elapsed_ms:8000,first_data_ms:None,last_response_ms:None,last_upstream_ms:None,upstream_bytes:0,chunks:0,bytes:0,status:"waiting".into(),attempts:vec![]};

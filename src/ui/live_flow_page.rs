@@ -14,6 +14,8 @@ pub struct Attempt {
 pub struct Request {
     pub id: String,
     pub elapsed_ms: u64,
+    #[serde(default)]
+    pub first_data_ms: Option<u64>,
     pub last_response_ms: Option<u64>,
     #[serde(default)]
     pub last_upstream_ms: Option<u64>,
@@ -62,6 +64,9 @@ pub struct LiveUi {
     selected: Option<String>,
     provider: Option<String>,
     paused: bool,
+    graph_only: bool,
+    rates: BTreeMap<String, (f64, f64)>,
+    previous_at: Option<Instant>,
 }
 impl LiveUi {
     fn poll(&mut self, ctx: &egui::Context, base: &str) {
@@ -71,7 +76,25 @@ impl LiveUi {
         }
         if let Some(rx) = &self.worker {
             match rx.try_recv() {
-                Ok(Ok(s)) if s.available => { self.snapshot = Some(s); self.received = Some(Instant::now()); self.error = None; self.worker = None; }
+                Ok(Ok(s)) if s.available => {
+                    let now = Instant::now();
+                    self.rates.clear();
+                    if let (Some(old), Some(at)) = (&self.snapshot, self.previous_at) {
+                        let secs = now.duration_since(at).as_secs_f64();
+                        if (0.5..=6.0).contains(&secs) {
+                            let old_rows: BTreeMap<_,_> = old.requests.iter().map(|r|(&r.id,r)).collect();
+                            for r in &s.requests {
+                                if let Some(prev) = old_rows.get(&r.id) {
+                                    let up = r.upstream_bytes.saturating_sub(prev.upstream_bytes) as f64 / secs;
+                                    let down = r.bytes.saturating_sub(prev.bytes) as f64 / secs;
+                                    self.rates.insert(r.id.clone(), (up,down));
+                                }
+                            }
+                        }
+                    }
+                    self.previous_at = Some(now);
+                    self.snapshot = Some(s); self.received = Some(now); self.error = None; self.worker = None;
+                }
                 Ok(Ok(_)) => { self.error = Some("监控快照暂不可用".into()); self.worker = None; }
                 Ok(Err(e)) => { self.error = Some(e); self.worker = None; }
                 Err(mpsc::TryRecvError::Disconnected) => { self.worker = None; self.error = Some("监控任务结束".into()); }
@@ -98,6 +121,7 @@ impl LiveUi {
             ui.heading("实时数据流");
             ui.checkbox(&mut self.paused, "暂停");
             if ui.button("全部渠道").clicked() { self.provider = None; }
+            ui.checkbox(&mut self.graph_only, "拓扑专注");
         });
         let fresh = !self.paused && self.error.is_none() && self.received.is_some_and(|t| t.elapsed() < Duration::from_secs(5));
         if !fresh { ui.small("数据暂停、陈旧或尚未获取；停止动态箭头"); }
@@ -120,8 +144,23 @@ impl LiveUi {
                 });
             }
         });
-        ui.small(format!("采集丢弃 {} · 上下游按数据块计数，下游入队不等于客户端消费",s.dropped));
+        let mut latencies: Vec<_> = s.requests.iter().filter_map(|r|r.first_data_ms).collect();
+        latencies.sort_unstable();
+        let p95=latencies.get((latencies.len()*95).div_ceil(100).saturating_sub(1)).map(|v|format!("{:.2}s",*v as f64/1000.0)).unwrap_or("—".into());
+        let rate_sum = self.rates.values().fold((0.0,0.0),|(u,d),v|(u+v.0,d+v.1));
+        ui.horizontal_wrapped(|ui| {
+            for (label,value) in [
+                ("上游接收 B/s", if fresh && !self.rates.is_empty(){format!("{:.0}",rate_sum.0)}else{"—".into()}),
+                ("下游入队 B/s", if fresh && !self.rates.is_empty(){format!("{:.0}",rate_sum.1)}else{"—".into()}),
+                ("保留样本首数据 P95",p95),
+                ("Token/s","—".into()),("RPM / TPM","—".into()),("TTFT","—".into())
+            ] {
+                egui::Frame::group(ui.style()).inner_margin(8.0).show(ui,|ui|{ui.set_min_width(100.0);ui.small(label);ui.label(egui::RichText::new(value).size(19.0).strong());});
+            }
+        });
+        ui.small(format!("采集丢弃 {} · 速率为相邻快照中共同请求的字节增量；— 表示暂不可测",s.dropped));
         // Active traffic and retained failure evidence are distinct counters.
+        let mut channel_rates: BTreeMap<String,f64> = BTreeMap::new();
         let mut groups: BTreeMap<String,(usize,usize,usize)> = BTreeMap::new();
         for r in &s.requests {
             if r.active() {
@@ -129,6 +168,7 @@ impl LiveUi {
                 let v = groups.entry(name.into()).or_default();
                 v.0 += 1;
                 v.1 += usize::from(r.upstream_returning());
+                *channel_rates.entry(name.into()).or_default() += self.rates.get(&r.id).map(|v|v.0).unwrap_or(0.0);
             }
             if r.status=="failed" {
                 let names: std::collections::BTreeSet<_> = r.attempts.iter().map(|a|a.provider.as_str()).collect();
@@ -141,8 +181,8 @@ impl LiveUi {
         egui::ScrollArea::vertical().id_salt("live_workspace").show(ui, |ui| {
             ui.add_space(8.0);
             egui::Frame::group(ui.style()).inner_margin(12.0).show(ui, |ui| {
-                ui.horizontal(|ui| { ui.strong("全局双向拓扑"); ui.small(if fresh {"实时"} else {"快照"}); });
-                ui.horizontal_wrapped(|ui| { ui.colored_label(blue,"→ 活跃派发"); ui.colored_label(green,"← 近期返回"); ui.colored_label(red,"● 保留失败"); });
+                ui.horizontal(|ui| { ui.strong("全局动态热力流向"); ui.small(if fresh {"实时"} else {"快照"}); });
+                ui.horizontal_wrapped(|ui| { ui.colored_label(blue,"→ 活跃请求（粗细=并发）"); ui.colored_label(green,"← 返回（热度=实测字节速率）"); ui.colored_label(red,"● 保留失败"); });
                 if active.is_empty() { ui.small("当前无活跃请求；红色节点表示保留的失败记录，不代表正在运行。"); }
                 let w=ui.available_width().max(1.0);
                 if w>=380.0 {
@@ -154,15 +194,15 @@ impl LiveUi {
                     let tc=ui.visuals().text_color();
                     node(&p,entry,&format!("请求入口 {}",active.len()),tc);
                     node(&p,hub,"Harbor",tc);
-                    arrow(&p,entry+Vec2::new(43.0,-6.0),hub+Vec2::new(-43.0,-6.0),blue,active.len(),animate,phase);
-                    arrow(&p,hub+Vec2::new(-43.0,6.0),entry+Vec2::new(43.0,6.0),green,returning,animate,phase);
+                    arrow(&p,entry+Vec2::new(43.0,-6.0),hub+Vec2::new(-43.0,-6.0),blue,active.len(),animate,phase,0.0);
+                    arrow(&p,hub+Vec2::new(-43.0,6.0),entry+Vec2::new(43.0,6.0),green,returning,animate,phase,rate_sum.1);
                     for (i,(name,(n,ret,err))) in groups.iter().take(24).enumerate() {
                         let end = Pos2::new(rect.left()+w*0.81,rect.top()+40.0+i as f32*58.0);
                         let color=if *n==0 && *err>0 {red} else {tc};
                         node(&p,end,&name.chars().take(13).collect::<String>(),color);
-                        p.text(end+Vec2::new(0.0,23.0),egui::Align2::CENTER_CENTER,format!("运行 {n} · 失败 {err}"),egui::FontId::proportional(11.0),color);
-                        arrow(&p,hub+Vec2::new(43.0,-6.0),end+Vec2::new(-43.0,-6.0),blue,*n,animate,phase);
-                        arrow(&p,end+Vec2::new(-43.0,6.0),hub+Vec2::new(43.0,6.0),green,*ret,animate,phase);
+                        p.text(end+Vec2::new(0.0,23.0),egui::Align2::CENTER_CENTER,format!("运行 {n} · 失败 {err} · {:.0} B/s",channel_rates.get(name).copied().unwrap_or(0.0)),egui::FontId::proportional(11.0),color);
+                        arrow(&p,hub+Vec2::new(43.0,-6.0),end+Vec2::new(-43.0,-6.0),blue,*n,animate,phase,0.0);
+                        arrow(&p,end+Vec2::new(-43.0,6.0),hub+Vec2::new(43.0,6.0),green,*ret,animate,phase,*channel_rates.get(name).unwrap_or(&0.0));
                         if ui.interact(Rect::from_center_size(end,Vec2::new(90.0,35.0)),ui.id().with(("live_provider",name)),egui::Sense::click()).clicked() { self.provider=Some(name.clone()); }
                     }
                 } else {
@@ -170,6 +210,7 @@ impl LiveUi {
                 }
                 ui.horizontal_wrapped(|ui| { for (name,(n,_,err)) in &groups { if ui.selectable_label(self.provider.as_ref()==Some(name),format!("{name} · {n}运行 / {err}失败")).clicked() { self.provider=Some(name.clone()); } } });
             });
+            if self.graph_only { return; }
             ui.add_space(8.0);
             let rows:Vec<_>=s.requests.iter().rev().filter(|r|self.provider.as_ref().is_none_or(|n|r.attempts.iter().any(|a| &a.provider==n))).collect();
             if self.selected.is_none() || !rows.iter().any(|r|self.selected.as_ref()==Some(&r.id)) { self.selected=rows.first().map(|r|r.id.clone()); }
@@ -225,29 +266,44 @@ fn node(p:&egui::Painter,c:Pos2,label:&str,color:Color32) {
     p.rect_stroke(rect,4.0,Stroke::new(1.0,color.gamma_multiply(0.6)),egui::StrokeKind::Inside);
     p.text(c,egui::Align2::CENTER_CENTER,label,egui::FontId::proportional(11.0),color);
 }
-fn arrow(p:&egui::Painter,a:Pos2,b:Pos2,color:Color32,count:usize,animate:bool,phase:f32) {
+fn arrow(p:&egui::Painter,a:Pos2,b:Pos2,color:Color32,count:usize,animate:bool,phase:f32,rate:f64) {
     let delta=b-a;
     let len=delta.length();
     if len<4.0 {return;}
-    let d=delta/len;
+    let heat=((rate.max(0.0).ln_1p()/12.0) as f32).clamp(0.0,1.0);
+    let strength=((count as f32).sqrt()/6.0).clamp(0.0,1.0).max(heat);
     let color=if count==0 {Color32::GRAY} else {color};
-    let stroke=Stroke::new((1.0+(count as f32).sqrt()).min(6.0),color);
-    p.line_segment([a,b],stroke);
-    let side=Vec2::new(-d.y,d.x);
-    p.line_segment([b,b-d*7.0+side*4.0],stroke);
-    p.line_segment([b,b-d*7.0-side*4.0],stroke);
-    if animate && count>0 {
-        let offset=(phase*42.0)%18.0;
-        let mut at=offset;
-        while at<len {p.circle_filled(a+d*at,2.5,color);at+=18.0;}
+    let width=if count==0 {1.0} else {2.0+8.0*strength};
+    let points:Vec<_>=(0..=24).map(|i| {
+        let t=i as f32/24.0;
+        // Smooth horizontal departure and arrival, without overlapping the return lane.
+        Pos2::new(a.x+delta.x*t,a.y+delta.y*t*t*(3.0-2.0*t))
+    }).collect();
+    if count>0 {
+        p.add(egui::Shape::line(points.clone(),Stroke::new(width+9.0,color.gamma_multiply(0.12+0.12*strength))));
+        p.add(egui::Shape::line(points.clone(),Stroke::new(width+4.0,color.gamma_multiply(0.24))));
     }
+    p.add(egui::Shape::line(points.clone(),Stroke::new(width,color)));
+    let tangent=(points[24]-points[23]).normalized();
+    let normal=Vec2::new(-tangent.y,tangent.x);
+    p.add(egui::Shape::convex_polygon(vec![b,b-tangent*10.0+normal*5.0,b-tangent*10.0-normal*5.0],color,Stroke::NONE));
+    if animate && count>0 {
+        let speed=0.22+strength*0.65;
+        let count=(3.0+strength*8.0) as usize;
+        for i in 0..count {
+            let t=(phase*speed+i as f32/count as f32).fract();
+            let pos=Pos2::new(a.x+delta.x*t,a.y+delta.y*t*t*(3.0-2.0*t));
+            p.circle_filled(pos,2.0+strength*1.8,Color32::WHITE.gamma_multiply(0.85));
+        }
+    }
+
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn stale_response_is_not_active_return() {
-        let mut r=Request{id:"r".into(),elapsed_ms:8000,last_response_ms:None,last_upstream_ms:None,upstream_bytes:0,chunks:0,bytes:0,status:"waiting".into(),attempts:vec![]};
+        let mut r=Request{id:"r".into(),elapsed_ms:8000,first_data_ms:None,last_response_ms:None,last_upstream_ms:None,upstream_bytes:0,chunks:0,bytes:0,status:"waiting".into(),attempts:vec![]};
         assert!(!r.returning()); r.last_response_ms=Some(20); r.status="responding".into(); assert!(r.returning());
         r.last_response_ms=Some(6000); assert!(!r.returning()); r.status="finished".into(); r.last_response_ms=Some(0); assert!(!r.returning());
     }

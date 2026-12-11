@@ -3,6 +3,37 @@ use egui::Ui;
 use std::{path::PathBuf, sync::mpsc};
 
 type CheckResult = Vec<(Component, Result<Vec<Release>, String>)>;
+
+fn channel_name(channel: Channel) -> &'static str {
+    match channel {
+        Channel::Stable => "正式版",
+        Channel::Preview => "预览版（含 RC）",
+        Channel::Test => "测试版",
+    }
+}
+
+fn empty_status(component: Component, releases: &[Release], channel: Channel) -> &'static str {
+    // Called only when no newer eligible candidate was found. Ignore draft
+    // tags and other channels, but distinguish them from invalid package metadata.
+    if !releases.iter().any(|release| channel.accepts(release)) {
+        return match channel {
+            Channel::Test => "GitHub 未找到已发布的测试版。预览版（RC）及 Actions 构建不会出现在此通道。",
+            _ => "GitHub 未找到此通道已发布的版本。",
+        };
+    }
+    if updater::select_newer(component, releases, channel, None).is_some() {
+        "此通道没有较新的可校验发布包。"
+    } else {
+        "此通道有发布，但没有符合 Windows 下载与 SHA-256 校验要求的包。"
+    }
+}
+
+fn check_failure(component: Component) -> &'static str {
+    match component {
+        Component::Console => "未能读取 Console 的 GitHub Release。请检查到 GitHub 的网络连接后重试。",
+        Component::Core => "未能读取 Harbor Core 的 GitHub Release。请检查到 GitHub 的网络连接后重试。",
+    }
+}
 pub struct UpdateUi {
     prefs: Preferences,
     checks: Option<mpsc::Receiver<CheckResult>>,
@@ -25,6 +56,7 @@ impl UpdateUi {
         let ctx = ctx.clone();
         self.checks = Some(rx);
         self.results.clear();
+        self.message = None;
         std::thread::spawn(move || {
             let rows = [Component::Console, Component::Core].into_iter()
                 .map(|component| (component, updater::discover(component))).collect();
@@ -36,7 +68,7 @@ impl UpdateUi {
         if let Some(rx) = &self.checks {
             match rx.try_recv() {
                 Ok(rows) => { self.results = rows; self.checks = None; },
-                Err(mpsc::TryRecvError::Disconnected) => { self.checks = None; self.message = Some("Update check worker stopped".into()); },
+                Err(mpsc::TryRecvError::Disconnected) => { self.checks = None; self.message = Some("更新检查未完成，请点击「检查更新」重试。".into()); },
                 _ => {}
             }
         }
@@ -49,7 +81,7 @@ impl UpdateUi {
                         Err(e) => self.message = Some(e),
                     }
                 },
-                Err(mpsc::TryRecvError::Disconnected) => { self.staging = None; self.message = Some("Download worker stopped".into()); },
+                Err(mpsc::TryRecvError::Disconnected) => { self.staging = None; self.message = Some("下载未完成，请重新下载。".into()); },
                 _ => {}
             }
         }
@@ -61,9 +93,9 @@ impl UpdateUi {
         ui.small("仅手动检查；切换通道不会自动联网。");
         ui.add_enabled_ui(!busy, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.radio_value(&mut channel, Channel::Stable, "正式版");
-                ui.radio_value(&mut channel, Channel::Preview, "预览版（含 RC）");
-                ui.radio_value(&mut channel, Channel::Test, "测试版");
+                for choice in [Channel::Stable, Channel::Preview, Channel::Test] {
+                    ui.radio_value(&mut channel, choice, channel_name(choice));
+                }
             });
         });
         if channel != self.prefs.selected_channel() {
@@ -78,7 +110,14 @@ impl UpdateUi {
             if let Err(e) = self.prefs.save() { self.message = Some(e); }
         }
         if ui.add_enabled(!busy && cfg!(windows), egui::Button::new("检查更新")).clicked() { self.check(ui.ctx()); }
-        if busy { ui.spinner(); }
+        if self.checks.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(format!("正在从 GitHub 检查{}…", channel_name(channel)));
+            });
+        } else if self.staging.is_some() {
+            ui.spinner();
+        }
         ui.label(format!("Console 当前版本：{}", env!("HARBOR_CONSOLE_BUILD_VERSION")));
         if let Some(sha) = env!("HARBOR_CONSOLE_BUILD_SHA").get(..12) {
             ui.small(format!("Console 构建提交：{sha}"));
@@ -98,7 +137,7 @@ impl UpdateUi {
                             "可下载；当前版本未确认或与所选通道不同，不能比较新旧"
                         });
                     }
-                    ui.label(format!("发布版本：{}  {}", candidate.release.tag_name, if candidate.release.prerelease { "实验版" } else { "正式版" }));
+                    ui.label(format!("发布版本：{}  {}", candidate.release.tag_name, channel_name(channel)));
                     ui.label(format!("发布时间：{}", candidate.release.published_at.as_deref().unwrap_or("—")));
                     ui.label(format!("构建目标：{}", candidate.release.target_commitish));
                     if let Some(body) = &candidate.release.body {
@@ -106,8 +145,17 @@ impl UpdateUi {
                     }
                     if ui.add_enabled(!busy, egui::Button::new("下载并校验")).clicked() { stage = Some(candidate); }
                 },
-                Ok(None) => { ui.label(if current.is_some() { "此通道没有较新的可校验发布包" } else { "此通道没有可校验的发布包" }); },
-                Err(e) => { ui.label(e); },
+                Ok(None) => {
+                    if let Ok(releases) = result {
+                        ui.label(empty_status(*component, releases, channel));
+                    }
+                },
+                Err(e) => {
+                    ui.label(check_failure(*component));
+                    egui::CollapsingHeader::new("查看检查错误")
+                        .id_salt((component.repo(), "check-error"))
+                        .show(ui, |ui| { ui.label(e); });
+                },
             }
         }
         if let Some(candidate) = stage {
@@ -145,5 +193,49 @@ impl UpdateUi {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::updater::Asset;
+
+    fn test_release(tag: &str, prerelease: bool, draft: bool, digest: Option<String>) -> Release {
+        let name = "fag-console.exe";
+        Release {
+            tag_name: tag.into(), published_at: None, target_commitish: "test".into(),
+            prerelease, draft, body: None,
+            assets: vec![Asset {
+                name: name.into(), size: 1, digest,
+                browser_download_url: format!("https://github.com/sdbzd/agent-harbor-console/releases/download/{tag}/{name}"),
+            }],
+        }
+    }
+
+    #[test]
+    fn distinguishes_missing_test_release_from_invalid_package_and_already_current() {
+        let component = Component::Console;
+        let test = Channel::Test;
+        let digest = Some(format!("sha256:{}", "a".repeat(64)));
+        let tag = "v0.1.0-test.20";
+        let preview = test_release("v0.1.0-rc.3", true, false, digest.clone());
+        let draft_test = test_release(tag, true, true, digest.clone());
+        let wrong_kind = test_release(tag, false, false, digest.clone());
+        let bad = test_release(tag, true, false, None);
+        let good = test_release(tag, true, false, digest);
+        assert_eq!(channel_name(Channel::Preview), "预览版（含 RC）");
+        assert_eq!(channel_name(test), "测试版");
+        for releases in [vec![], vec![preview, draft_test, wrong_kind]] {
+            assert!(updater::select_newer(component, &releases, test, Some(tag)).is_none());
+            assert!(empty_status(component, &releases, test).contains("未找到已发布的测试版"));
+        }
+        assert!(updater::select_newer(component, std::slice::from_ref(&bad), test, None).is_none());
+        assert!(empty_status(component, &[bad], test).contains("SHA-256"));
+        assert!(updater::select_newer(component, std::slice::from_ref(&good), test, Some(tag)).is_none());
+        assert!(empty_status(component, std::slice::from_ref(&good), test).contains("没有较新"));
+        assert!(updater::select_newer(component, &[good], test, Some("v0.1.0-test.19")).is_some());
+        assert!(check_failure(Component::Console).contains("Console"));
+        assert!(check_failure(Component::Core).contains("Harbor Core"));
     }
 }

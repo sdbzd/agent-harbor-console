@@ -278,14 +278,34 @@ mod tests {
 }
 
 
-/// Spawn a short-lived installer. It waits for the specific Console process,
-/// verifies the staged bytes again, and never touches configuration or databases.
+// Quote a single argument according to the Windows CRT command-line rules.
+// Start-Process does not preserve argument boundaries when handed an array;
+// pass it one already-quoted Windows command line instead.
+#[cfg(any(windows, test))]
+fn windows_command_line(args: impl IntoIterator<Item = impl AsRef<str>>) -> String {
+    let mut out = String::new();
+    for arg in args {
+        if !out.is_empty() { out.push(' '); }
+        out.push('"');
+        let mut slashes = 0;
+        for ch in arg.as_ref().chars() {
+            if ch == '\\' {
+                slashes += 1;
+                continue;
+            }
+            if ch == '"' { slashes = 2 * slashes + 1; }
+            out.extend(std::iter::repeat('\\').take(slashes));
+            slashes = 0;
+            out.push(ch);
+        }
+        out.extend(std::iter::repeat('\\').take(2 * slashes));
+        out.push('"');
+    }
+    out
+}
+
 #[cfg(windows)]
-pub fn install_console(candidate: &Candidate, staged: &std::path::Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    if candidate.component != Component::Console { return Err("Not a Console package".into()); }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let script = r#"
+const CONSOLE_INSTALL_SCRIPT: &str = r#"
 $ErrorActionPreference='Stop'
 $target=$env:AH_TARGET
 $source=$env:AH_SOURCE
@@ -294,9 +314,21 @@ $incoming=$target+'.incoming'
 $log=$target+'.update.log'
 $child=$null
 $replaced=$false
+$closed=$false
+function Restart-Console {
+  if ([string]::IsNullOrEmpty($env:AH_ARG_LINE)) {
+    Start-Process -FilePath $target -WorkingDirectory $env:AH_CWD -PassThru
+  } else {
+    Start-Process -FilePath $target -WorkingDirectory $env:AH_CWD -ArgumentList $env:AH_ARG_LINE -PassThru
+  }
+}
 try {
   $p=Get-Process -Id ([int]$env:AH_PID) -ErrorAction SilentlyContinue
-  if($p -and -not $p.WaitForExit(30000)){throw 'Console did not exit; update cancelled'}
+  if($p){
+    if($p.StartTime.ToUniversalTime().ToFileTimeUtc() -ne [long]$env:AH_STARTED){throw 'Console process identity changed; update cancelled'}
+    if(-not $p.WaitForExit(30000)){throw 'Console did not exit; update cancelled'}
+  }
+  $closed=$true
   if((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:AH_SHA){throw 'Staged checksum mismatch'}
   if(Test-Path -LiteralPath $incoming){Remove-Item -LiteralPath $incoming -Force}
   Copy-Item -LiteralPath $source -Destination $incoming
@@ -304,33 +336,182 @@ try {
   if(Test-Path -LiteralPath $backup){Remove-Item -LiteralPath $backup -Force}
   [IO.File]::Replace($incoming,$target,$backup)
   $replaced=$true
-  $child=Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target) -PassThru
+  $child=Restart-Console
   if($child.WaitForExit(5000)){throw 'Updated Console exited during startup'}
-  Add-Content -LiteralPath $log -Value 'Update installed; startup process alive'
+  Add-Content -LiteralPath $log -Value 'Update installed; startup process alive' -ErrorAction SilentlyContinue
 } catch {
   $msg=$_.Exception.Message
   if($replaced -and (Test-Path -LiteralPath $backup)){
     try {
       if($child -and -not $child.HasExited){$child.Kill();$child.WaitForExit()}
       [IO.File]::Replace($backup,$target,$null)
-      Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target)
+      Restart-Console | Out-Null
       $msg+='; previous executable restored'
     } catch {$msg+='; rollback failed: '+$_.Exception.Message}
+  } elseif($closed -and -not $replaced -and (Test-Path -LiteralPath $target)) {
+    try {
+      Restart-Console | Out-Null
+      $msg+='; unchanged Console restarted'
+    } catch {$msg+='; restart failed: '+$_.Exception.Message}
   }
-  Add-Content -LiteralPath $log -Value $msg
+  Add-Content -LiteralPath $log -Value $msg -ErrorAction SilentlyContinue
+  exit 1
 }
 "#;
-    Command::new("powershell.exe")
-        .creation_flags(0x08000000)
-        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script])
-        .env("AH_TARGET", exe)
+
+#[cfg(windows)]
+fn installer_command(
+    target: &std::path::Path, staged: &std::path::Path, digest: &str,
+    pid: u32, started: i64, cwd: &std::path::Path, line: &str,
+) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut command = Command::new("powershell.exe");
+    command.creation_flags(0x08000000)
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", CONSOLE_INSTALL_SCRIPT])
+        .env("AH_TARGET", target)
         .env("AH_SOURCE", staged)
-        .env("AH_SHA", &candidate.sha256)
-        .env("AH_PID", std::process::id().to_string())
+        .env("AH_SHA", digest)
+        .env("AH_PID", pid.to_string())
+        .env("AH_STARTED", started.to_string())
+        .env("AH_CWD", cwd)
+        .env("AH_ARG_LINE", line);
+    command
+}
+
+/// Spawn a short-lived installer. It waits for the specific Console process,
+/// verifies the staged bytes again, and never touches configuration or databases.
+#[cfg(windows)]
+pub fn install_console(candidate: &Candidate, staged: &std::path::Path) -> Result<(), String> {
+    if candidate.component != Component::Console { return Err("Not a Console package".into()); }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let args = std::env::args_os().skip(1).map(|arg| {
+        arg.into_string().map_err(|_| "Cannot preserve a non-Unicode argument during update".to_string())
+    }).collect::<Result<Vec<_>, _>>()?;
+    let line = windows_command_line(&args);
+    let pid = std::process::id();
+    // Capture creation time while this Console is still alive; a recycled PID
+    // must not be treated as permission to shut down or relaunch an installation.
+    let started = powershell(
+        "$ErrorActionPreference='Stop'; (Get-Process -Id ([int]$env:AH_LOOKUP_PID)).StartTime.ToUniversalTime().ToFileTimeUtc()",
+        &[("AH_LOOKUP_PID", &pid.to_string())],
+    )?.trim().parse::<i64>().map_err(|_| "Cannot confirm Console process identity".to_string())?;
+    if started <= 0 { return Err("Cannot confirm Console process identity".into()); }
+    installer_command(&exe, staged, &candidate.sha256, pid, started, &cwd, &line)
         .spawn().map_err(|e| e.to_string())?;
     Ok(())
 }
 #[cfg(not(windows))]
 pub fn install_console(_: &Candidate, _: &std::path::Path) -> Result<(), String> {
     Err("Windows only".into())
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+
+    #[test]
+    fn preserves_windows_command_line_argument_boundaries() {
+        let args = ["--settings", "", r"C:\测试 path\", r#"say "hi""#, "https://local.test:1234"];
+        assert_eq!(
+            windows_command_line(args),
+            r#""--settings" "" "C:\测试 path\\" "say \"hi\"" "https://local.test:1234""#
+        );
+        assert_eq!(windows_command_line(std::iter::empty::<&str>()), "");
+    }
+
+    /// Re-executed through Start-Process by the ignored fixture test on Windows.
+    /// In normal cargo test runs it stays ignored.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn installer_child_fixture() {
+        let root = std::path::PathBuf::from(std::env::var_os("AH_TEST_ROOT").unwrap());
+        let mode = std::env::var("AH_TEST_MODE").unwrap();
+        let variant = if std::fs::read(std::env::current_exe().unwrap()).unwrap().ends_with(b"__fag_console_candidate__") { "new" } else { "old" };
+        // The exact test-name argument must arrive for this fixture to run.
+        // The test runner also accepts a separate skip substring with spaces and
+        // a trailing slash: if it splits into extra args, test startup fails.
+        assert!(std::env::args().any(|a| a == "测试 path with spaces\\"));
+        assert_eq!(std::env::current_dir().unwrap().canonicalize().unwrap(), root.join("launch cwd").canonicalize().unwrap());
+        std::fs::write(root.join(variant), variant).unwrap();
+        if variant == "new" && mode == "success" {
+            // Stay alive past the installer's startup check. End as soon as the
+            // parent has consumed the observable results to keep CI lean.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+            while std::time::Instant::now() < deadline && !root.join("done").exists() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installer_keeps_launch_context_and_sidecars_on_success_and_failure() {
+        use std::{fs, io::Write, time::{Duration, Instant}};
+        let root = std::env::temp_dir().join(format!("harbor-installer-test-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&root).unwrap();
+        let test_exe = std::env::current_exe().unwrap();
+        for mode in ["success", "early_exit", "checksum", "pid_reuse"] {
+            let dir = root.join(mode);
+            fs::create_dir(&dir).unwrap();
+            let cwd = dir.join("launch cwd");
+            fs::create_dir(&cwd).unwrap();
+            let target = dir.join("fixture.exe");
+            let staged = dir.join("staged.exe");
+            fs::copy(&test_exe, &target).unwrap();
+            fs::copy(&test_exe, &staged).unwrap();
+            fs::OpenOptions::new().append(true).open(&staged).unwrap()
+                .write_all(b"__fag_console_candidate__").unwrap();
+            for sidecar in ["config.yaml", "state.db", "settings.json"] {
+                fs::write(dir.join(sidecar), sidecar).unwrap();
+            }
+            let digest = powershell(
+                "(Get-FileHash -LiteralPath $env:AH_FIXTURE -Algorithm SHA256).Hash.ToLowerInvariant()",
+                &[("AH_FIXTURE", staged.to_str().unwrap())]
+            ).unwrap().trim().to_owned();
+            let digest = if mode == "checksum" { "0".repeat(64) } else { digest };
+            let mut exited = Command::new(&test_exe).arg("--list").stdout(std::process::Stdio::null()).spawn().unwrap();
+            let mut pid = exited.id();
+            assert!(exited.wait().unwrap().success());
+            let line = windows_command_line(["--ignored", "--exact", "kernel::updater::restart_tests::installer_child_fixture", "--skip", "测试 path with spaces\\"]);
+            if mode == "pid_reuse" { pid = std::process::id(); } // live process, deliberately different creation time
+            let status = installer_command(&target, &staged, &digest, pid, 0, &cwd, &line)
+                .env("AH_TEST_ROOT", &dir).env("AH_TEST_MODE", mode).status().unwrap();
+            assert_eq!(status.success(), mode == "success");
+            let marker = dir.join(if mode == "success" { "new" } else { "old" });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            if mode == "pid_reuse" {
+                assert!(!dir.join("new").exists() && !dir.join("old").exists());
+                let log = fs::read(dir.join("fixture.exe.update.log")).unwrap();
+                // PowerShell 5.1 writes ASCII for a new file by default; support UTF-16
+                // BOM builds too without persisting unrelated environment details.
+                let log: Vec<_> = log.into_iter().filter(|&b| b != 0).collect();
+                assert!(String::from_utf8_lossy(&log).contains("identity changed"));
+                assert!(!dir.join("fixture.exe.incoming").exists());
+            } else {
+                while !marker.exists() && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(20)); }
+                assert!(marker.is_file(), "restart marker absent: {mode}");
+                assert_eq!(dir.join("new").exists(), mode != "checksum");
+            }
+            let now = fs::read(&target).unwrap();
+            assert_eq!(now.ends_with(b"__fag_console_candidate__"), mode == "success");
+            if mode == "success" {
+                assert_eq!(fs::read(dir.join("fixture.exe.previous")).unwrap(), fs::read(&test_exe).unwrap());
+            } else {
+                assert_eq!(now, fs::read(&test_exe).unwrap());
+            }
+            assert_eq!(fs::read_dir(&cwd).unwrap().count(), 0);
+            for sidecar in ["config.yaml", "state.db", "settings.json"] {
+                assert_eq!(fs::read(dir.join(sidecar)).unwrap(), sidecar.as_bytes());
+            }
+            fs::write(dir.join("done"), "").unwrap();
+        }
+        // Child Windows process handles can take a moment to release.
+        for _ in 0..40 {
+            if fs::remove_dir_all(&root).is_ok() { return; }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 }

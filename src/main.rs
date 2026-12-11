@@ -777,6 +777,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         playground_page::tick(&ctx, &mut self.pui);
+        self.sui.updater.tick(&ctx);
 
         // 后端服务存活：本地端口探测很便宜，但内部按 1.5s 节流，别每帧连一次
         let service_was_busy = self.svc.busy();

@@ -1,4 +1,4 @@
-use crate::kernel::updater::{self, Candidate, Component, Preferences};
+use crate::kernel::updater::{self, Candidate, Channel, Component, Preferences};
 use egui::Ui;
 use std::{path::PathBuf, sync::mpsc};
 
@@ -21,14 +21,14 @@ impl Default for UpdateUi {
 impl UpdateUi {
     fn check(&mut self, ctx: &egui::Context) {
         if self.checks.is_some() || self.staging.is_some() { return; }
-        let experimental = self.prefs.experimental;
+        let channel = self.prefs.selected_channel();
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         self.checks = Some(rx);
         self.results.clear();
         std::thread::spawn(move || {
             let rows = [Component::Console, Component::Core].into_iter()
-                .map(|component| (component, updater::discover(component, experimental))).collect();
+                .map(|component| (component, updater::discover(component, channel))).collect();
             let _ = tx.send(rows);
             ctx.request_repaint();
         });
@@ -58,17 +58,25 @@ impl UpdateUi {
     pub fn show(&mut self, ui: &mut Ui, core_version: Option<&str>) {
         let busy = self.checks.is_some() || self.staging.is_some();
         ui.label("软件更新 · GitHub Release");
-        let mut changed = false;
-        ui.small("仅手动检查，不在后台访问更新服务器。");
+        let mut channel = self.prefs.selected_channel();
+        ui.small("仅手动检查；切换通道不会自动联网。");
         ui.add_enabled_ui(!busy, |ui| {
             ui.horizontal_wrapped(|ui| {
-                changed |= ui.radio_value(&mut self.prefs.experimental, false, "正式版").changed();
-                changed |= ui.radio_value(&mut self.prefs.experimental, true, "实验测试版").changed();
+                ui.radio_value(&mut channel, Channel::Stable, "正式版");
+                ui.radio_value(&mut channel, Channel::Preview, "预览版（含 RC）");
+                ui.radio_value(&mut channel, Channel::Test, "测试版");
             });
         });
-        if changed {
+        if channel != self.prefs.selected_channel() {
+            self.prefs.channel = Some(channel);
+            self.prefs.automatic = false;
+            self.prefs.experimental = channel != Channel::Stable;
+            self.results.clear();
+            self.staged = None;
+            self.staged_candidate = None;
+            self.confirm_install = false;
+            self.message = Some("通道已切换，请手动检查更新。".into());
             if let Err(e) = self.prefs.save() { self.message = Some(e); }
-            if !busy { self.results.clear(); }
         }
         if ui.add_enabled(!busy && cfg!(windows), egui::Button::new("检查更新")).clicked() { self.check(ui.ctx()); }
         if busy { ui.spinner(); }

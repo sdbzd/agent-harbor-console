@@ -41,16 +41,51 @@ pub struct Candidate {
     pub asset: Asset,
     pub sha256: String,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Channel {
+    Stable,
+    Preview,
+    Test,
+}
+
+impl Channel {
+    fn accepts(self, release: &Release) -> bool {
+        if release.draft { return false; }
+        let tag = release.tag_name.strip_prefix('v').unwrap_or(&release.tag_name);
+        let (version, suffix) = tag.split_once('-').map_or((tag, None), |(v, s)| (v, Some(s)));
+        let mut parts = version.split('.');
+        if !(0..3).all(|_| parts.next().is_some_and(numeric)) || parts.next().is_some() {
+            return false;
+        }
+        match (self, release.prerelease, suffix) {
+            (Self::Stable, false, None) => true,
+            (Self::Preview, true, Some(suffix)) => suffix.split_once('.').is_some_and(|(kind, n)| matches!(kind, "rc" | "preview") && numeric(n)),
+            (Self::Test, true, Some(suffix)) => suffix.strip_prefix("test.").is_some_and(numeric),
+            _ => false,
+        }
+    }
+}
+
+fn numeric(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s.len() == 1 || !s.starts_with('0'))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub automatic: bool,
     pub experimental: bool,
+    pub channel: Option<Channel>,
 }
 impl Default for Preferences {
-    fn default() -> Self { Self { automatic: false, experimental: false } }
+    fn default() -> Self { Self { automatic: false, experimental: false, channel: None } }
 }
 impl Preferences {
+    pub fn selected_channel(&self) -> Channel {
+        self.channel.unwrap_or(if self.experimental { Channel::Preview } else { Channel::Stable })
+    }
+
     fn path() -> PathBuf {
         super::store::settings::path().with_file_name("updater.json")
     }
@@ -72,11 +107,11 @@ fn verified_digest(a: &Asset) -> Option<String> {
     let s = a.digest.as_deref()?.strip_prefix("sha256:")?;
     (s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).then(|| s.to_ascii_lowercase())
 }
-fn select(component: Component, releases: Vec<Release>, experimental: bool) -> Option<Candidate> {
+fn select(component: Component, releases: Vec<Release>, channel: Channel) -> Option<Candidate> {
     let mut releases = releases;
     releases.sort_by(|a,b| b.published_at.cmp(&a.published_at));
     for release in releases {
-        if release.draft || (!experimental && release.prerelease) || !valid_segment(&release.tag_name) { continue; }
+        if !channel.accepts(&release) || !valid_segment(&release.tag_name) { continue; }
         for asset in &release.assets {
             let expected = format!("https://github.com/sdbzd/{}/releases/download/{}/{}", component.repo(), release.tag_name, asset.name);
             if !component.asset_matches(&asset.name) || !valid_segment(&asset.name) ||
@@ -105,14 +140,14 @@ fn powershell(_: &str, _: &[(&str, &str)]) -> Result<String, String> {
     Err("Portable updater currently supports Windows only".into())
 }
 
-pub fn discover(component: Component, experimental: bool) -> Result<Option<Candidate>, String> {
+pub fn discover(component: Component, channel: Channel) -> Result<Option<Candidate>, String> {
     let url = format!("https://api.github.com/repos/sdbzd/{}/releases?per_page=30", component.repo());
     let json = powershell(
         "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; (Invoke-WebRequest -UseBasicParsing -Uri $env:HARBOR_UPDATE_URL -Headers @{'User-Agent'='Agent-Harbor-Console';'Accept'='application/vnd.github+json'} -TimeoutSec 25).Content",
         &[("HARBOR_UPDATE_URL", &url)]
     )?;
     let releases: Vec<Release> = serde_json::from_str(json.trim_start_matches('\u{feff}').trim()).map_err(|e| e.to_string())?;
-    Ok(select(component, releases, experimental))
+    Ok(select(component, releases, channel))
 }
 
 pub fn stage(candidate: &Candidate) -> Result<PathBuf, String> {
@@ -141,19 +176,49 @@ mod tests {
                 browser_download_url: format!("https://github.com/sdbzd/agent-harbor-console/releases/download/{tag}/fag-console.exe") }] }
     }
     #[test]
-    fn channel_and_unique_build_tags() {
-        let rows = vec![release("v1.0.0", false, "2026-01-01"), release("v1.0.0-test.12", true, "2026-01-02")];
-        assert_eq!(select(Component::Console, rows.clone(), false).unwrap().release.tag_name, "v1.0.0");
-        assert_eq!(select(Component::Console, rows, true).unwrap().release.tag_name, "v1.0.0-test.12");
+    fn channels_are_disjoint_and_keep_legacy_rc() {
+        let rows = vec![
+            release("v1.0.0", false, "2026-01-01"),
+            release("v1.0.0-test.2026121101", true, "2026-01-05"),
+            release("v1.0.0-rc.2", true, "2026-01-03"),
+            release("v1.0.1-preview.1", true, "2026-01-04"),
+            release("v1.0.0-test.4-extra", true, "2026-01-06"),
+            release("v1.0.0-test.1", false, "2026-01-06"),
+            release("v1.0.0-preview.7", false, "2026-01-06"),
+            release("v1.0.1", true, "2026-01-06"),
+        ];
+        for (channel, tag) in [(Channel::Stable, "v1.0.0"), (Channel::Preview, "v1.0.1-preview.1"), (Channel::Test, "v1.0.0-test.2026121101")] {
+            assert_eq!(select(Component::Console, rows.clone(), channel).unwrap().release.tag_name, tag);
+        }
+        assert!(Channel::Preview.accepts(&rows[2]));
+        assert!(!Channel::Test.accepts(&rows[2]));
+        let mut draft = rows[1].clone();
+        draft.draft = true;
+        assert!(select(Component::Console, vec![draft], Channel::Test).is_none());
+    }
+
+    #[test]
+    fn legacy_settings_preserve_manual_preview_and_new_choice() {
+        for (json, expected) in [
+            ("{}", Channel::Stable),
+            (r#"{"automatic":true,"experimental":false}"#, Channel::Stable),
+            (r#"{"automatic":true,"experimental":true}"#, Channel::Preview),
+            (r#"{"experimental":true,"channel":"test"}"#, Channel::Test),
+        ] {
+            let prefs: Preferences = serde_json::from_str(json).unwrap();
+            assert_eq!(prefs.selected_channel(), expected);
+            assert_eq!(serde_json::from_slice::<Preferences>(&serde_json::to_vec(&prefs).unwrap()).unwrap().selected_channel(), expected);
+        }
+        assert!(!Preferences::default().automatic);
     }
     #[test]
     fn rejects_unverified_or_untrusted_assets() {
         let mut r = release("v1", false, "2026-01-01");
         r.assets[0].digest = None;
-        assert!(select(Component::Console, vec![r], false).is_none());
+        assert!(select(Component::Console, vec![r], Channel::Stable).is_none());
         let mut r = release("v1", false, "2026-01-01");
         r.assets[0].browser_download_url = "https://example.org/fag-console.exe".into();
-        assert!(select(Component::Console, vec![r], true).is_none());
+        assert!(select(Component::Console, vec![r], Channel::Stable).is_none());
     }
 }
 

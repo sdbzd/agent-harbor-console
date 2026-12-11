@@ -547,6 +547,9 @@ mod restart_tests {
                         Err(e) => panic!("no loopback staging request: {e}"),
                     }
                 };
+                // Windows can propagate the accept listener's nonblocking mode.
+                // Keep accept bounded, but use the existing read timeout for HTTP.
+                conn.set_nonblocking(false).unwrap();
                 conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut request = Vec::<u8>::new();
                 let mut buf = [0; 1024];

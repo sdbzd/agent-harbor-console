@@ -32,23 +32,33 @@ pub struct Request {
     pub status: String,
     pub attempts: Vec<Attempt>,
 }
+const RECENT_MS: u64 = 5_000;
+
+fn event_age_at_display(event_age_ms: Option<u64>, since_snapshot_ms: u64) -> Option<u64> {
+    event_age_ms.map(|ms| ms.saturating_add(since_snapshot_ms))
+}
+
 impl Request {
     fn active(&self) -> bool { matches!(self.status.as_str(), "waiting" | "responding") }
-    fn returning(&self) -> bool { self.active() && self.last_response_ms.is_some_and(|ms| ms < 5000) }
-    fn upstream_returning(&self) -> bool { self.active() && self.last_upstream_ms.is_some_and(|ms| ms < 5000) }
+    fn returning(&self, since_snapshot_ms: u64) -> bool {
+        self.active() && event_age_at_display(self.last_response_ms, since_snapshot_ms).is_some_and(|ms| ms < RECENT_MS)
+    }
+    fn upstream_returning(&self, since_snapshot_ms: u64) -> bool {
+        self.active() && event_age_at_display(self.last_upstream_ms, since_snapshot_ms).is_some_and(|ms| ms < RECENT_MS)
+    }
     fn useful_first_ms(&self) -> Option<u64> {
         self.first_useful_output_ms.filter(|_| self.useful_output_events.is_some_and(|events| events >= 1))
     }
     fn useful_gap_ms(&self) -> Option<u64> {
         self.max_useful_output_gap_ms.filter(|_| self.useful_output_events.is_some_and(|events| events >= 2))
     }
-    fn label(&self) -> &str {
+    fn label(&self, since_snapshot_ms: u64) -> &str {
         match self.status.as_str() {
-            "waiting" if self.upstream_returning() => "上游返回 / 等待下游",
+            "waiting" if self.upstream_returning(since_snapshot_ms) => "上游返回 / 等待下游",
             "waiting" if self.attempts.last().is_some_and(|a| a.status=="quality_buffer") => "上游质量检查",
             "waiting" if self.attempts.last().is_some_and(|a| a.status=="upstream_ready") => "上游已响应 / 等待转发",
             "waiting" => "等待响应",
-            "responding" if self.returning() => "近期有响应",
+            "responding" if self.returning(since_snapshot_ms) => "近期有响应",
             "responding" => "近期无新数据",
             "finished" => "已结束",
             "failed" => "失败",
@@ -222,13 +232,22 @@ impl LiveUi {
             if ui.button("全部渠道").clicked() { self.provider = None; }
             ui.checkbox(&mut self.graph_only, "拓扑专注");
         });
-        let fresh = !self.paused && self.error.is_none() && self.received.is_some_and(|t| t.elapsed() < Duration::from_secs(5));
-        if !fresh { ui.small("数据暂停、陈旧或尚未获取；停止动态箭头"); }
+        let received_age_ms = self.received.map(|t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX));
+        let fresh = !self.paused && self.error.is_none() && received_age_ms.is_some_and(|ms| ms < RECENT_MS);
+        // Age event times against one monotonic timestamp per frame. A paused or
+        // unavailable view is a frozen snapshot, not a claim about current traffic.
+        let since_snapshot_ms = if fresh { received_age_ms.unwrap_or(0) } else { 0 };
+        if !fresh {
+            ui.small(if self.paused && self.snapshot.is_some() { "已暂停 · 显示最后快照" }
+                else if self.paused { "已暂停 · 尚无监控快照" }
+                else if self.snapshot.is_some() { "实时数据暂不可用 · 显示最后快照" }
+                else { "尚未收到监控快照" });
+        }
         if let Some(e) = &self.error { ui.label(e); }
         let Some(s) = &self.snapshot else { ui.label("等待支持 /admin/live-flow 的 Harbor 内核"); return; };
         let active: Vec<_> = s.requests.iter().filter(|r| r.active()).collect();
-        let returning = active.iter().filter(|r| r.returning()).count();
-        let upstream = active.iter().filter(|r| r.upstream_returning()).count();
+        let returning = active.iter().filter(|r| r.returning(since_snapshot_ms)).count();
+        let upstream = active.iter().filter(|r| r.upstream_returning(since_snapshot_ms)).count();
         let failed = s.requests.iter().filter(|r| r.status == "failed").count();
         let blue = Color32::from_rgb(55,130,220);
         let green = Color32::from_rgb(20,145,85);
@@ -275,7 +294,7 @@ impl LiveUi {
                 let name = r.attempts.last().map(|a| a.provider.as_str()).unwrap_or("未派发");
                 let v = groups.entry(name.into()).or_default();
                 v.0 += 1;
-                v.1 += usize::from(r.upstream_returning());
+                v.1 += usize::from(r.upstream_returning(since_snapshot_ms));
                 let total = channel_rates.entry(name.into()).or_insert(Some(0.0));
                 *total = total.zip(self.rates.get(&r.id).copied().filter(|_| fresh)).map(|(a, b)| a + b);
             }
@@ -330,9 +349,9 @@ impl LiveUi {
                 ui.small(format!("{} 条保留记录",rows.len()));
                 egui::ScrollArea::vertical().id_salt("live_requests").max_height(330.0).show(ui,|ui| {
                     for r in &rows {
-                        let color=if r.status=="failed" {red} else if r.returning() {green} else if r.active() {orange} else {ui.visuals().text_color()};
+                        let color=if r.status=="failed" {red} else if r.returning(since_snapshot_ms) {green} else if r.active() {orange} else {ui.visuals().text_color()};
                         let short=r.id.strip_prefix("flow-").unwrap_or(&r.id).chars().take(12).collect::<String>();
-                        let label=format!("#{}  ·  {}  ·  {:.1}s",short,r.label(),r.elapsed_ms as f64/1000.0);
+                        let label=format!("#{}  ·  {}  ·  {:.1}s",short,r.label(since_snapshot_ms),r.elapsed_ms as f64/1000.0);
                         let resp=ui.selectable_label(selected.as_ref()==Some(&r.id),egui::RichText::new(label).strong());
                         if resp.on_hover_text(&r.id).clicked() { *selected=Some(r.id.clone()); }
                         ui.colored_label(color,format!("{} · {} B / {} 块",r.attempts.last().map(|a|a.provider.as_str()).unwrap_or("未派发"),r.bytes,r.chunks));
@@ -343,10 +362,12 @@ impl LiveUi {
             let detail = |ui:&mut Ui, selected:&Option<String>| {
                 ui.strong("单请求实际执行链");
                 let Some(r)=selected.as_ref().and_then(|id|s.requests.iter().find(|r|&r.id==id)) else {ui.small("选择请求查看执行链");return;};
-                ui.horizontal_wrapped(|ui| {ui.label(egui::RichText::new(r.label()).strong());ui.small(format!("{:.1}s · 上游 {} B / 下游 {} B",r.elapsed_ms as f64/1000.0,r.upstream_bytes,r.bytes));});
+                ui.horizontal_wrapped(|ui| {ui.label(egui::RichText::new(r.label(since_snapshot_ms)).strong());ui.small(format!("{:.1}s · 上游 {} B / 下游 {} B",r.elapsed_ms as f64/1000.0,r.upstream_bytes,r.bytes));});
                 show_useful_output(ui, r);
                 ui.small(&r.id);
-                ui.small(format!("最近下游响应：{}",r.last_response_ms.map(|ms|format!("{:.1}s 前",ms as f64/1000.0)).unwrap_or_else(||"尚无记录".into())));
+                let age_label = if fresh { "最近下游响应" } else { "快照内最近下游响应" };
+                let age = event_age_at_display(r.last_response_ms, since_snapshot_ms);
+                ui.small(format!("{age_label}：{}",age.map(|ms|format!("{:.1}s 前",ms as f64/1000.0)).unwrap_or_else(||"尚无记录".into())));
                 for (i,a) in r.attempts.iter().enumerate() {
                     let current=i+1==r.attempts.len() && r.active();
                     let (color,status)=match a.status.as_str() {
@@ -483,9 +504,31 @@ mod tests {
     }
 
     #[test]
-    fn stale_response_is_not_active_return() {
-        let mut r=Request{id:"r".into(),elapsed_ms:8000,first_data_ms:None,first_useful_output_ms:None,max_useful_output_gap_ms:None,useful_output_events:None,last_response_ms:None,last_upstream_ms:None,upstream_bytes:0,chunks:0,bytes:0,status:"waiting".into(),attempts:vec![]};
-        assert!(!r.returning()); r.last_response_ms=Some(20); r.status="responding".into(); assert!(r.returning());
-        r.last_response_ms=Some(6000); assert!(!r.returning()); r.status="finished".into(); r.last_response_ms=Some(0); assert!(!r.returning());
+    fn cached_event_expires_between_polls_on_both_paths() {
+        let responding = request_with(serde_json::json!({
+            "status":"responding", "last_response_ms":4950, "last_upstream_ms":4980,
+        }));
+        assert!(responding.returning(49));
+        assert!(!responding.returning(50));
+        assert!(responding.upstream_returning(19));
+        assert!(!responding.upstream_returning(20));
+        assert_eq!(responding.label(49), "近期有响应");
+        assert_eq!(responding.label(50), "近期无新数据");
+        let waiting = request_with(serde_json::json!({"status":"waiting", "last_upstream_ms":4950}));
+        assert_eq!(waiting.label(49), "上游返回 / 等待下游");
+        assert_eq!(waiting.label(50), "等待响应");
+    }
+
+    #[test]
+    fn cached_event_preserves_no_data_zero_and_terminal_states() {
+        assert_eq!(event_age_at_display(None, 200), None);
+        assert_eq!(event_age_at_display(Some(0), 0), Some(0));
+        assert_eq!(event_age_at_display(Some(4950), 200), Some(5150));
+        assert_eq!(event_age_at_display(Some(u64::MAX), 1), Some(u64::MAX));
+        for status in ["finished", "failed", "cancelled"] {
+            let row = request_with(serde_json::json!({"status":status, "last_response_ms":0, "last_upstream_ms":0}));
+            assert!(!row.returning(0));
+            assert!(!row.upstream_returning(0));
+        }
     }
 }

@@ -151,7 +151,7 @@ impl KeysUi {
                 self.configured_keys = keys.into_iter().map(|(provider, values)| {
                     let rows = values.iter().map(|value| KeyView {
                         key_id: crate::config_io::key_fingerprint(value),
-                        masked: format!("••••{}", value.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<String>()),
+                        masked: if value.chars().count() > 8 { format!("••••{}", value.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<String>()) } else { "••••".into() },
                         status: "pending_config".into(),
                         ..Default::default()
                     }).collect();

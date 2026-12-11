@@ -27,6 +27,8 @@ pub struct KeysUi {
     pub prov_enabled: HashMap<String, bool>,
     /// key 级停用 —— `config.yaml` 的 `providers.<name>.disabled_keys`（存指纹）
     pub key_disabled: HashMap<String, Vec<String>>,
+    // Cache only fingerprints and masked display values, never plaintext.
+    configured_keys: HashMap<String, Vec<KeyView>>,
     /// 直读直写句柄
     pub io: ConfigIo,
     /// 上次读盘时刻（节流用）
@@ -100,6 +102,7 @@ impl Default for KeysUi {
             open: HashMap::new(),
             prov_enabled: HashMap::new(),
             key_disabled: HashMap::new(),
+            configured_keys: HashMap::new(),
             // 注意：这里必须跟 exe 走（ConfigIo::default() = default_config_dir()），
             // 不能写死 DEFAULT_GATEWAY_DIR —— 那指向仓库目录，而网关读的是部署目录，
             // 于是密钥页的开关会写进没人读的那份 config.yaml，点完毫无反应。
@@ -141,6 +144,20 @@ impl KeysUi {
         }
         match self.io.read_disabled_keys() {
             Ok(v) => self.key_disabled = v,
+            Err(e) => self.io_error = Some(e),
+        }
+        match self.io.read_keys() {
+            Ok(keys) => {
+                self.configured_keys = keys.into_iter().map(|(provider, values)| {
+                    let rows = values.iter().map(|value| KeyView {
+                        key_id: crate::config_io::key_fingerprint(value),
+                        masked: format!("••••{}", value.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<String>()),
+                        status: "pending_config".into(),
+                        ..Default::default()
+                    }).collect();
+                    (provider, rows)
+                }).collect();
+            }
             Err(e) => self.io_error = Some(e),
         }
         self.loaded_at = Some(Instant::now());
@@ -268,6 +285,49 @@ pub fn offline_banner(ui: &mut egui::Ui, label: &str, err: &str, last_age_secs: 
     ui.data_mut(|d| d.insert_temp(id, expanded));
 }
 
+fn merge_configured_keys(all: &mut Vec<ProviderView>, configured: &HashMap<String, Vec<KeyView>>) {
+    for (name, keys) in configured {
+        if !all.iter().any(|p| &p.name == name) {
+            all.push(ProviderView {
+                name: name.clone(),
+                status: "unknown".into(),
+                computed_status: "unknown".into(),
+                ..Default::default()
+            });
+        }
+        if let Some(p) = all.iter_mut().find(|p| &p.name == name) {
+            for key in keys {
+                if !p.keys.iter().any(|k| k.key_id == key.key_id) {
+                    p.keys.push(key.clone());
+                }
+            }
+            p.total_keys = p.total_keys.max(p.keys.len() as u64);
+        }
+    }
+}
+
+#[cfg(test)]
+mod configured_key_tests {
+    use super::*;
+    #[test]
+    fn merges_pending_keys_without_losing_live_stats() {
+        let mut all = vec![ProviderView {
+            name: "p".into(),
+            keys: vec![KeyView { key_id: "a".into(), success_count: 9, ..Default::default() }],
+            ..Default::default()
+        }];
+        let configured = HashMap::from([("p".into(), vec![
+            KeyView { key_id: "a".into(), ..Default::default() },
+            KeyView { key_id: "b".into(), status: "pending_config".into(), ..Default::default() },
+        ])]);
+        merge_configured_keys(&mut all, &configured);
+        merge_configured_keys(&mut all, &configured);
+        assert_eq!(all[0].keys.len(), 2);
+        assert_eq!(all[0].keys[0].success_count, 9);
+        assert_eq!(all[0].keys[1].status, "pending_config");
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
@@ -300,6 +360,9 @@ pub fn show(
             ..Default::default()
         });
     }
+
+    // Merge configured keys without replacing live statistics or inventing health.
+    merge_configured_keys(&mut all, &kui.configured_keys);
 
     // 过滤：状态 + 搜索（provider 名或 key 掩码）
     let q = kui.search.trim().to_lowercase();

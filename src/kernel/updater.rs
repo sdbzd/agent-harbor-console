@@ -82,8 +82,7 @@ impl Channel {
         (!release.draft && lane == self && release.prerelease == (self != Self::Stable)).then_some(key)
     }
 
-    #[cfg(test)]
-    fn accepts(self, release: &Release) -> bool { self.key(release).is_some() }
+    pub fn accepts(self, release: &Release) -> bool { self.key(release).is_some() }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

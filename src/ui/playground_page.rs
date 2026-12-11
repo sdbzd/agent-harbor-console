@@ -186,9 +186,7 @@ pub fn show(ui: &mut Ui, models: &[ModelView], pui: &mut PlaygroundUi, base: &st
         });
         ui.data_mut(|d| d.insert_temp(egui::Id::new("pg_history_open"), show_history));
         let body_h = ui.available_height().max(240.0);
-        if narrow && pui.show_model_settings {
-            side_column(ui, pui, models, body_h);
-        } else if narrow && show_history {
+        if narrow && show_history {
             rail(ui, pui, body_h);
         } else {
             ui.horizontal_top(|ui| {
@@ -196,14 +194,27 @@ pub fn show(ui: &mut Ui, models: &[ModelView], pui: &mut PlaygroundUi, base: &st
                     rail(ui, pui, body_h);
                     ui.add_space(GAP);
                 }
-                let reserve = if pui.show_model_settings { SIDE_W + GAP + ui.spacing().item_spacing.x * 2.0 + 20.0 } else { 0.0 };
+                let reserve = if !narrow && pui.show_model_settings { SIDE_W + GAP + ui.spacing().item_spacing.x * 2.0 + 20.0 } else { 0.0 };
                 let center_w = (ui.available_width() - reserve - 8.0).max(1.0);
                 chat_column(ui, pui, &ctx, base, center_w, body_h);
-                if pui.show_model_settings {
+                if !narrow && pui.show_model_settings {
                     ui.add_space(GAP);
                     side_column(ui, pui, models, body_h);
                 }
             });
+        }
+        if narrow && pui.show_model_settings {
+            let mut open = true;
+            egui::Window::new(i18n::t("渠道与模型"))
+                .id(egui::Id::new("pg_model_settings_window"))
+                .open(&mut open)
+                .default_width(SIDE_W + 24.0)
+                .resizable(true)
+                .show(&ctx, |ui| {
+                    let height = ui.available_height().clamp(160.0, 560.0);
+                    side_column(ui, pui, models, height);
+                });
+            pui.show_model_settings = open;
         }
     });
 

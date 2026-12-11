@@ -67,6 +67,7 @@ enum Page {
     Playground,
     Strategy,
     Trace,
+    LiveFlow,
     Settings,
 }
 
@@ -90,6 +91,7 @@ impl Page {
             Page::Playground => i18n::t("试验场"),
             Page::Strategy => i18n::t("策略"),
             Page::Trace => i18n::t("请求轨迹"),
+            Page::LiveFlow => "实时监控",
             Page::Settings => i18n::t("设置"),
         }
     }
@@ -107,6 +109,7 @@ impl Page {
             "analytics" | "分析" => Some(Page::Analytics),
             "logs" | "日志" => Some(Page::Logs),
             "trace" | "轨迹" | "请求轨迹" => Some(Page::Trace),
+            "live-flow" | "实时监控" => Some(Page::LiveFlow),
             "settings" | "设置" => Some(Page::Settings),
             "strategy" | "策略" => Some(Page::Strategy),
             _ => None,
@@ -179,6 +182,7 @@ struct App {
     logs_rx: Receiver<Result<gateway::LogsView, String>>,
     logs: logs_page::LogsState,
     trace: trace_page::TraceState,
+    live_flow: ui::live_flow_page::LiveUi,
     snapshot: Option<std::sync::Arc<Snapshot>>,
     models: Option<std::sync::Arc<Vec<ModelView>>>,
     models_loading: bool,
@@ -369,6 +373,7 @@ impl App {
             logs_rx,
             logs: logs_page::LogsState::default(),
             trace: trace_page::TraceState::default(),
+            live_flow: ui::live_flow_page::LiveUi::default(),
             snapshot: None,
             models: None,
             models_loading: false,
@@ -404,11 +409,11 @@ impl App {
             // 密钥页必须用 App 这一份 io（启动目录），否则它按 exe 目录猜，
             // 和「裸目录参数」/部署目录不一致时就会写错文件。
             radar: ui::radar_page::RadarUi::default(),
-            kui: KeysUi {
-                open: HashMap::new(),
-                io: io.clone(),
-                list_mode: stt.keys_list_mode.unwrap_or(false),
-                ..Default::default()
+            kui: {
+                let mut keys = KeysUi::default();
+                keys.io = io.clone();
+                keys.list_mode = stt.keys_list_mode.unwrap_or(false);
+                keys
             },
             mui: models_page::ModelsUi::default(),
             pui: playground_page::PlaygroundUi::default(),
@@ -625,6 +630,7 @@ impl App {
 
     /// 拉取兜底规则(㉖)
     fn spawn_fallbacks(&mut self) {
+        self.fb.load_archive(&self.base_url);
         if self.fb.loading || self.fb.saving {
             return;
         }
@@ -711,6 +717,7 @@ impl App {
         self.last_ok_at = None;
         self.rtk.clear();
         self.trace = trace_page::TraceState::default();
+        self.live_flow = ui::live_flow_page::LiveUi::default();
         self.fb = strategy_page::FallbacksState::default();
         self.en.clear();
         self.tasks.clear();
@@ -718,10 +725,11 @@ impl App {
         self.sui.rules = None;
         self.sui.rules_draft.clear();
         self.sui.rules_loading = false;
-        self.kui = KeysUi {
-            io: self.io.clone(),
-            list_mode: self.kui.list_mode,
-            ..Default::default()
+        self.kui = {
+            let mut keys = KeysUi::default();
+            keys.io = self.io.clone();
+            keys.list_mode = self.kui.list_mode;
+            keys
         };
         self.mui = models_page::ModelsUi::default();
         self.rtu = routes_page::RoutesUi { io: self.io.clone(), ..Default::default() };
@@ -777,6 +785,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         playground_page::tick(&ctx, &mut self.pui);
+        self.sui.updater.tick(&ctx);
 
         // 后端服务存活：本地端口探测很便宜，但内部按 1.5s 节流，别每帧连一次
         let service_was_busy = self.svc.busy();
@@ -861,6 +870,7 @@ impl eframe::App for App {
                             chain,
                         })
                         .collect();
+                    self.fb.reconcile_archive();
                     self.fb.err = None;
                 }
                 Err(e) => {
@@ -880,7 +890,10 @@ impl eframe::App for App {
                 Err(e) => {
                     self.fb.saved = None;
                     self.fb.err = Some(e);
-                    self.toast = Some((i18n::t("兜底规则保存失败").into(), theme::RED, Instant::now()));
+                    self.toast = Some((format!("{}: {}", i18n::t("兜底规则保存失败"), self.fb.err.as_deref().unwrap_or_default()), theme::RED, Instant::now()));
+                    // A failed confirmation may still have applied; reload before further edits.
+                    self.fb.loaded = false;
+                    self.spawn_fallbacks();
                 }
             }
         }
@@ -1735,6 +1748,7 @@ impl eframe::App for App {
                     self.refresh_analytics_tab();
                 }
             }
+            Page::LiveFlow => self.live_flow.show(ui, &self.base_url),
             Page::Trace => {
                 match trace_page::show(ui, &mut self.trace) {
                     trace_page::TraceAction::None => {}
@@ -1943,7 +1957,7 @@ fn navigation_groups() -> &'static [(&'static str, &'static [Page])] {
         ("工作台", &[Page::Dashboard, Page::Playground]),
         ("资源管理", &[Page::Keys, Page::Models, Page::Radar]),
         ("路由调度", &[Page::Routes, Page::Strategy]),
-        ("运行诊断", &[Page::Reliability, Page::Logs, Page::Trace]),
+        ("运行诊断", &[Page::LiveFlow, Page::Reliability, Page::Logs, Page::Trace]),
         ("数据分析", &[Page::Analytics, Page::Metadata]),
         ("系统", &[Page::Settings]),
     ]
@@ -1962,6 +1976,7 @@ fn nav_item(ui: &mut egui::Ui, page: Page, active: bool) -> bool {
         Page::Reliability => ph::SHIELD_CHECK,
         Page::Logs => ph::LIST,
         Page::Trace => ph::GRAPH,
+        Page::LiveFlow => ph::CHART_BAR,
         Page::Analytics => ph::CHART_BAR,
         Page::Metadata => ph::DATABASE,
         Page::Settings => ph::GEAR,
@@ -1988,7 +2003,7 @@ mod navigation_tests {
     fn all_pages_are_reachable_exactly_once() {
         let all = [Page::Dashboard, Page::Models, Page::Routes, Page::Keys,
             Page::Radar, Page::Reliability, Page::Metadata, Page::Analytics,
-            Page::Logs, Page::Playground, Page::Strategy, Page::Trace, Page::Settings];
+            Page::Logs, Page::Playground, Page::Strategy, Page::Trace, Page::LiveFlow, Page::Settings];
         for p in all {
             assert_eq!(navigation_groups().iter().flat_map(|(_, pages)| pages.iter())
                 .filter(|&&candidate| candidate == p).count(), 1);

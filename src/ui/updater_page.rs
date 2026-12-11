@@ -1,0 +1,131 @@
+use crate::kernel::updater::{self, Candidate, Component, Preferences};
+use egui::Ui;
+use std::{path::PathBuf, sync::mpsc};
+
+type CheckResult = Vec<(Component, Result<Option<Candidate>, String>)>;
+pub struct UpdateUi {
+    prefs: Preferences,
+    checks: Option<mpsc::Receiver<CheckResult>>,
+    results: CheckResult,
+    staging: Option<mpsc::Receiver<Result<PathBuf, String>>>,
+    staged: Option<PathBuf>,
+    staged_candidate: Option<Candidate>,
+    confirm_install: bool,
+    message: Option<String>,
+}
+impl Default for UpdateUi {
+    fn default() -> Self {
+        Self { prefs: Preferences::load(), checks: None, results: Vec::new(), staging: None, staged: None, staged_candidate: None, confirm_install: false, message: None }
+    }
+}
+impl UpdateUi {
+    fn check(&mut self, ctx: &egui::Context) {
+        if self.checks.is_some() || self.staging.is_some() { return; }
+        let experimental = self.prefs.experimental;
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        self.checks = Some(rx);
+        self.results.clear();
+        std::thread::spawn(move || {
+            let rows = [Component::Console, Component::Core].into_iter()
+                .map(|component| (component, updater::discover(component, experimental))).collect();
+            let _ = tx.send(rows);
+            ctx.request_repaint();
+        });
+    }
+    pub fn tick(&mut self, _ctx: &egui::Context) {
+        if let Some(rx) = &self.checks {
+            match rx.try_recv() {
+                Ok(rows) => { self.results = rows; self.checks = None; },
+                Err(mpsc::TryRecvError::Disconnected) => { self.checks = None; self.message = Some("Update check worker stopped".into()); },
+                _ => {}
+            }
+        }
+        if let Some(rx) = &self.staging {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.staging = None;
+                    match result {
+                        Ok(path) => { self.message = Some("下载完成，SHA-256 校验通过".into()); self.staged = Some(path); },
+                        Err(e) => self.message = Some(e),
+                    }
+                },
+                Err(mpsc::TryRecvError::Disconnected) => { self.staging = None; self.message = Some("Download worker stopped".into()); },
+                _ => {}
+            }
+        }
+    }
+    pub fn show(&mut self, ui: &mut Ui, core_version: Option<&str>) {
+        let busy = self.checks.is_some() || self.staging.is_some();
+        ui.label("软件更新 · GitHub Release");
+        let mut changed = false;
+        ui.small("仅手动检查，不在后台访问更新服务器。");
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                changed |= ui.radio_value(&mut self.prefs.experimental, false, "正式版").changed();
+                changed |= ui.radio_value(&mut self.prefs.experimental, true, "实验测试版").changed();
+            });
+        });
+        if changed {
+            if let Err(e) = self.prefs.save() { self.message = Some(e); }
+            if !busy { self.results.clear(); }
+        }
+        if ui.add_enabled(!busy && cfg!(windows), egui::Button::new("检查更新")).clicked() { self.check(ui.ctx()); }
+        if busy { ui.spinner(); }
+        ui.label(format!("Console 当前版本：{}", option_env!("HARBOR_BUILD_TAG").unwrap_or(env!("CARGO_PKG_VERSION"))));
+        ui.label(format!("Harbor 当前版本：{}", core_version.unwrap_or("未连接")));
+        let mut stage = None;
+        for (component, result) in &self.results {
+            ui.separator();
+            ui.strong(match component { Component::Console => "Console", Component::Core => "Harbor Core" });
+            match result {
+                Ok(Some(candidate)) => {
+                    ui.label(format!("发布版本：{}  {}", candidate.release.tag_name, if candidate.release.prerelease { "实验版" } else { "正式版" }));
+                    ui.label(format!("发布时间：{}", candidate.release.published_at.as_deref().unwrap_or("—")));
+                    ui.label(format!("构建目标：{}", candidate.release.target_commitish));
+                    if let Some(body) = &candidate.release.body {
+                        egui::CollapsingHeader::new("版本说明").id_salt(component.repo()).show(ui, |ui| { ui.label(body.chars().take(4000).collect::<String>()); });
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("下载并校验")).clicked() { stage = Some(candidate.clone()); }
+                },
+                Ok(None) => { ui.label("此通道没有可校验的发布包"); },
+                Err(e) => { ui.label(e); },
+            }
+        }
+        if let Some(candidate) = stage {
+            let (tx, rx) = mpsc::channel();
+            let ctx = ui.ctx().clone();
+            self.staging = Some(rx);
+            self.staged = None;
+            self.staged_candidate = Some(candidate.clone());
+            self.confirm_install = false;
+            self.message = Some("正在下载并校验…".into());
+            std::thread::spawn(move || {
+                let _ = tx.send(updater::stage(&candidate));
+                ctx.request_repaint();
+            });
+        }
+        if let Some(message) = &self.message { ui.label(message); }
+        if let Some(path) = &self.staged {
+            ui.label(format!("已校验更新包：{}", path.display()));
+            if ui.button("打开下载目录").clicked() {
+                if let Some(dir) = path.parent() {
+                    if let Err(e) = std::process::Command::new("explorer.exe").arg(dir).spawn() { self.message = Some(e.to_string()); }
+                }
+            }
+            if let Some(candidate) = &self.staged_candidate {
+                if candidate.component == Component::Console {
+                    ui.checkbox(&mut self.confirm_install, "确认退出 Console 并安装已校验版本（保留内核运行）");
+                    if ui.add_enabled(!busy && self.confirm_install, egui::Button::new("安装并重启 Console")).clicked() {
+                        match updater::install_console(candidate, path) {
+                            Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                            Err(e) => self.message = Some(e),
+                        }
+                    }
+                } else {
+                    ui.label("内核自动安装尚未启用；请保留配置和数据库，待安全停机后更新。");
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,365 @@
+//! Live flow view: real gateway snapshots, not historical trace playback.
+use egui::{Color32, Pos2, Rect, Stroke, Ui, Vec2};
+use serde::Deserialize;
+use std::{collections::BTreeMap, sync::mpsc, time::{Duration, Instant}};
+
+#[derive(Clone, Deserialize)]
+pub struct Attempt {
+    pub provider: String,
+    pub model: String,
+    pub status: String,
+    pub index: i64,
+}
+#[derive(Clone, Deserialize)]
+pub struct Request {
+    pub id: String,
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub first_data_ms: Option<u64>,
+    pub last_response_ms: Option<u64>,
+    #[serde(default)]
+    pub last_upstream_ms: Option<u64>,
+    #[serde(default)]
+    pub upstream_bytes: u64,
+    pub chunks: u64,
+    pub bytes: u64,
+    pub status: String,
+    pub attempts: Vec<Attempt>,
+}
+impl Request {
+    fn active(&self) -> bool { matches!(self.status.as_str(), "waiting" | "responding") }
+    fn returning(&self) -> bool { self.active() && self.last_response_ms.is_some_and(|ms| ms < 5000) }
+    fn upstream_returning(&self) -> bool { self.active() && self.last_upstream_ms.is_some_and(|ms| ms < 5000) }
+    fn label(&self) -> &str {
+        match self.status.as_str() {
+            "waiting" if self.upstream_returning() => "上游返回 / 等待下游",
+            "waiting" if self.attempts.last().is_some_and(|a| a.status=="quality_buffer") => "上游质量检查",
+            "waiting" if self.attempts.last().is_some_and(|a| a.status=="upstream_ready") => "上游已响应 / 等待转发",
+            "waiting" => "等待响应",
+            "responding" if self.returning() => "近期有响应",
+            "responding" => "近期无新数据",
+            "finished" => "已结束",
+            "failed" => "失败",
+            "cancelled" => "取消",
+            _ => "未知",
+        }
+    }
+}
+#[derive(Clone, Deserialize)]
+pub struct Counters {
+    instance: String,
+    sample_ms: u64,
+    started: u64,
+    finished: u64,
+    failed: u64,
+    cancelled: u64,
+    upstream_bytes: u64,
+    downstream_bytes: u64,
+}
+#[derive(Default)]
+struct Interval {
+    seconds: f64,
+    started: u64,
+    finished: u64,
+    failed: u64,
+    cancelled: u64,
+    upstream_bps: f64,
+    downstream_bps: f64,
+}
+fn interval(old: &Counters, new: &Counters) -> Option<Interval> {
+    if old.instance != new.instance { return None; }
+    let seconds = new.sample_ms.checked_sub(old.sample_ms)? as f64 / 1000.0;
+    if !(0.5..=6.0).contains(&seconds) { return None; }
+    Some(Interval {
+        seconds,
+        started: new.started.checked_sub(old.started)?,
+        finished: new.finished.checked_sub(old.finished)?,
+        failed: new.failed.checked_sub(old.failed)?,
+        cancelled: new.cancelled.checked_sub(old.cancelled)?,
+        upstream_bps: new.upstream_bytes.checked_sub(old.upstream_bytes)? as f64 / seconds,
+        downstream_bps: new.downstream_bytes.checked_sub(old.downstream_bytes)? as f64 / seconds,
+    })
+}
+#[derive(Deserialize)]
+pub struct Snapshot {
+    pub available: bool,
+    #[serde(default)]
+    pub counters: Option<Counters>,
+    #[serde(default)]
+    pub dropped: u64,
+    #[serde(default)]
+    pub requests: Vec<Request>,
+}
+#[derive(Default)]
+pub struct LiveUi {
+    snapshot: Option<Snapshot>,
+    worker: Option<mpsc::Receiver<Result<Snapshot, String>>>,
+    started: Option<Instant>,
+    received: Option<Instant>,
+    base: String,
+    error: Option<String>,
+    selected: Option<String>,
+    provider: Option<String>,
+    paused: bool,
+    graph_only: bool,
+    rates: BTreeMap<String, (f64, f64)>,
+    previous_at: Option<Instant>,
+    interval: Option<Interval>,
+}
+impl LiveUi {
+    fn poll(&mut self, ctx: &egui::Context, base: &str) {
+        if self.base != base {
+            *self = Self::default();
+            self.base = base.to_owned();
+        }
+        if let Some(rx) = &self.worker {
+            match rx.try_recv() {
+                Ok(Ok(s)) if s.available => {
+                    let now = Instant::now();
+                    self.rates.clear();
+                    if let (Some(old), Some(at)) = (&self.snapshot, self.previous_at) {
+                        let secs = now.duration_since(at).as_secs_f64();
+                        if (0.5..=6.0).contains(&secs) {
+                            let old_rows: BTreeMap<_,_> = old.requests.iter().map(|r|(&r.id,r)).collect();
+                            for r in &s.requests {
+                                if let Some(prev) = old_rows.get(&r.id) {
+                                    let up = r.upstream_bytes.saturating_sub(prev.upstream_bytes) as f64 / secs;
+                                    let down = r.bytes.saturating_sub(prev.bytes) as f64 / secs;
+                                    self.rates.insert(r.id.clone(), (up,down));
+                                }
+                            }
+                        }
+                    }
+                    self.interval = self.snapshot.as_ref().and_then(|old| interval(old.counters.as_ref()?, s.counters.as_ref()?));
+                    self.previous_at = Some(now);
+                    self.snapshot = Some(s); self.received = Some(now); self.error = None; self.worker = None;
+                }
+                Ok(Ok(_)) => { self.error = Some("监控快照暂不可用".into()); self.worker = None; }
+                Ok(Err(e)) => { self.error = Some(e); self.worker = None; }
+                Err(mpsc::TryRecvError::Disconnected) => { self.worker = None; self.error = Some("监控任务结束".into()); }
+                _ => {}
+            }
+        }
+        if !self.paused && self.worker.is_none() && self.started.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+            let (tx, rx) = mpsc::channel();
+            self.worker = Some(rx);
+            self.started = Some(Instant::now());
+            let base = base.to_owned();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::gateway::fetch_live_flow(&base));
+                ctx.request_repaint();
+            });
+        }
+        if !self.paused { ctx.request_repaint_after(Duration::from_millis(500)); }
+    }
+    pub fn show(&mut self, ui: &mut Ui, base: &str) {
+        self.poll(ui.ctx(), base);
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.heading("实时数据流");
+            ui.checkbox(&mut self.paused, "暂停");
+            if ui.button("全部渠道").clicked() { self.provider = None; }
+            ui.checkbox(&mut self.graph_only, "拓扑专注");
+        });
+        let fresh = !self.paused && self.error.is_none() && self.received.is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+        if !fresh { ui.small("数据暂停、陈旧或尚未获取；停止动态箭头"); }
+        if let Some(e) = &self.error { ui.label(e); }
+        let Some(s) = &self.snapshot else { ui.label("等待支持 /admin/live-flow 的 Harbor 内核"); return; };
+        let active: Vec<_> = s.requests.iter().filter(|r| r.active()).collect();
+        let returning = active.iter().filter(|r| r.returning()).count();
+        let upstream = active.iter().filter(|r| r.upstream_returning()).count();
+        let failed = s.requests.iter().filter(|r| r.status == "failed").count();
+        let blue = Color32::from_rgb(55,130,220);
+        let green = Color32::from_rgb(20,145,85);
+        let red = Color32::from_rgb(195,60,60);
+        let orange = Color32::from_rgb(185,125,25);
+        ui.horizontal_wrapped(|ui| {
+            for (label,value,color) in [("采集并发",active.len(),blue),("上游返回",upstream,green),("下游入队",returning,green),("无近期下游响应",active.len()-returning,orange),("保留失败请求",failed,red)] {
+                egui::Frame::group(ui.style()).inner_margin(10.0).show(ui, |ui| {
+                    ui.set_min_width(100.0);
+                    ui.small(label);
+                    ui.label(egui::RichText::new(value.to_string()).size(24.0).strong().color(color));
+                });
+            }
+        });
+        let mut latencies: Vec<_> = s.requests.iter().filter_map(|r|r.first_data_ms).collect();
+        latencies.sort_unstable();
+        let p95=latencies.get((latencies.len()*95).div_ceil(100).saturating_sub(1)).map(|v|format!("{:.2}s",*v as f64/1000.0)).unwrap_or("—".into());
+        let rate_sum = self.rates.values().fold((0.0,0.0),|(u,d),v|(u+v.0,d+v.1));
+        let sample = self.interval.as_ref().filter(|_|fresh);
+        let rate = |f: fn(&Interval)->f64| sample.map(|v|format!("{:.1}",f(v))).unwrap_or_else(||"—".into());
+        let success = sample.and_then(|v| {
+            let total = v.finished.saturating_add(v.failed);
+            (total > 0).then(||format!("{:.1}%",100.0*v.finished as f64/total as f64))
+        }).unwrap_or_else(||"—".into());
+        ui.horizontal_wrapped(|ui| {
+            for (label,value) in [
+                ("上游接收 B/s", rate(|v|v.upstream_bps)),
+                ("下游入队 B/s", rate(|v|v.downstream_bps)),
+                ("保留样本首数据 P95",p95),
+                ("请求速率 / min",rate(|v|60.0*v.started as f64/v.seconds)),("完成 / s",rate(|v|v.finished as f64/v.seconds)),("区间成功率",success),("区间取消",rate(|v|v.cancelled as f64)),("Token/s","—".into()),("TPM","—".into()),("TTFT","—".into())
+            ] {
+                egui::Frame::group(ui.style()).inner_margin(8.0).show(ui,|ui|{ui.set_min_width(100.0);ui.small(label);ui.label(egui::RichText::new(value).size(19.0).strong());});
+            }
+        });
+        ui.small(format!("采集丢弃 {} · 全局速率来自内核累积计数差值；请求速率为短区间折算值，非完整60秒RPM；成功率排除取消；渠道速率为共同样本估算；— 表示暂不可测",s.dropped));
+        // Active traffic and retained failure evidence are distinct counters.
+        let mut channel_rates: BTreeMap<String,f64> = BTreeMap::new();
+        let mut groups: BTreeMap<String,(usize,usize,usize)> = BTreeMap::new();
+        for r in &s.requests {
+            if r.active() {
+                let name = r.attempts.last().map(|a| a.provider.as_str()).unwrap_or("未派发");
+                let v = groups.entry(name.into()).or_default();
+                v.0 += 1;
+                v.1 += usize::from(r.upstream_returning());
+                *channel_rates.entry(name.into()).or_default() += self.rates.get(&r.id).map(|v|v.0).unwrap_or(0.0);
+            }
+            if r.status=="failed" {
+                let names: std::collections::BTreeSet<_> = r.attempts.iter().map(|a|a.provider.as_str()).collect();
+                for name in names { groups.entry(name.into()).or_default().2 += 1; }
+            }
+        }
+        let animate = fresh && !active.is_empty();
+        if animate { ui.ctx().request_repaint_after(Duration::from_millis(50)); }
+        let phase = ui.input(|i| i.time) as f32;
+        egui::ScrollArea::vertical().id_salt("live_workspace").show(ui, |ui| {
+            ui.add_space(8.0);
+            egui::Frame::group(ui.style()).inner_margin(12.0).show(ui, |ui| {
+                ui.horizontal(|ui| { ui.strong("全局动态热力流向"); ui.small(if fresh {"实时"} else {"快照"}); });
+                ui.horizontal_wrapped(|ui| { ui.colored_label(blue,"→ 活跃请求（粗细=并发）"); ui.colored_label(green,"← 返回（热度=实测字节速率）"); ui.colored_label(red,"● 保留失败"); });
+                if active.is_empty() { ui.small("当前无活跃请求；红色节点表示保留的失败记录，不代表正在运行。"); }
+                let w=ui.available_width().max(1.0);
+                if w>=380.0 {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, (groups.len().min(24).max(1) as f32)*58.0+24.0), egui::Sense::hover());
+                    let p = ui.painter_at(rect);
+                    let mid = rect.center().y;
+                    let entry = Pos2::new(rect.left()+w*0.13,mid);
+                    let hub = Pos2::new(rect.left()+w*0.43,mid);
+                    let tc=ui.visuals().text_color();
+                    node(&p,entry,&format!("请求入口 {}",active.len()),tc);
+                    node(&p,hub,"Harbor",tc);
+                    arrow(&p,entry+Vec2::new(43.0,-6.0),hub+Vec2::new(-43.0,-6.0),blue,active.len(),animate,phase,0.0);
+                    arrow(&p,hub+Vec2::new(-43.0,6.0),entry+Vec2::new(43.0,6.0),green,returning,animate,phase,sample.map(|v|v.downstream_bps).unwrap_or(rate_sum.1));
+                    for (i,(name,(n,ret,err))) in groups.iter().take(24).enumerate() {
+                        let end = Pos2::new(rect.left()+w*0.81,rect.top()+40.0+i as f32*58.0);
+                        let color=if *n==0 && *err>0 {red} else {tc};
+                        node(&p,end,&name.chars().take(13).collect::<String>(),color);
+                        p.text(end+Vec2::new(0.0,23.0),egui::Align2::CENTER_CENTER,format!("运行 {n} · 失败 {err} · {:.0} B/s",channel_rates.get(name).copied().unwrap_or(0.0)),egui::FontId::proportional(11.0),color);
+                        arrow(&p,hub+Vec2::new(43.0,-6.0),end+Vec2::new(-43.0,-6.0),blue,*n,animate,phase,0.0);
+                        arrow(&p,end+Vec2::new(-43.0,6.0),hub+Vec2::new(43.0,6.0),green,*ret,animate,phase,*channel_rates.get(name).unwrap_or(&0.0));
+                        if ui.interact(Rect::from_center_size(end,Vec2::new(90.0,35.0)),ui.id().with(("live_provider",name)),egui::Sense::click()).clicked() { self.provider=Some(name.clone()); }
+                    }
+                } else {
+                    ui.label(format!("请求入口 → Harbor · {} 活跃",active.len()));
+                }
+                ui.horizontal_wrapped(|ui| { for (name,(n,_,err)) in &groups { if ui.selectable_label(self.provider.as_ref()==Some(name),format!("{name} · {n}运行 / {err}失败")).clicked() { self.provider=Some(name.clone()); } } });
+            });
+            if self.graph_only { return; }
+            ui.add_space(8.0);
+            let rows:Vec<_>=s.requests.iter().rev().filter(|r|self.provider.as_ref().is_none_or(|n|r.attempts.iter().any(|a| &a.provider==n))).collect();
+            if self.selected.is_none() || !rows.iter().any(|r|self.selected.as_ref()==Some(&r.id)) { self.selected=rows.first().map(|r|r.id.clone()); }
+            let list = |ui:&mut Ui, selected:&mut Option<String>| {
+                ui.strong("并发与近期请求");
+                ui.small(format!("{} 条保留记录",rows.len()));
+                egui::ScrollArea::vertical().id_salt("live_requests").max_height(330.0).show(ui,|ui| {
+                    for r in &rows {
+                        let color=if r.status=="failed" {red} else if r.returning() {green} else if r.active() {orange} else {ui.visuals().text_color()};
+                        let short=r.id.strip_prefix("flow-").unwrap_or(&r.id).chars().take(12).collect::<String>();
+                        let label=format!("#{}  ·  {}  ·  {:.1}s",short,r.label(),r.elapsed_ms as f64/1000.0);
+                        let resp=ui.selectable_label(selected.as_ref()==Some(&r.id),egui::RichText::new(label).strong());
+                        if resp.on_hover_text(&r.id).clicked() { *selected=Some(r.id.clone()); }
+                        ui.colored_label(color,format!("{} · {} B / {} 块",r.attempts.last().map(|a|a.provider.as_str()).unwrap_or("未派发"),r.bytes,r.chunks));
+                        ui.separator();
+                    }
+                });
+            };
+            let detail = |ui:&mut Ui, selected:&Option<String>| {
+                ui.strong("单请求实际执行链");
+                let Some(r)=selected.as_ref().and_then(|id|s.requests.iter().find(|r|&r.id==id)) else {ui.small("选择请求查看执行链");return;};
+                ui.horizontal_wrapped(|ui| {ui.label(egui::RichText::new(r.label()).strong());ui.small(format!("{:.1}s · 上游 {} B / 下游 {} B",r.elapsed_ms as f64/1000.0,r.upstream_bytes,r.bytes));});
+                ui.small(&r.id);
+                ui.small(format!("最近下游响应：{}",r.last_response_ms.map(|ms|format!("{:.1}s 前",ms as f64/1000.0)).unwrap_or_else(||"尚无记录".into())));
+                for (i,a) in r.attempts.iter().enumerate() {
+                    let current=i+1==r.attempts.len() && r.active();
+                    let (color,status)=match a.status.as_str() {
+                        "waiting"=>(orange,"等待上游"),"quality_buffer"=>(orange,"质量检查"),"upstream_ready"=>(green,"已响应"),"success"|"completed"=>(green,"完成"),"cancelled"=>(Color32::GRAY,"取消"),_=>(red,a.status.as_str())
+                    };
+                    if i>0 {ui.colored_label(color,"↓ 下一次实际尝试");}
+                    egui::Frame::group(ui.style()).stroke(Stroke::new(1.2,color)).inner_margin(9.0).show(ui,|ui| {
+                        ui.horizontal_wrapped(|ui| {ui.strong(format!("#{}  {}",a.index,a.provider));ui.colored_label(color,status);if current {ui.small("当前尝试");}});
+                        ui.label(egui::RichText::new(&a.model).monospace());
+                    });
+                }
+                ui.small("仅显示真实派发路径，未调用的配置候选暂不显示。");
+            };
+            if ui.available_width()>=670.0 {
+                ui.columns(2,|cols| {
+                    egui::Frame::group(cols[0].style()).inner_margin(10.0).show(&mut cols[0],|ui|list(ui,&mut self.selected));
+                    egui::Frame::group(cols[1].style()).inner_margin(10.0).show(&mut cols[1],|ui|detail(ui,&self.selected));
+                });
+            } else {
+                egui::Frame::group(ui.style()).inner_margin(10.0).show(ui,|ui|list(ui,&mut self.selected));
+                ui.add_space(8.0);
+                egui::Frame::group(ui.style()).inner_margin(10.0).show(ui,|ui|detail(ui,&self.selected));
+            }
+        });
+    }
+}
+fn node(p:&egui::Painter,c:Pos2,label:&str,color:Color32) {
+    let rect=Rect::from_center_size(c,Vec2::new(84.0,30.0));
+    p.rect_stroke(rect,4.0,Stroke::new(1.0,color.gamma_multiply(0.6)),egui::StrokeKind::Inside);
+    p.text(c,egui::Align2::CENTER_CENTER,label,egui::FontId::proportional(11.0),color);
+}
+fn arrow(p:&egui::Painter,a:Pos2,b:Pos2,color:Color32,count:usize,animate:bool,phase:f32,rate:f64) {
+    let delta=b-a;
+    let len=delta.length();
+    if len<4.0 {return;}
+    let heat=((rate.max(0.0).ln_1p()/12.0) as f32).clamp(0.0,1.0);
+    let strength=((count as f32).sqrt()/6.0).clamp(0.0,1.0).max(heat);
+    let color=if count==0 {Color32::GRAY} else {color};
+    let width=if count==0 {1.0} else {2.0+8.0*strength};
+    let points:Vec<_>=(0..=24).map(|i| {
+        let t=i as f32/24.0;
+        // Smooth horizontal departure and arrival, without overlapping the return lane.
+        Pos2::new(a.x+delta.x*t,a.y+delta.y*t*t*(3.0-2.0*t))
+    }).collect();
+    if count>0 {
+        p.add(egui::Shape::line(points.clone(),Stroke::new(width+9.0,color.gamma_multiply(0.12+0.12*strength))));
+        p.add(egui::Shape::line(points.clone(),Stroke::new(width+4.0,color.gamma_multiply(0.24))));
+    }
+    p.add(egui::Shape::line(points.clone(),Stroke::new(width,color)));
+    let tangent=(points[24]-points[23]).normalized();
+    let normal=Vec2::new(-tangent.y,tangent.x);
+    p.add(egui::Shape::convex_polygon(vec![b,b-tangent*10.0+normal*5.0,b-tangent*10.0-normal*5.0],color,Stroke::NONE));
+    if animate && count>0 {
+        let speed=0.22+strength*0.65;
+        let count=(3.0+strength*8.0) as usize;
+        for i in 0..count {
+            let t=(phase*speed+i as f32/count as f32).fract();
+            let pos=Pos2::new(a.x+delta.x*t,a.y+delta.y*t*t*(3.0-2.0*t));
+            p.circle_filled(pos,2.0+strength*1.8,Color32::WHITE.gamma_multiply(0.85));
+        }
+    }
+
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn interval_rejects_restarts_and_counter_regressions() {
+        let old = Counters { instance:"a".into(),sample_ms:1000,started:100,finished:80,failed:5,cancelled:1,upstream_bytes:1000,downstream_bytes:500 };
+        let mut new=old.clone();
+        new.sample_ms=3000; new.started+=4; new.finished+=3; new.failed+=1; new.upstream_bytes+=1000;
+        let v=interval(&old,&new).unwrap();
+        assert_eq!(v.started,4); assert_eq!(v.finished,3); assert_eq!(v.upstream_bps,500.0);
+        new.instance="b".into(); assert!(interval(&old,&new).is_none());
+        new.instance="a".into(); new.started=0; assert!(interval(&old,&new).is_none());
+    }
+    #[test]
+    fn stale_response_is_not_active_return() {
+        let mut r=Request{id:"r".into(),elapsed_ms:8000,first_data_ms:None,last_response_ms:None,last_upstream_ms:None,upstream_bytes:0,chunks:0,bytes:0,status:"waiting".into(),attempts:vec![]};
+        assert!(!r.returning()); r.last_response_ms=Some(20); r.status="responding".into(); assert!(r.returning());
+        r.last_response_ms=Some(6000); assert!(!r.returning()); r.status="finished".into(); r.last_response_ms=Some(0); assert!(!r.returning());
+    }
+}

@@ -1,0 +1,216 @@
+//! Release discovery and verified staging. No mutation of the live deployment.
+use serde::{Deserialize, Serialize};
+use std::{path::PathBuf, process::Command};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Component { Console, Core }
+impl Component {
+    pub fn repo(self) -> &'static str {
+        match self { Self::Console => "agent-harbor-console", Self::Core => "agent-harbor" }
+    }
+    fn asset_matches(self, name: &str) -> bool {
+        match self {
+            Self::Console => name == "fag-console.exe",
+            Self::Core => name.starts_with("agent-harbor-") && name.ends_with("-windows-x64-portable.zip"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Asset {
+    pub name: String,
+    pub size: u64,
+    pub browser_download_url: String,
+    pub digest: Option<String>,
+}
+#[derive(Clone, Debug, Deserialize)]
+pub struct Release {
+    pub tag_name: String,
+    pub published_at: Option<String>,
+    pub target_commitish: String,
+    pub prerelease: bool,
+    pub draft: bool,
+    pub assets: Vec<Asset>,
+    #[serde(default)]
+    pub body: Option<String>,
+}
+#[derive(Clone, Debug)]
+pub struct Candidate {
+    pub component: Component,
+    pub release: Release,
+    pub asset: Asset,
+    pub sha256: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub automatic: bool,
+    pub experimental: bool,
+}
+impl Default for Preferences {
+    fn default() -> Self { Self { automatic: false, experimental: false } }
+}
+impl Preferences {
+    fn path() -> PathBuf {
+        super::store::settings::path().with_file_name("updater.json")
+    }
+    pub fn load() -> Self {
+        std::fs::read(Self::path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+    pub fn save(&self) -> Result<(), String> {
+        let path = Self::path();
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_vec(self).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        std::fs::rename(tmp, path).map_err(|e| e.to_string())
+    }
+}
+fn valid_segment(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 180 && s != "." && s != ".." &&
+        s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+fn verified_digest(a: &Asset) -> Option<String> {
+    let s = a.digest.as_deref()?.strip_prefix("sha256:")?;
+    (s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).then(|| s.to_ascii_lowercase())
+}
+fn select(component: Component, releases: Vec<Release>, experimental: bool) -> Option<Candidate> {
+    let mut releases = releases;
+    releases.sort_by(|a,b| b.published_at.cmp(&a.published_at));
+    for release in releases {
+        if release.draft || (!experimental && release.prerelease) || !valid_segment(&release.tag_name) { continue; }
+        for asset in &release.assets {
+            let expected = format!("https://github.com/sdbzd/{}/releases/download/{}/{}", component.repo(), release.tag_name, asset.name);
+            if !component.asset_matches(&asset.name) || !valid_segment(&asset.name) ||
+                asset.browser_download_url != expected || asset.size == 0 || asset.size > 256 * 1024 * 1024 { continue; }
+            if let Some(sha256) = verified_digest(asset) {
+                return Some(Candidate { component, release: release.clone(), asset: asset.clone(), sha256 });
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn powershell(script: &str, envs: &[(&str, &str)]) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new("powershell.exe");
+    cmd.creation_flags(0x08000000);
+    cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script]);
+    for (key, val) in envs { cmd.env(key, val); }
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    if !out.status.success() { return Err(String::from_utf8_lossy(&out.stderr).trim().chars().take(500).collect()); }
+    String::from_utf8(out.stdout).map_err(|e| e.to_string())
+}
+#[cfg(not(windows))]
+fn powershell(_: &str, _: &[(&str, &str)]) -> Result<String, String> {
+    Err("Portable updater currently supports Windows only".into())
+}
+
+pub fn discover(component: Component, experimental: bool) -> Result<Option<Candidate>, String> {
+    let url = format!("https://api.github.com/repos/sdbzd/{}/releases?per_page=30", component.repo());
+    let json = powershell(
+        "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; (Invoke-WebRequest -UseBasicParsing -Uri $env:HARBOR_UPDATE_URL -Headers @{'User-Agent'='Agent-Harbor-Console';'Accept'='application/vnd.github+json'} -TimeoutSec 25).Content",
+        &[("HARBOR_UPDATE_URL", &url)]
+    )?;
+    let releases: Vec<Release> = serde_json::from_str(json.trim_start_matches('\u{feff}').trim()).map_err(|e| e.to_string())?;
+    Ok(select(component, releases, experimental))
+}
+
+pub fn stage(candidate: &Candidate) -> Result<PathBuf, String> {
+    let root = super::store::settings::path().with_file_name("updates");
+    let dir = root.join(candidate.component.repo()).join(&candidate.release.tag_name);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let file = dir.join(&candidate.asset.name);
+    let tmp = dir.join(format!("{}.part", candidate.asset.name));
+    let target = tmp.to_str().ok_or("Invalid staging path")?;
+    let size = candidate.asset.size.to_string();
+    let result = powershell(
+        "$ErrorActionPreference='Stop'; Invoke-WebRequest -UseBasicParsing -Uri $env:HARBOR_UPDATE_URL -OutFile $env:HARBOR_UPDATE_PATH -TimeoutSec 180; if ((Get-Item -LiteralPath $env:HARBOR_UPDATE_PATH).Length -ne [long]$env:HARBOR_UPDATE_SIZE) { throw 'Size mismatch' }; if ((Get-FileHash -Algorithm SHA256 -LiteralPath $env:HARBOR_UPDATE_PATH).Hash.ToLowerInvariant() -ne $env:HARBOR_UPDATE_SHA) { throw 'SHA-256 mismatch' }",
+        &[("HARBOR_UPDATE_URL", &candidate.asset.browser_download_url), ("HARBOR_UPDATE_PATH", target), ("HARBOR_UPDATE_SIZE", &size), ("HARBOR_UPDATE_SHA", &candidate.sha256)]
+    );
+    if let Err(e) = result { let _ = std::fs::remove_file(&tmp); return Err(e); }
+    std::fs::rename(&tmp, &file).map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn release(tag: &str, pre: bool, date: &str) -> Release {
+        Release { tag_name: tag.into(), published_at: Some(date.into()), target_commitish: "main".into(), prerelease: pre, draft: false, body: None,
+            assets: vec![Asset { name: "fag-console.exe".into(), size: 10, digest: Some(format!("sha256:{}", "a".repeat(64))),
+                browser_download_url: format!("https://github.com/sdbzd/agent-harbor-console/releases/download/{tag}/fag-console.exe") }] }
+    }
+    #[test]
+    fn channel_and_unique_build_tags() {
+        let rows = vec![release("v1.0.0", false, "2026-01-01"), release("v1.0.0-test.12", true, "2026-01-02")];
+        assert_eq!(select(Component::Console, rows.clone(), false).unwrap().release.tag_name, "v1.0.0");
+        assert_eq!(select(Component::Console, rows, true).unwrap().release.tag_name, "v1.0.0-test.12");
+    }
+    #[test]
+    fn rejects_unverified_or_untrusted_assets() {
+        let mut r = release("v1", false, "2026-01-01");
+        r.assets[0].digest = None;
+        assert!(select(Component::Console, vec![r], false).is_none());
+        let mut r = release("v1", false, "2026-01-01");
+        r.assets[0].browser_download_url = "https://example.org/fag-console.exe".into();
+        assert!(select(Component::Console, vec![r], true).is_none());
+    }
+}
+
+
+/// Spawn a short-lived installer. It waits for the specific Console process,
+/// verifies the staged bytes again, and never touches configuration or databases.
+#[cfg(windows)]
+pub fn install_console(candidate: &Candidate, staged: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    if candidate.component != Component::Console { return Err("Not a Console package".into()); }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let script = r#"
+$ErrorActionPreference='Stop'
+$target=$env:AH_TARGET
+$source=$env:AH_SOURCE
+$backup=$target+'.previous'
+$incoming=$target+'.incoming'
+$log=$target+'.update.log'
+$child=$null
+$replaced=$false
+try {
+  $p=Get-Process -Id ([int]$env:AH_PID) -ErrorAction SilentlyContinue
+  if($p -and -not $p.WaitForExit(30000)){throw 'Console did not exit; update cancelled'}
+  if((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:AH_SHA){throw 'Staged checksum mismatch'}
+  if(Test-Path -LiteralPath $incoming){Remove-Item -LiteralPath $incoming -Force}
+  Copy-Item -LiteralPath $source -Destination $incoming
+  if((Get-FileHash -LiteralPath $incoming -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:AH_SHA){throw 'Copied checksum mismatch'}
+  if(Test-Path -LiteralPath $backup){Remove-Item -LiteralPath $backup -Force}
+  [IO.File]::Replace($incoming,$target,$backup)
+  $replaced=$true
+  $child=Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target) -PassThru
+  if($child.WaitForExit(5000)){throw 'Updated Console exited during startup'}
+  Add-Content -LiteralPath $log -Value 'Update installed; startup process alive'
+} catch {
+  $msg=$_.Exception.Message
+  if($replaced -and (Test-Path -LiteralPath $backup)){
+    try {
+      if($child -and -not $child.HasExited){$child.Kill();$child.WaitForExit()}
+      [IO.File]::Replace($backup,$target,$null)
+      Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target)
+      $msg+='; previous executable restored'
+    } catch {$msg+='; rollback failed: '+$_.Exception.Message}
+  }
+  Add-Content -LiteralPath $log -Value $msg
+}
+"#;
+    Command::new("powershell.exe")
+        .creation_flags(0x08000000)
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script])
+        .env("AH_TARGET", exe)
+        .env("AH_SOURCE", staged)
+        .env("AH_SHA", &candidate.sha256)
+        .env("AH_PID", std::process::id().to_string())
+        .spawn().map_err(|e| e.to_string())?;
+    Ok(())
+}
+#[cfg(not(windows))]
+pub fn install_console(_: &Candidate, _: &std::path::Path) -> Result<(), String> {
+    Err("Windows only".into())
+}

@@ -179,6 +179,8 @@ struct App {
     logs_rx: Receiver<Result<gateway::LogsView, String>>,
     logs: logs_page::LogsState,
     trace: trace_page::TraceState,
+    live_flow: ui::live_flow_page::LiveUi,
+    live_flow_visible: bool,
     snapshot: Option<std::sync::Arc<Snapshot>>,
     models: Option<std::sync::Arc<Vec<ModelView>>>,
     models_loading: bool,
@@ -369,6 +371,8 @@ impl App {
             logs_rx,
             logs: logs_page::LogsState::default(),
             trace: trace_page::TraceState::default(),
+            live_flow: ui::live_flow_page::LiveUi::default(),
+            live_flow_visible: true,
             snapshot: None,
             models: None,
             models_loading: false,
@@ -404,11 +408,11 @@ impl App {
             // 密钥页必须用 App 这一份 io（启动目录），否则它按 exe 目录猜，
             // 和「裸目录参数」/部署目录不一致时就会写错文件。
             radar: ui::radar_page::RadarUi::default(),
-            kui: KeysUi {
-                open: HashMap::new(),
-                io: io.clone(),
-                list_mode: stt.keys_list_mode.unwrap_or(false),
-                ..Default::default()
+            kui: {
+                let mut keys = KeysUi::default();
+                keys.io = io.clone();
+                keys.list_mode = stt.keys_list_mode.unwrap_or(false);
+                keys
             },
             mui: models_page::ModelsUi::default(),
             pui: playground_page::PlaygroundUi::default(),
@@ -625,6 +629,7 @@ impl App {
 
     /// 拉取兜底规则(㉖)
     fn spawn_fallbacks(&mut self) {
+        self.fb.load_archive(&self.base_url);
         if self.fb.loading || self.fb.saving {
             return;
         }
@@ -711,6 +716,7 @@ impl App {
         self.last_ok_at = None;
         self.rtk.clear();
         self.trace = trace_page::TraceState::default();
+        self.live_flow = ui::live_flow_page::LiveUi::default();
         self.fb = strategy_page::FallbacksState::default();
         self.en.clear();
         self.tasks.clear();
@@ -718,10 +724,11 @@ impl App {
         self.sui.rules = None;
         self.sui.rules_draft.clear();
         self.sui.rules_loading = false;
-        self.kui = KeysUi {
-            io: self.io.clone(),
-            list_mode: self.kui.list_mode,
-            ..Default::default()
+        self.kui = {
+            let mut keys = KeysUi::default();
+            keys.io = self.io.clone();
+            keys.list_mode = self.kui.list_mode;
+            keys
         };
         self.mui = models_page::ModelsUi::default();
         self.rtu = routes_page::RoutesUi { io: self.io.clone(), ..Default::default() };
@@ -777,6 +784,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         playground_page::tick(&ctx, &mut self.pui);
+        self.sui.updater.tick(&ctx);
 
         // 后端服务存活：本地端口探测很便宜，但内部按 1.5s 节流，别每帧连一次
         let service_was_busy = self.svc.busy();
@@ -861,6 +869,7 @@ impl eframe::App for App {
                             chain,
                         })
                         .collect();
+                    self.fb.reconcile_archive();
                     self.fb.err = None;
                 }
                 Err(e) => {
@@ -880,7 +889,10 @@ impl eframe::App for App {
                 Err(e) => {
                     self.fb.saved = None;
                     self.fb.err = Some(e);
-                    self.toast = Some((i18n::t("兜底规则保存失败").into(), theme::RED, Instant::now()));
+                    self.toast = Some((format!("{}: {}", i18n::t("兜底规则保存失败"), self.fb.err.as_deref().unwrap_or_default()), theme::RED, Instant::now()));
+                    // A failed confirmation may still have applied; reload before further edits.
+                    self.fb.loaded = false;
+                    self.spawn_fallbacks();
                 }
             }
         }
@@ -1187,7 +1199,7 @@ impl eframe::App for App {
         }
 
         // ── 请求轨迹页：每 3 秒自动重拉（数据活起来，兜底/新请求自动出现）──
-        if self.page == Page::Trace && self.conn_ok && !self.trace.paused && self.trace.tab != 2 {
+        if self.page == Page::Trace && !self.live_flow_visible && self.conn_ok && !self.trace.paused && self.trace.tab != 2 {
             let due = self
                 .trace
                 .last_poll
@@ -1285,7 +1297,7 @@ impl eframe::App for App {
                                 }
                                 Page::Analytics => self.refresh_analytics_tab(),
                                 Page::Logs => self.spawn_logs(true),
-                                Page::Trace if self.trace.tab != 2 => self.spawn_traces(),
+                                Page::Trace if !self.live_flow_visible && self.trace.tab != 2 => self.spawn_traces(),
                                 Page::Settings => self.spawn_config(),
                                 Page::Strategy => self.spawn_strategy(),
                                 Page::Reliability => self.refresh_reliability_tab(),
@@ -1736,6 +1748,13 @@ impl eframe::App for App {
                 }
             }
             Page::Trace => {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.live_flow_visible, true, "实时数据流");
+                    ui.selectable_value(&mut self.live_flow_visible, false, "历史请求轨迹");
+                });
+                if self.live_flow_visible {
+                    self.live_flow.show(ui, &self.base_url);
+                } else {
                 match trace_page::show(ui, &mut self.trace) {
                     trace_page::TraceAction::None => {}
                     trace_page::TraceAction::Poll => self.spawn_traces(),
@@ -1746,6 +1765,7 @@ impl eframe::App for App {
                         self.spawn_logs(true);
                     }
                 }
+            }
             }
             Page::Logs => {
                 let act = logs_page::show(ui, &mut self.logs);

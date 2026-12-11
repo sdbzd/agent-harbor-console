@@ -14,3 +14,5 @@ pub mod repaint;
 pub mod routes;
 pub mod service;
 pub mod store;
+
+pub mod updater;

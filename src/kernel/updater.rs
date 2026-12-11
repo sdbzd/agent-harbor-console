@@ -195,6 +195,10 @@ pub fn discover(component: Component, channel: Channel) -> Result<Option<Candida
 
 pub fn stage(candidate: &Candidate) -> Result<PathBuf, String> {
     let root = super::store::settings::path().with_file_name("updates");
+    stage_at(&root, candidate)
+}
+
+fn stage_at(root: &std::path::Path, candidate: &Candidate) -> Result<PathBuf, String> {
     let dir = root.join(candidate.component.repo()).join(&candidate.release.tag_name);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let file = dir.join(&candidate.asset.name);
@@ -432,6 +436,62 @@ mod restart_tests {
             r#""--settings" "" "C:\测试 path\\" "say \"hi\"" "https://local.test:1234""#
         );
         assert_eq!(windows_command_line(std::iter::empty::<&str>()), "");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_staging_checks_size_and_sha256_before_publishing_file() {
+        use std::{fs, io::{Read, Write}, net::TcpListener, time::{Duration, Instant}};
+        const BODY: &[u8] = b"test-console-stage\n";
+        const SHA: &str = "56e2d0450e2efbaeef93b2d445a9f452cba9011e2a957964c466d94c576f0999";
+        let root = std::env::temp_dir().join(format!("harbor-stage-test-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        for (i, len, digest, expected) in [
+            (1, BODY.len() as u64, SHA.to_owned(), None),
+            (2, BODY.len() as u64 + 1, SHA.to_owned(), Some("Size mismatch")),
+            (3, BODY.len() as u64, "0".repeat(64), Some("SHA-256 mismatch")),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!("http://{}/stage.exe", listener.local_addr().unwrap());
+            let fixture = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                let mut conn = loop {
+                    match listener.accept() {
+                        Ok((conn, _)) => break conn,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                        Err(e) => panic!("no loopback staging request: {e}"),
+                    }
+                };
+                conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut request = Vec::<u8>::new();
+                let mut buf = [0; 1024];
+                while !request.ends_with(b"\r\n\r\n") && request.len() < 8192 {
+                    let size = conn.read(&mut buf).unwrap();
+                    if size == 0 { break; }
+                    request.extend_from_slice(&buf[..size]);
+                }
+                assert!(request.starts_with(b"GET /stage.exe HTTP/"));
+                write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", BODY.len()).unwrap();
+                conn.write_all(BODY).unwrap();
+            });
+            // Internal-only verified-transfer harness; discovery is unchanged
+            // and still requires the exact GitHub HTTPS URL in production.
+            let tag = format!("v0.1.0-test.{i}");
+            let row = Release { tag_name: tag.clone(), published_at: None, target_commitish: "test".into(), prerelease: true, draft: false, assets: Vec::new(), body: None };
+            let asset = Asset { name: "fag-console.exe".into(), size: len, browser_download_url: url, digest: Some(format!("sha256:{digest}")) };
+            let result = stage_at(&root, &Candidate { component: Component::Console, release: row, asset, sha256: digest });
+            let dir = root.join("agent-harbor-console").join(tag);
+            assert!(!dir.join("fag-console.exe.part").exists());
+            if let Some(expected) = expected {
+                assert!(result.unwrap_err().contains(expected));
+                assert!(!dir.join("fag-console.exe").exists());
+            } else {
+                assert_eq!(result.unwrap(), dir.join("fag-console.exe"));
+                assert_eq!(fs::read(dir.join("fag-console.exe")).unwrap(), BODY);
+            }
+            fixture.join().unwrap();
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 
     /// Re-executed through Start-Process by the ignored fixture test on Windows.

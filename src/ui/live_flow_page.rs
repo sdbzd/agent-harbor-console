@@ -16,6 +16,12 @@ pub struct Request {
     pub elapsed_ms: u64,
     #[serde(default)]
     pub first_data_ms: Option<u64>,
+    #[serde(default)]
+    pub first_useful_output_ms: Option<u64>,
+    #[serde(default)]
+    pub max_useful_output_gap_ms: Option<u64>,
+    #[serde(default)]
+    pub useful_output_events: Option<u64>,
     pub last_response_ms: Option<u64>,
     #[serde(default)]
     pub last_upstream_ms: Option<u64>,
@@ -30,6 +36,12 @@ impl Request {
     fn active(&self) -> bool { matches!(self.status.as_str(), "waiting" | "responding") }
     fn returning(&self) -> bool { self.active() && self.last_response_ms.is_some_and(|ms| ms < 5000) }
     fn upstream_returning(&self) -> bool { self.active() && self.last_upstream_ms.is_some_and(|ms| ms < 5000) }
+    fn useful_first_ms(&self) -> Option<u64> {
+        self.first_useful_output_ms.filter(|_| self.useful_output_events.is_some_and(|events| events >= 1))
+    }
+    fn useful_gap_ms(&self) -> Option<u64> {
+        self.max_useful_output_gap_ms.filter(|_| self.useful_output_events.is_some_and(|events| events >= 2))
+    }
     fn label(&self) -> &str {
         match self.status.as_str() {
             "waiting" if self.upstream_returning() => "上游返回 / 等待下游",
@@ -45,6 +57,28 @@ impl Request {
         }
     }
 }
+// Values describe the gateway's output events, not token counts, time
+// at the client, or silence before first or after last useful output.
+fn output_ms(value: Option<u64>) -> String {
+    match value {
+        Some(ms) if ms < 1000 => format!("{ms} ms"),
+        Some(ms) => format!("{:.2} s", ms as f64 / 1000.0),
+        None => "—".into(),
+    }
+}
+
+fn p95_ms(mut values: Vec<u64>) -> Option<u64> {
+    values.sort_unstable();
+    values.get((values.len() * 95).div_ceil(100).saturating_sub(1)).copied()
+}
+
+fn show_useful_output(ui: &mut Ui, request: &Request) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!("网关首条有效输出：{}", output_ms(request.useful_first_ms())));
+        ui.label(format!("最长有效输出间隔：{}", output_ms(request.useful_gap_ms())));
+    });
+}
+
 // Request counters span the whole request. Attribute their delta to a provider
 // only when both samples cover the same attempt; status changes are expected.
 fn same_attempt_rate(old: &Request, new: &Request, seconds: f64) -> Option<f64> {
@@ -209,9 +243,10 @@ impl LiveUi {
                 });
             }
         });
-        let mut latencies: Vec<_> = s.requests.iter().filter_map(|r|r.first_data_ms).collect();
-        latencies.sort_unstable();
-        let p95=latencies.get((latencies.len()*95).div_ceil(100).saturating_sub(1)).map(|v|format!("{:.2}s",*v as f64/1000.0)).unwrap_or("—".into());
+        let p95 = p95_ms(s.requests.iter().filter_map(|r| r.first_data_ms).collect())
+            .map(|ms| format!("{:.2}s", ms as f64 / 1000.0)).unwrap_or_else(|| "—".into());
+        let useful_p95 = p95_ms(s.requests.iter().filter_map(Request::useful_first_ms).collect());
+        let useful_gap = s.requests.iter().filter_map(Request::useful_gap_ms).max();
         let sample = self.interval.as_ref().filter(|_|fresh);
         let rate = |f: fn(&Interval)->f64| sample.map(|v|format!("{:.1}",f(v))).unwrap_or_else(||"—".into());
         let success = sample.and_then(|v| {
@@ -223,12 +258,15 @@ impl LiveUi {
                 ("上游接收 B/s", rate(|v|v.upstream_bps)),
                 ("下游入队 B/s", rate(|v|v.downstream_bps)),
                 ("保留样本首数据 P95",p95),
-                ("请求速率 / min",rate(|v|60.0*v.started as f64/v.seconds)),("完成 / s",rate(|v|v.finished as f64/v.seconds)),("区间成功率",success),("区间取消",rate(|v|v.cancelled as f64)),("Token/s","—".into()),("TPM","—".into()),("TTFT","—".into())
+                ("请求速率 / min",rate(|v|60.0*v.started as f64/v.seconds)),("完成 / s",rate(|v|v.finished as f64/v.seconds)),("区间成功率",success),("区间取消",rate(|v|v.cancelled as f64)),("Token/s","—".into()),("TPM","—".into()),
+                ("保留样本网关首条有效输出 P95", output_ms(useful_p95)),
+                ("保留样本最长有效输出间隔", output_ms(useful_gap))
             ] {
                 egui::Frame::group(ui.style()).inner_margin(8.0).show(ui,|ui|{ui.set_min_width(100.0);ui.small(label);ui.label(egui::RichText::new(value).size(19.0).strong());});
             }
         });
         ui.small(format!("采集丢弃 {} · 全局速率来自内核累积计数差值；请求速率为短区间折算值，非完整60秒RPM；成功率排除取消；渠道速率为共同样本估算；— 表示暂不可测",s.dropped));
+        ui.small("有效输出仅指网关观测到的文本或工具增量，不是客户端收包时间。间隔只计两条有效输出之间，不含最后一条之后的等待。");
         // Active traffic and retained failure evidence are distinct counters.
         let mut channel_rates: BTreeMap<String,Option<f64>> = BTreeMap::new();
         let mut groups: BTreeMap<String,(usize,usize,usize)> = BTreeMap::new();
@@ -306,6 +344,7 @@ impl LiveUi {
                 ui.strong("单请求实际执行链");
                 let Some(r)=selected.as_ref().and_then(|id|s.requests.iter().find(|r|&r.id==id)) else {ui.small("选择请求查看执行链");return;};
                 ui.horizontal_wrapped(|ui| {ui.label(egui::RichText::new(r.label()).strong());ui.small(format!("{:.1}s · 上游 {} B / 下游 {} B",r.elapsed_ms as f64/1000.0,r.upstream_bytes,r.bytes));});
+                show_useful_output(ui, r);
                 ui.small(&r.id);
                 ui.small(format!("最近下游响应：{}",r.last_response_ms.map(|ms|format!("{:.1}s 前",ms as f64/1000.0)).unwrap_or_else(||"尚无记录".into())));
                 for (i,a) in r.attempts.iter().enumerate() {
@@ -384,9 +423,68 @@ mod tests {
         new.instance="b".into(); assert!(interval(&old,&new).is_none());
         new.instance="a".into(); new.started=0; assert!(interval(&old,&new).is_none());
     }
+    fn request_with(extra: serde_json::Value) -> Request {
+        let mut row = serde_json::json!({
+            "id":"flow-synthetic", "elapsed_ms":8500, "status":"failed",
+            "first_data_ms":5, "last_response_ms":400, "chunks":20, "bytes":900,
+            "attempts":[{"provider":"local", "model":"mock-model", "status":"failed", "index":0}]
+        });
+        row.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(row).unwrap()
+    }
+
+    #[test]
+    fn exact_wire_optional_output_is_not_metadata_or_chunk_count() {
+        for request in [
+            request_with(serde_json::json!({})),
+            request_with(serde_json::json!({"first_useful_output_ms":null,"max_useful_output_gap_ms":null,"useful_output_events":0})),
+            request_with(serde_json::json!({"first_useful_output_ms":3,"max_useful_output_gap_ms":6})),
+        ] {
+            assert_eq!(request.status, "failed");
+            assert_eq!(request.attempts[0].provider, "local");
+            assert_eq!((request.useful_first_ms(), request.useful_gap_ms()), (None, None));
+        }
+        let one = request_with(serde_json::json!({"first_useful_output_ms":0,"max_useful_output_gap_ms":889,"useful_output_events":1}));
+        assert_eq!((one.useful_first_ms(), one.useful_gap_ms()), (Some(0), None));
+        let two = request_with(serde_json::json!({"first_useful_output_ms":33,"max_useful_output_gap_ms":0,"useful_output_events":2}));
+        assert_eq!((two.useful_first_ms(), two.useful_gap_ms()), (Some(33), Some(0)));
+        assert_eq!(p95_ms(vec![]), None);
+        assert_eq!(p95_ms(vec![33, 0]), Some(33));
+    }
+
+    #[test]
+    fn useful_output_renders_distinct_known_zero_and_legacy_missing() {
+        fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                egui::Shape::Vec(items) => items.iter().for_each(|s| texts(s, out)),
+                _ => (),
+            }
+        }
+        let old = request_with(serde_json::json!({}));
+        let one = request_with(serde_json::json!({"first_useful_output_ms":0,"max_useful_output_gap_ms":7,"useful_output_events":1}));
+        let two = request_with(serde_json::json!({"first_useful_output_ms":0,"max_useful_output_gap_ms":742,"useful_output_events":2}));
+        for width in [360.0, 850.0] {
+            for (request, first, gap) in [
+                (&old, "—", "—"), (&one, "0 ms", "—"), (&two, "0 ms", "742 ms"),
+            ] {
+                let ctx = egui::Context::default();
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO,
+                    egui::vec2(width, 200.0))), ..Default::default() };
+                let output = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default().show_inside(ui, |ui| show_useful_output(ui, request));
+                });
+                let mut rendered = Vec::new();
+                for clipped in &output.shapes { texts(&clipped.shape, &mut rendered); }
+                assert!(rendered.contains(&format!("网关首条有效输出：{first}")), "{rendered:?}");
+                assert!(rendered.contains(&format!("最长有效输出间隔：{gap}")), "{rendered:?}");
+            }
+        }
+    }
+
     #[test]
     fn stale_response_is_not_active_return() {
-        let mut r=Request{id:"r".into(),elapsed_ms:8000,first_data_ms:None,last_response_ms:None,last_upstream_ms:None,upstream_bytes:0,chunks:0,bytes:0,status:"waiting".into(),attempts:vec![]};
+        let mut r=Request{id:"r".into(),elapsed_ms:8000,first_data_ms:None,first_useful_output_ms:None,max_useful_output_gap_ms:None,useful_output_events:None,last_response_ms:None,last_upstream_ms:None,upstream_bytes:0,chunks:0,bytes:0,status:"waiting".into(),attempts:vec![]};
         assert!(!r.returning()); r.last_response_ms=Some(20); r.status="responding".into(); assert!(r.returning());
         r.last_response_ms=Some(6000); assert!(!r.returning()); r.status="finished".into(); r.last_response_ms=Some(0); assert!(!r.returning());
     }

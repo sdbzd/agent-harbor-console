@@ -4,6 +4,22 @@ use std::{path::PathBuf, sync::mpsc};
 
 type CheckResult = Vec<(Component, Result<Vec<Release>, String>)>;
 
+fn check_repositories(
+    discover: impl Fn(Component) -> Result<Vec<Release>, String> + Sync,
+) -> CheckResult {
+    let discover = &discover;
+    std::thread::scope(|scope| {
+        // Both repositories are independent. Run each once per manual check
+        // so an upstream timeout does not delay starting the other request.
+        let console = scope.spawn(move || discover(Component::Console));
+        let core = scope.spawn(move || discover(Component::Core));
+        let join = |worker: std::thread::ScopedJoinHandle<'_, Result<Vec<Release>, String>>| {
+            worker.join().unwrap_or_else(|_| Err("更新检查任务异常退出".into()))
+        };
+        vec![(Component::Console, join(console)), (Component::Core, join(core))]
+    })
+}
+
 fn channel_name(channel: Channel) -> &'static str {
     match channel {
         Channel::Stable => "正式版",
@@ -58,8 +74,7 @@ impl UpdateUi {
         self.results.clear();
         self.message = None;
         std::thread::spawn(move || {
-            let rows = [Component::Console, Component::Core].into_iter()
-                .map(|component| (component, updater::discover(component))).collect();
+            let rows = check_repositories(updater::discover);
             let _ = tx.send(rows);
             ctx.request_repaint();
         });
@@ -211,6 +226,42 @@ mod tests {
                 browser_download_url: format!("https://github.com/sdbzd/agent-harbor-console/releases/download/{tag}/{name}"),
             }],
         }
+    }
+
+    #[test]
+    fn manual_check_starts_both_fetches_once_and_keeps_each_result() {
+        let arrivals = (std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new());
+        let rows = check_repositories(|component| {
+            let (lock, ready) = &arrivals;
+            let mut seen = lock.lock().unwrap();
+            seen.push(component);
+            ready.notify_all();
+            let (seen, _) = ready.wait_timeout_while(seen, std::time::Duration::from_secs(3),
+                |v| v.len() < 2).unwrap();
+            if seen.len() != 2 {
+                return Err("second fetch was not started".into());
+            }
+            match component {
+                Component::Console => Ok(vec![]),
+                Component::Core => Err("simulated Core timeout".into()),
+            }
+        });
+        let seen = arrivals.0.into_inner().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen.iter().filter(|c| **c == Component::Console).count(), 1);
+        assert_eq!(seen.iter().filter(|c| **c == Component::Core).count(), 1);
+        assert!(matches!(&rows[0], (Component::Console, Ok(rows)) if rows.is_empty()));
+        assert!(matches!(&rows[1], (Component::Core, Err(err)) if err == "simulated Core timeout"));
+    }
+
+    #[test]
+    fn worker_panic_does_not_hide_the_other_repo_result() {
+        let rows = check_repositories(|component| match component {
+            Component::Console => panic!("synthetic worker exit"),
+            Component::Core => Ok(vec![]),
+        });
+        assert!(matches!(&rows[0], (Component::Console, Err(_))));
+        assert!(matches!(&rows[1], (Component::Core, Ok(rows)) if rows.is_empty()));
     }
 
     #[test]

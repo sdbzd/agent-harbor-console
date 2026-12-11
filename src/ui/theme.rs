@@ -108,6 +108,7 @@ pub fn key_status_meta(status: &str) -> (&'static str, Color32) {
     match status {
         "available" => (i18n::t("健康"), GREEN),
         "probing" => (i18n::t("探测中"), BLUE),
+        "pending_config" => (i18n::t("待加载"), GRAY),
         "rate_limited" => (i18n::t("限流"), AMBER),
         "cooldown" => (i18n::t("冷却"), AMBER),
         "disabled" => (i18n::t("已禁用"), GRAY),

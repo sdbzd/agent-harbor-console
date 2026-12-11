@@ -1333,3 +1333,10 @@ mod connection_http_tests {
         assert!(recovered.ok);
     }
 }
+
+/// Fetch the current bounded runtime snapshot, using normal admin authentication.
+pub fn fetch_live_flow(base: &str) -> Result<crate::ui::live_flow_page::Snapshot, String> {
+    let url = url_of(base, "/admin/live-flow");
+    let response = super::auth::request("GET", &url).timeout(Duration::from_secs(3)).call().map_err(|e| e.to_string())?;
+    response.into_json().map_err(|e| e.to_string())
+}

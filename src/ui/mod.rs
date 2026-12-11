@@ -21,3 +21,5 @@ pub mod svc;
 pub mod theme;
 pub mod trace_page;
 pub mod widgets;
+
+pub mod live_flow_page;

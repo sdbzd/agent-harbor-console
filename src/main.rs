@@ -179,6 +179,8 @@ struct App {
     logs_rx: Receiver<Result<gateway::LogsView, String>>,
     logs: logs_page::LogsState,
     trace: trace_page::TraceState,
+    live_flow: ui::live_flow_page::LiveUi,
+    live_flow_visible: bool,
     snapshot: Option<std::sync::Arc<Snapshot>>,
     models: Option<std::sync::Arc<Vec<ModelView>>>,
     models_loading: bool,
@@ -369,6 +371,8 @@ impl App {
             logs_rx,
             logs: logs_page::LogsState::default(),
             trace: trace_page::TraceState::default(),
+            live_flow: ui::live_flow_page::LiveUi::default(),
+            live_flow_visible: true,
             snapshot: None,
             models: None,
             models_loading: false,
@@ -711,6 +715,7 @@ impl App {
         self.last_ok_at = None;
         self.rtk.clear();
         self.trace = trace_page::TraceState::default();
+        self.live_flow = ui::live_flow_page::LiveUi::default();
         self.fb = strategy_page::FallbacksState::default();
         self.en.clear();
         self.tasks.clear();
@@ -1187,7 +1192,7 @@ impl eframe::App for App {
         }
 
         // ── 请求轨迹页：每 3 秒自动重拉（数据活起来，兜底/新请求自动出现）──
-        if self.page == Page::Trace && self.conn_ok && !self.trace.paused && self.trace.tab != 2 {
+        if self.page == Page::Trace && !self.live_flow_visible && self.conn_ok && !self.trace.paused && self.trace.tab != 2 {
             let due = self
                 .trace
                 .last_poll
@@ -1285,7 +1290,7 @@ impl eframe::App for App {
                                 }
                                 Page::Analytics => self.refresh_analytics_tab(),
                                 Page::Logs => self.spawn_logs(true),
-                                Page::Trace if self.trace.tab != 2 => self.spawn_traces(),
+                                Page::Trace if !self.live_flow_visible && self.trace.tab != 2 => self.spawn_traces(),
                                 Page::Settings => self.spawn_config(),
                                 Page::Strategy => self.spawn_strategy(),
                                 Page::Reliability => self.refresh_reliability_tab(),
@@ -1736,6 +1741,13 @@ impl eframe::App for App {
                 }
             }
             Page::Trace => {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.live_flow_visible, true, "实时数据流");
+                    ui.selectable_value(&mut self.live_flow_visible, false, "历史请求轨迹");
+                });
+                if self.live_flow_visible {
+                    self.live_flow.show(ui, &self.base_url);
+                } else {
                 match trace_page::show(ui, &mut self.trace) {
                     trace_page::TraceAction::None => {}
                     trace_page::TraceAction::Poll => self.spawn_traces(),
@@ -1746,6 +1758,7 @@ impl eframe::App for App {
                         self.spawn_logs(true);
                     }
                 }
+            }
             }
             Page::Logs => {
                 let act = logs_page::show(ui, &mut self.logs);

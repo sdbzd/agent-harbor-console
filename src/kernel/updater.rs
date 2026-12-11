@@ -156,3 +156,61 @@ mod tests {
         assert!(select(Component::Console, vec![r], true).is_none());
     }
 }
+
+
+/// Spawn a short-lived installer. It waits for the specific Console process,
+/// verifies the staged bytes again, and never touches configuration or databases.
+#[cfg(windows)]
+pub fn install_console(candidate: &Candidate, staged: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    if candidate.component != Component::Console { return Err("Not a Console package".into()); }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let script = r#"
+$ErrorActionPreference='Stop'
+$target=$env:AH_TARGET
+$source=$env:AH_SOURCE
+$backup=$target+'.previous'
+$incoming=$target+'.incoming'
+$log=$target+'.update.log'
+$child=$null
+$replaced=$false
+try {
+  $p=Get-Process -Id ([int]$env:AH_PID) -ErrorAction SilentlyContinue
+  if($p -and -not $p.WaitForExit(30000)){throw 'Console did not exit; update cancelled'}
+  if((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:AH_SHA){throw 'Staged checksum mismatch'}
+  if(Test-Path -LiteralPath $incoming){Remove-Item -LiteralPath $incoming -Force}
+  Copy-Item -LiteralPath $source -Destination $incoming
+  if((Get-FileHash -LiteralPath $incoming -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:AH_SHA){throw 'Copied checksum mismatch'}
+  if(Test-Path -LiteralPath $backup){Remove-Item -LiteralPath $backup -Force}
+  [IO.File]::Replace($incoming,$target,$backup)
+  $replaced=$true
+  $child=Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target) -PassThru
+  if($child.WaitForExit(5000)){throw 'Updated Console exited during startup'}
+  Add-Content -LiteralPath $log -Value 'Update installed; startup process alive'
+} catch {
+  $msg=$_.Exception.Message
+  if($replaced -and (Test-Path -LiteralPath $backup)){
+    try {
+      if($child -and -not $child.HasExited){$child.Kill();$child.WaitForExit()}
+      [IO.File]::Replace($backup,$target,$null)
+      Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target)
+      $msg+='; previous executable restored'
+    } catch {$msg+='; rollback failed: '+$_.Exception.Message}
+  }
+  Add-Content -LiteralPath $log -Value $msg
+}
+"#;
+    Command::new("powershell.exe")
+        .creation_flags(0x08000000)
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script])
+        .env("AH_TARGET", exe)
+        .env("AH_SOURCE", staged)
+        .env("AH_SHA", &candidate.sha256)
+        .env("AH_PID", std::process::id().to_string())
+        .spawn().map_err(|e| e.to_string())?;
+    Ok(())
+}
+#[cfg(not(windows))]
+pub fn install_console(_: &Candidate, _: &std::path::Path) -> Result<(), String> {
+    Err("Windows only".into())
+}

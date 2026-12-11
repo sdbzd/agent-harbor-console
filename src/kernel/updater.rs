@@ -49,26 +49,41 @@ pub enum Channel {
     Test,
 }
 
-impl Channel {
-    fn accepts(self, release: &Release) -> bool {
-        if release.draft { return false; }
-        let tag = release.tag_name.strip_prefix('v').unwrap_or(&release.tag_name);
-        let (version, suffix) = tag.split_once('-').map_or((tag, None), |(v, s)| (v, Some(s)));
-        let mut parts = version.split('.');
-        if !(0..3).all(|_| parts.next().is_some_and(numeric)) || parts.next().is_some() {
-            return false;
-        }
-        match (self, release.prerelease, suffix) {
-            (Self::Stable, false, None) => true,
-            (Self::Preview, true, Some(suffix)) => suffix.split_once('.').is_some_and(|(kind, n)| matches!(kind, "rc" | "preview") && numeric(n)),
-            (Self::Test, true, Some(suffix)) => suffix.strip_prefix("test.").is_some_and(numeric),
-            _ => false,
-        }
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct VersionKey<'a> {
+    core: [(usize, &'a str); 3],
+    phase: u8,
+    sequence: (usize, &'a str),
 }
 
-fn numeric(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s.len() == 1 || !s.starts_with('0'))
+fn version_key(tag: &str) -> Option<(Channel, VersionKey<'_>)> {
+    if !valid_segment(tag) { return None; }
+    let tag = tag.strip_prefix('v').unwrap_or(tag);
+    let (version, suffix) = tag.split_once('-').map_or((tag, None), |(v, s)| (v, Some(s)));
+    let num = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s.len() == 1 || !s.starts_with('0'));
+    let mut parts = version.split('.');
+    let core = [parts.next()?, parts.next()?, parts.next()?];
+    if parts.next().is_some() || !core.iter().all(|p| num(p)) { return None; }
+    let (channel, phase, n) = match suffix {
+        None => (Channel::Stable, 3, "0"),
+        Some(suffix) => match suffix.split_once('.')? {
+            ("rc", n) if num(n) => (Channel::Preview, 2, n),
+            ("preview", n) if num(n) => (Channel::Preview, 1, n),
+            ("test", n) if num(n) => (Channel::Test, 0, n),
+            _ => return None,
+        },
+    };
+    Some((channel, VersionKey { core: core.map(|s| (s.len(), s)), phase, sequence: (n.len(), n) }))
+}
+
+impl Channel {
+    fn key(self, release: &Release) -> Option<VersionKey<'_>> {
+        let (lane, key) = version_key(&release.tag_name)?;
+        (!release.draft && lane == self && release.prerelease == (self != Self::Stable)).then_some(key)
+    }
+
+    #[cfg(test)]
+    fn accepts(self, release: &Release) -> bool { self.key(release).is_some() }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -107,11 +122,21 @@ fn verified_digest(a: &Asset) -> Option<String> {
     let s = a.digest.as_deref()?.strip_prefix("sha256:")?;
     (s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).then(|| s.to_ascii_lowercase())
 }
+#[cfg(test)]
 fn select(component: Component, releases: Vec<Release>, channel: Channel) -> Option<Candidate> {
-    let mut releases = releases;
-    releases.sort_by(|a,b| b.published_at.cmp(&a.published_at));
-    for release in releases {
-        if !channel.accepts(&release) || !valid_segment(&release.tag_name) { continue; }
+    select_newer(component, releases, channel, None)
+}
+
+fn select_newer(component: Component, releases: Vec<Release>, channel: Channel, current: Option<&str>) -> Option<Candidate> {
+    // The user may deliberately change channels. Compare to the currently
+    // installed version only within the selected channel, never across lanes.
+    let comparable = current.and_then(version_key).filter(|(lane, _)| *lane == channel).map(|(_, key)| key);
+    let mut eligible: Vec<_> = releases.iter().filter_map(|row| {
+        let key = channel.key(row)?;
+        comparable.is_none_or(|floor| key > floor).then_some((key, row))
+    }).collect();
+    eligible.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.published_at.cmp(&a.1.published_at)));
+    for (_, release) in eligible {
         for asset in &release.assets {
             let expected = format!("https://github.com/sdbzd/{}/releases/download/{}/{}", component.repo(), release.tag_name, asset.name);
             if !component.asset_matches(&asset.name) || !valid_segment(&asset.name) ||
@@ -147,7 +172,8 @@ pub fn discover(component: Component, channel: Channel) -> Result<Option<Candida
         &[("HARBOR_UPDATE_URL", &url)]
     )?;
     let releases: Vec<Release> = serde_json::from_str(json.trim_start_matches('\u{feff}').trim()).map_err(|e| e.to_string())?;
-    Ok(select(component, releases, channel))
+    let installed = if component == Component::Console { option_env!("HARBOR_CONSOLE_BUILD_VERSION") } else { None };
+    Ok(select_newer(component, releases, channel, installed))
 }
 
 pub fn stage(candidate: &Candidate) -> Result<PathBuf, String> {
@@ -210,6 +236,35 @@ mod tests {
             assert_eq!(serde_json::from_slice::<Preferences>(&serde_json::to_vec(&prefs).unwrap()).unwrap().selected_channel(), expected);
         }
         assert!(!Preferences::default().automatic);
+    }
+    #[test]
+    fn numeric_test_order_blocks_a_late_backfill_and_current_version() {
+        let rows = vec![
+            release("v1.0.0-test.9", true, "2026-01-08"),
+            release("v1.0.0-test.10", true, "2026-01-01"),
+            release("v1.0.0-test.01", true, "2026-01-09"),
+        ];
+        let pick = |current| select_newer(Component::Console, rows.clone(), Channel::Test, current).map(|v| v.release.tag_name);
+        assert_eq!(pick(None).as_deref(), Some("v1.0.0-test.10"));
+        assert_eq!(pick(Some("v1.0.0-test.9")).as_deref(), Some("v1.0.0-test.10"));
+        assert_eq!(pick(Some("v1.0.0-test.10")), None);
+        assert_eq!(pick(Some("v1.0.0-test.11")), None);
+        assert_eq!(pick(Some("v1.1.0-rc.1")).as_deref(), Some("v1.0.0-test.10"));
+        assert_eq!(pick(Some("v1.0.0-dev")).as_deref(), Some("v1.0.0-test.10"));
+    }
+
+    #[test]
+    fn numeric_base_and_preview_priority_outweigh_publication_time() {
+        let rows = vec![
+            release("v1.9.0-preview.42", true, "2026-01-12"),
+            release("v1.10.0-preview.3", true, "2026-01-11"),
+            release("v1.10.0-rc.1", true, "2026-01-01"),
+            release("v1.9.9", false, "2026-01-12"),
+            release("v1.10.0", false, "2026-01-01"),
+        ];
+        let pick = |channel| select(Component::Console, rows.clone(), channel).unwrap().release.tag_name;
+        assert_eq!(pick(Channel::Preview), "v1.10.0-rc.1");
+        assert_eq!(pick(Channel::Stable), "v1.10.0");
     }
     #[test]
     fn rejects_unverified_or_untrusted_assets() {

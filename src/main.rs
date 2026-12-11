@@ -67,6 +67,7 @@ enum Page {
     Playground,
     Strategy,
     Trace,
+    LiveFlow,
     Settings,
 }
 
@@ -90,6 +91,7 @@ impl Page {
             Page::Playground => i18n::t("试验场"),
             Page::Strategy => i18n::t("策略"),
             Page::Trace => i18n::t("请求轨迹"),
+            Page::LiveFlow => "实时监控",
             Page::Settings => i18n::t("设置"),
         }
     }
@@ -107,6 +109,7 @@ impl Page {
             "analytics" | "分析" => Some(Page::Analytics),
             "logs" | "日志" => Some(Page::Logs),
             "trace" | "轨迹" | "请求轨迹" => Some(Page::Trace),
+            "live-flow" | "实时监控" => Some(Page::LiveFlow),
             "settings" | "设置" => Some(Page::Settings),
             "strategy" | "策略" => Some(Page::Strategy),
             _ => None,
@@ -180,7 +183,6 @@ struct App {
     logs: logs_page::LogsState,
     trace: trace_page::TraceState,
     live_flow: ui::live_flow_page::LiveUi,
-    live_flow_visible: bool,
     snapshot: Option<std::sync::Arc<Snapshot>>,
     models: Option<std::sync::Arc<Vec<ModelView>>>,
     models_loading: bool,
@@ -372,7 +374,6 @@ impl App {
             logs: logs_page::LogsState::default(),
             trace: trace_page::TraceState::default(),
             live_flow: ui::live_flow_page::LiveUi::default(),
-            live_flow_visible: true,
             snapshot: None,
             models: None,
             models_loading: false,
@@ -1199,7 +1200,7 @@ impl eframe::App for App {
         }
 
         // ── 请求轨迹页：每 3 秒自动重拉（数据活起来，兜底/新请求自动出现）──
-        if self.page == Page::Trace && !self.live_flow_visible && self.conn_ok && !self.trace.paused && self.trace.tab != 2 {
+        if self.page == Page::Trace && self.conn_ok && !self.trace.paused && self.trace.tab != 2 {
             let due = self
                 .trace
                 .last_poll
@@ -1297,7 +1298,7 @@ impl eframe::App for App {
                                 }
                                 Page::Analytics => self.refresh_analytics_tab(),
                                 Page::Logs => self.spawn_logs(true),
-                                Page::Trace if !self.live_flow_visible && self.trace.tab != 2 => self.spawn_traces(),
+                                Page::Trace if self.trace.tab != 2 => self.spawn_traces(),
                                 Page::Settings => self.spawn_config(),
                                 Page::Strategy => self.spawn_strategy(),
                                 Page::Reliability => self.refresh_reliability_tab(),
@@ -1747,14 +1748,8 @@ impl eframe::App for App {
                     self.refresh_analytics_tab();
                 }
             }
+            Page::LiveFlow => self.live_flow.show(ui, &self.base_url),
             Page::Trace => {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.live_flow_visible, true, "实时数据流");
-                    ui.selectable_value(&mut self.live_flow_visible, false, "历史请求轨迹");
-                });
-                if self.live_flow_visible {
-                    self.live_flow.show(ui, &self.base_url);
-                } else {
                 match trace_page::show(ui, &mut self.trace) {
                     trace_page::TraceAction::None => {}
                     trace_page::TraceAction::Poll => self.spawn_traces(),
@@ -1765,7 +1760,6 @@ impl eframe::App for App {
                         self.spawn_logs(true);
                     }
                 }
-            }
             }
             Page::Logs => {
                 let act = logs_page::show(ui, &mut self.logs);
@@ -1963,7 +1957,7 @@ fn navigation_groups() -> &'static [(&'static str, &'static [Page])] {
         ("工作台", &[Page::Dashboard, Page::Playground]),
         ("资源管理", &[Page::Keys, Page::Models, Page::Radar]),
         ("路由调度", &[Page::Routes, Page::Strategy]),
-        ("运行诊断", &[Page::Reliability, Page::Logs, Page::Trace]),
+        ("运行诊断", &[Page::LiveFlow, Page::Reliability, Page::Logs, Page::Trace]),
         ("数据分析", &[Page::Analytics, Page::Metadata]),
         ("系统", &[Page::Settings]),
     ]
@@ -1982,6 +1976,7 @@ fn nav_item(ui: &mut egui::Ui, page: Page, active: bool) -> bool {
         Page::Reliability => ph::SHIELD_CHECK,
         Page::Logs => ph::LIST,
         Page::Trace => ph::GRAPH,
+        Page::LiveFlow => ph::CHART_BAR,
         Page::Analytics => ph::CHART_BAR,
         Page::Metadata => ph::DATABASE,
         Page::Settings => ph::GEAR,
@@ -2008,7 +2003,7 @@ mod navigation_tests {
     fn all_pages_are_reachable_exactly_once() {
         let all = [Page::Dashboard, Page::Models, Page::Routes, Page::Keys,
             Page::Radar, Page::Reliability, Page::Metadata, Page::Analytics,
-            Page::Logs, Page::Playground, Page::Strategy, Page::Trace, Page::Settings];
+            Page::Logs, Page::Playground, Page::Strategy, Page::Trace, Page::LiveFlow, Page::Settings];
         for p in all {
             assert_eq!(navigation_groups().iter().flat_map(|(_, pages)| pages.iter())
                 .filter(|&&candidate| candidate == p).count(), 1);

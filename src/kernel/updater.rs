@@ -336,6 +336,10 @@ $log=$target+'.update.log'
 $child=$null
 $replaced=$false
 $closed=$false
+$previousSha=$null
+function Console-Sha([string]$path) {
+  (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
 function Restart-Console {
   if ([string]::IsNullOrEmpty($env:AH_ARG_LINE)) {
     Start-Process -FilePath $target -WorkingDirectory $env:AH_CWD -PassThru
@@ -350,13 +354,15 @@ try {
     if(-not $p.WaitForExit(30000)){throw 'Console did not exit; update cancelled'}
   }
   $closed=$true
-  if((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:AH_SHA){throw 'Staged checksum mismatch'}
+  if((Console-Sha $source) -ne $env:AH_SHA){throw 'Staged checksum mismatch'}
   if(Test-Path -LiteralPath $incoming){Remove-Item -LiteralPath $incoming -Force}
   Copy-Item -LiteralPath $source -Destination $incoming
-  if((Get-FileHash -LiteralPath $incoming -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:AH_SHA){throw 'Copied checksum mismatch'}
+  if((Console-Sha $incoming) -ne $env:AH_SHA){throw 'Copied checksum mismatch'}
+  $previousSha=Console-Sha $target
   if(Test-Path -LiteralPath $backup){Remove-Item -LiteralPath $backup -Force}
   [IO.File]::Replace($incoming,$target,$backup)
   $replaced=$true
+  if((Console-Sha $target) -ne $env:AH_SHA){throw 'Installed checksum mismatch'}
   $child=Restart-Console
   if($child.WaitForExit(5000)){throw 'Updated Console exited during startup'}
   Add-Content -LiteralPath $log -Value 'Update installed; startup process alive' -ErrorAction SilentlyContinue
@@ -365,12 +371,18 @@ try {
   if($replaced -and (Test-Path -LiteralPath $backup)){
     try {
       if($child -and -not $child.HasExited){$child.Kill();$child.WaitForExit()}
-      [IO.File]::Replace($backup,$target,$null)
+      if((Console-Sha $backup) -ne $previousSha){throw 'Backup checksum mismatch'}
+      # Reuse our same-directory temporary path as the real destination backup;
+      # Windows PowerShell can coerce the optional null path into an empty string.
+      [IO.File]::Replace($backup,$target,$incoming)
+      if((Console-Sha $target) -ne $previousSha){throw 'Restored checksum mismatch'}
       Restart-Console | Out-Null
+      Remove-Item -LiteralPath $incoming -Force -ErrorAction SilentlyContinue
       $msg+='; previous executable restored'
     } catch {$msg+='; rollback failed: '+$_.Exception.Message}
   } elseif($closed -and -not $replaced -and (Test-Path -LiteralPath $target)) {
     try {
+      if($previousSha -and (Console-Sha $target) -ne $previousSha){throw 'Previous executable changed'}
       Restart-Console | Out-Null
       $msg+='; unchanged Console restarted'
     } catch {$msg+='; restart failed: '+$_.Exception.Message}
@@ -552,22 +564,24 @@ mod restart_tests {
             if mode == "pid_reuse" { pid = std::process::id(); } // live process, deliberately different creation time
             let status = installer_command(&target, &staged, &digest, pid, 0, &cwd, &line).unwrap()
                 .env("AH_TEST_ROOT", &dir).env("AH_TEST_MODE", mode).status().unwrap();
-            assert_eq!(status.success(), mode == "success");
+            // The fixture failure must carry the updater's actual reason, not
+            // just a missing marker.
+            let log = fs::read(dir.join("fixture.exe.update.log")).unwrap_or_default();
+            let log: Vec<_> = log.into_iter().filter(|&b| b != 0).collect();
+            let log = String::from_utf8_lossy(&log);
+            assert_eq!(status.success(), mode == "success", "{mode}: {log}");
             let marker = dir.join(if mode == "success" { "new" } else { "old" });
             let deadline = Instant::now() + Duration::from_secs(10);
             if mode == "pid_reuse" {
                 assert!(!dir.join("new").exists() && !dir.join("old").exists());
-                let log = fs::read(dir.join("fixture.exe.update.log")).unwrap();
-                // PowerShell 5.1 writes ASCII for a new file by default; support UTF-16
-                // BOM builds too without persisting unrelated environment details.
-                let log: Vec<_> = log.into_iter().filter(|&b| b != 0).collect();
-                assert!(String::from_utf8_lossy(&log).contains("identity changed"));
+                assert!(log.contains("identity changed"), "{mode}: {log}");
                 assert!(!dir.join("fixture.exe.incoming").exists());
             } else {
                 while !marker.exists() && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(20)); }
-                assert!(marker.is_file(), "restart marker absent: {mode}");
+                assert!(marker.is_file(), "restart marker absent: {mode}: {log}");
                 assert_eq!(dir.join("new").exists(), mode != "checksum");
             }
+            assert!(!dir.join("fixture.exe.incoming").exists(), "{mode}: {log}");
             let now = fs::read(&target).unwrap();
             assert_eq!(now.ends_with(b"__fag_console_candidate__"), mode == "success");
             if mode == "success" {

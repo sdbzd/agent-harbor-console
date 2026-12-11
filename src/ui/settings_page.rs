@@ -32,6 +32,7 @@ pub enum Action {
 }
 
 pub struct SettingsUi {
+    pub updater: crate::ui::updater_page::UpdateUi,
     pub url_draft: String,
     pub poll: u64,
     /// R49 渠道规则库面板：数据（网关原始 JSON）、加载态、编辑草稿
@@ -50,6 +51,7 @@ pub struct SettingsUi {
 impl Default for SettingsUi {
     fn default() -> Self {
         Self {
+            updater: crate::ui::updater_page::UpdateUi::default(),
             url_draft: String::new(),
             poll: 3,
             rules: None,
@@ -114,6 +116,11 @@ pub fn show(
                     );
                     ui.add_space(12.0);
 
+                    card(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        sui.updater.show(ui, snap.map(|s| s.version.as_str()));
+                    });
+                    ui.add_space(14.0);
                     // ── 连接 ──
                     card(ui, |ui| {
                         ui.set_width(ui.available_width());

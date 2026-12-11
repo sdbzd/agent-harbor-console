@@ -967,11 +967,22 @@ pub fn fallbacks_section(
             if let Some(row) = st.rows.get_mut(i) {
                 if j < row.chain.len() {
                     row.chain.remove(j);
+                    // The gateway omits empty chains; removing the last candidate
+                    // must remove the entire rule rather than submit an invalid draft.
+                    if row.chain.is_empty() {
+                        st.rows.remove(i);
+                    }
+                    st.saved = None;
+                    act = FallbacksAction::Save;
+                    return;
                 }
             }
         }
         if let Some(i) = remove_row {
             st.rows.remove(i);
+            st.saved = None;
+            act = FallbacksAction::Save;
+            return;
         }
         // 拖拽移动（remove 后按插入点回填；落到原位则原样放回）
         if let Some(((si, sj), (di, at))) = move_cand {

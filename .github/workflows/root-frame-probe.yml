@@ -5,6 +5,9 @@ on:
       - 'examples/root_frame_receipt.rs'
       - '.github/workflows/root-frame-probe.yml'
       - 'tests/windows_frame_rollback_lab.ps1'
+      - 'src/main.rs'
+      - 'src/frame_lab.rs'
+      - 'Cargo.toml'
   workflow_dispatch:
 permissions:
   contents: read
@@ -43,5 +46,36 @@ jobs:
         with:
           name: windows-root-frame-probe
           path: probe-out/
+          if-no-files-found: error
+          retention-days: 7
+
+  build-console-lab:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - run: rustup update stable
+      - name: Compile and test opt-in actual Console frame receipt
+        shell: pwsh
+        run: |
+          $env:HARBOR_PROBE_BUILD = (git rev-parse HEAD)
+          cargo +stable test --locked --features console-frame-lab --bin fag-console frame_lab::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable build --locked --features console-frame-lab --bin fag-console
+      - name: Stage exact Console binary and verification manifest
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path console-lab-out | Out-Null
+          Copy-Item target/debug/fag-console.exe console-lab-out/
+          $digest = (Get-FileHash console-lab-out/fag-console.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$digest  fag-console.exe" | Set-Content -Encoding ascii console-lab-out/SHA256SUMS.txt
+          (git rev-parse HEAD) | Set-Content -Encoding ascii console-lab-out/BUILD_COMMIT.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-console-frame-lab
+          path: console-lab-out/
           if-no-files-found: error
           retention-days: 7

@@ -4,6 +4,7 @@ on:
     paths:
       - 'examples/root_frame_receipt.rs'
       - '.github/workflows/root-frame-probe.yml'
+      - 'tests/windows_frame_rollback_lab.ps1'
   workflow_dispatch:
 permissions:
   contents: read
@@ -29,6 +30,12 @@ jobs:
         run: |
           New-Item -ItemType Directory -Path probe-out | Out-Null
           Copy-Item target/debug/examples/root_frame_receipt.exe probe-out/
+          Copy-Item tests/windows_frame_rollback_lab.ps1 probe-out/
+          Copy-Item src/kernel/updater.rs probe-out/
+          $parseErr = $null
+          $parseTokens = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Join-Path (Get-Location) 'tests/windows_frame_rollback_lab.ps1'), [ref]$parseTokens, [ref]$parseErr) | Out-Null
+          if ($parseErr) { $parseErr | Out-String | Write-Error; exit 1 }
           $digest = (Get-FileHash probe-out/root_frame_receipt.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$digest  root_frame_receipt.exe" | Set-Content -Encoding ascii probe-out/SHA256SUMS.txt
           (git rev-parse HEAD) | Set-Content -Encoding ascii probe-out/BUILD_COMMIT.txt

@@ -2,22 +2,24 @@ use crate::kernel::updater::{self, Candidate, Channel, Component, Preferences, R
 use egui::Ui;
 use std::{path::PathBuf, sync::mpsc};
 
-type CheckResult = Vec<(Component, Result<Vec<Release>, String>)>;
+type CheckRow = (Component, Result<Vec<Release>, String>);
+type CheckResult = Vec<CheckRow>;
 
 fn check_repositories(
     discover: impl Fn(Component) -> Result<Vec<Release>, String> + Sync,
-) -> CheckResult {
-    let discover = &discover;
+    publish: impl Fn(CheckRow) + Sync,
+) {
     std::thread::scope(|scope| {
-        // Both repositories are independent. Run each once per manual check
-        // so an upstream timeout does not delay starting the other request.
-        let console = scope.spawn(move || discover(Component::Console));
-        let core = scope.spawn(move || discover(Component::Core));
-        let join = |worker: std::thread::ScopedJoinHandle<'_, Result<Vec<Release>, String>>| {
-            worker.join().unwrap_or_else(|_| Err("更新检查任务异常退出".into()))
-        };
-        vec![(Component::Console, join(console)), (Component::Core, join(core))]
-    })
+        for component in [Component::Console, Component::Core] {
+            let discover = &discover;
+            let publish = &publish;
+            scope.spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| discover(component)))
+                    .unwrap_or_else(|_| Err("更新检查任务异常退出".into()));
+                publish((component, result));
+            });
+        }
+    });
 }
 
 fn channel_name(channel: Channel) -> &'static str {
@@ -52,7 +54,7 @@ fn check_failure(component: Component) -> &'static str {
 }
 pub struct UpdateUi {
     prefs: Preferences,
-    checks: Option<mpsc::Receiver<CheckResult>>,
+    checks: Option<mpsc::Receiver<CheckRow>>,
     results: CheckResult,
     staging: Option<mpsc::Receiver<Result<PathBuf, String>>>,
     staged: Option<PathBuf>,
@@ -67,6 +69,13 @@ impl Default for UpdateUi {
 }
 impl UpdateUi {
     fn check(&mut self, ctx: &egui::Context) {
+        self.check_using(ctx, updater::discover);
+    }
+    fn check_using(
+        &mut self,
+        ctx: &egui::Context,
+        discover: impl Fn(Component) -> Result<Vec<Release>, String> + Send + Sync + 'static,
+    ) {
         if self.checks.is_some() || self.staging.is_some() { return; }
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
@@ -74,17 +83,25 @@ impl UpdateUi {
         self.results.clear();
         self.message = None;
         std::thread::spawn(move || {
-            let rows = check_repositories(updater::discover);
-            let _ = tx.send(rows);
-            ctx.request_repaint();
+            check_repositories(discover, |row| {
+                let _ = tx.send(row);
+                ctx.request_repaint();
+            });
         });
     }
     pub fn tick(&mut self, _ctx: &egui::Context) {
-        if let Some(rx) = &self.checks {
+        while let Some(rx) = &self.checks {
             match rx.try_recv() {
-                Ok(rows) => { self.results = rows; self.checks = None; },
-                Err(mpsc::TryRecvError::Disconnected) => { self.checks = None; self.message = Some("更新检查未完成，请点击「检查更新」重试。".into()); },
-                _ => {}
+                Ok(row) => {
+                    self.results.push(row);
+                    self.results.sort_by_key(|(component, _)| *component == Component::Core);
+                    if self.results.len() == 2 { self.checks = None; }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.checks = None;
+                    self.message = Some("更新检查未完成，请点击「检查更新」重试。".into());
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
             }
         }
         if let Some(rx) = &self.staging {
@@ -228,10 +245,18 @@ mod tests {
         }
     }
 
+    fn collected(discover: impl Fn(Component) -> Result<Vec<Release>, String> + Sync) -> CheckResult {
+        let rows = std::sync::Mutex::new(Vec::new());
+        check_repositories(discover, |row| rows.lock().unwrap().push(row));
+        let mut rows = rows.into_inner().unwrap();
+        rows.sort_by_key(|(component, _)| *component == Component::Core);
+        rows
+    }
+
     #[test]
     fn manual_check_starts_both_fetches_once_and_keeps_each_result() {
         let arrivals = (std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new());
-        let rows = check_repositories(|component| {
+        let rows = collected(|component| {
             let (lock, ready) = &arrivals;
             let mut seen = lock.lock().unwrap();
             seen.push(component);
@@ -256,12 +281,76 @@ mod tests {
 
     #[test]
     fn worker_panic_does_not_hide_the_other_repo_result() {
-        let rows = check_repositories(|component| match component {
+        let rows = collected(|component| match component {
             Component::Console => panic!("synthetic worker exit"),
             Component::Core => Ok(vec![]),
         });
         assert!(matches!(&rows[0], (Component::Console, Err(_))));
         assert!(matches!(&rows[1], (Component::Core, Ok(rows)) if rows.is_empty()));
+    }
+
+
+    #[test]
+    fn responsive_repository_is_visible_before_other_finishes() {
+        use std::{sync::{Arc, Mutex}, time::{Duration, Instant}};
+        for slow in [Component::Console, Component::Core] {
+            let ctx = egui::Context::default();
+            let mut ui = UpdateUi {
+                prefs: Preferences { channel: Some(Channel::Test), ..Preferences::default() }, checks: None, results: Vec::new(),
+                staging: None, staged: None, staged_candidate: None,
+                confirm_install: false, message: None,
+            };
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let count = calls.clone();
+            let (arrived, fast_returning) = mpsc::channel();
+            let (release, hold) = mpsc::channel();
+            let hold = Mutex::new(hold);
+            ui.check_using(&ctx, move |component| {
+                count.lock().unwrap().push(component);
+                if component == slow {
+                    hold.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                    Err("simulated timeout".into())
+                } else {
+                    arrived.send(()).unwrap();
+                    Ok(vec![])
+                }
+            });
+            // Repeated checks must not launch a second pair.
+            ui.check_using(&ctx, |_| panic!("duplicate manual check"));
+            fast_returning.recv_timeout(Duration::from_secs(2)).unwrap();
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while ui.results.is_empty() && Instant::now() < deadline {
+                ui.tick(&ctx);
+                std::thread::yield_now();
+            }
+            let early = matches!(ui.results.as_slice(), [(c, Ok(_))] if *c != slow);
+            let checking = ui.checks.is_some();
+            let frame = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 600.0))),
+                ..Default::default()
+            }, |root| { egui::CentralPanel::default().show_inside(root, |root| ui.show(root, None)); });
+            fn has_text(shape: &egui::Shape, text: &str) -> bool {
+                match shape {
+                    egui::Shape::Text(t) => t.galley.text().contains(text),
+                    egui::Shape::Vec(xs) => xs.iter().any(|x| has_text(x, text)),
+                    _ => false,
+                }
+            }
+            let message_visible = frame.shapes.iter().any(|x| has_text(&x.shape, "GitHub 未找到已发布的测试版"));
+            let checking_visible = frame.shapes.iter().any(|x| has_text(&x.shape, "正在从 GitHub 检查测试版"));
+
+            release.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while ui.checks.is_some() && Instant::now() < deadline {
+                ui.tick(&ctx);
+                std::thread::yield_now();
+            }
+            assert!(ui.checks.is_none());
+            assert_eq!(ui.results.len(), 2);
+            assert!(ui.results.iter().any(|(c, v)| *c == slow && matches!(v, Err(e) if e == "simulated timeout")));
+            assert_eq!(calls.lock().unwrap().len(), 2);
+            assert!(early && checking && message_visible && checking_visible, "ready repository must be visible before slow one returns");
+        }
     }
 
     #[test]

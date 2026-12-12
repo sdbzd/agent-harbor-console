@@ -160,6 +160,7 @@ pub struct Snapshot {
 pub struct LiveUi {
     snapshot: Option<Snapshot>,
     worker: Option<mpsc::Receiver<Result<Snapshot, String>>>,
+    worker_invalidated: bool,
     started: Option<Instant>,
     received: Option<Instant>,
     base: String,
@@ -173,13 +174,21 @@ pub struct LiveUi {
     interval: Option<Interval>,
 }
 impl LiveUi {
-    fn poll(&mut self, ctx: &egui::Context, base: &str) {
+    fn sync_base(&mut self, base: &str) {
         if self.base != base {
             *self = Self::default();
             self.base = base.to_owned();
         }
+    }
+    fn poll(&mut self, ctx: &egui::Context, base: &str) {
         if let Some(rx) = &self.worker {
+            // Drain, but never publish a reply which crossed a pause.
+            self.worker_invalidated |= self.paused;
             match rx.try_recv() {
+                Ok(_) | Err(mpsc::TryRecvError::Disconnected) if self.worker_invalidated => {
+                    self.worker = None;
+                    self.worker_invalidated = false;
+                }
                 Ok(Ok(s)) if s.available => {
                     let now = Instant::now();
                     self.rates.clear();
@@ -224,7 +233,7 @@ impl LiveUi {
         if !self.paused { ctx.request_repaint_after(Duration::from_millis(500)); }
     }
     pub fn show(&mut self, ui: &mut Ui, base: &str) {
-        self.poll(ui.ctx(), base);
+        self.sync_base(base);
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.heading("实时数据流");
@@ -232,6 +241,7 @@ impl LiveUi {
             if ui.button("全部渠道").clicked() { self.provider = None; }
             ui.checkbox(&mut self.graph_only, "拓扑专注");
         });
+        self.poll(ui.ctx(), base);
         let received_age_ms = self.received.map(|t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX));
         let fresh = !self.paused && self.error.is_none() && received_age_ms.is_some_and(|ms| ms < RECENT_MS);
         // Age event times against one monotonic timestamp per frame. A paused or
@@ -504,6 +514,73 @@ mod tests {
     }
 
     #[test]
+    fn pause_click_same_frame_as_response_keeps_last_snapshot() {
+        fn snap(dropped: u64) -> Snapshot {
+            serde_json::from_value(serde_json::json!({
+                "available": true, "dropped": dropped, "requests": []
+            })).unwrap()
+        }
+        fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(inner) => inner.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        fn find_pause(shape: &egui::Shape) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == "暂停" =>
+                    Some(t.pos + t.galley.size() * 0.5),
+                egui::Shape::Vec(inner) => inner.iter().find_map(find_pause),
+                _ => None,
+            }
+        }
+        fn paint(ctx: &egui::Context, ui: &mut LiveUi, events: Vec<egui::Event>) -> egui::FullOutput {
+            let base = "http://127.0.0.1:1";
+            ui.started = Some(Instant::now()); // Never dispatch HTTP in this headless case.
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1024.0, 600.0))),
+                events, ..Default::default()
+            }, |root| { egui::CentralPanel::default().show_inside(root, |root| ui.show(root, base)); })
+        }
+        fn pointer(pos: Pos2, pressed: bool) -> Vec<egui::Event> {
+            vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        }
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        let received = Instant::now();
+        let mut ui = LiveUi {
+            base: "http://127.0.0.1:1".to_owned(),
+            received: Some(received), snapshot: Some(snap(7)), worker: Some(rx),
+            ..Default::default()
+        };
+        let first = paint(&ctx, &mut ui, vec![]);
+        let pos = first.shapes.iter().find_map(|s| find_pause(&s.shape)).expect("drawn pause checkbox");
+        paint(&ctx, &mut ui, pointer(pos, true));
+        assert!(!ui.paused);
+        tx.send(Ok(snap(9))).unwrap();
+        let frozen = paint(&ctx, &mut ui, pointer(pos, false));
+        assert!(ui.paused, "release must activate the actual Pause checkbox");
+        let mut strings = Vec::new();
+        for clipped in &frozen.shapes { texts(&clipped.shape, &mut strings); }
+        assert!(strings.iter().any(|x| x == "已暂停 · 显示最后快照"));
+        assert_eq!(ui.snapshot.as_ref().unwrap().dropped, 7, "click must win over queued result");
+        assert_eq!(ui.received, Some(received));
+        assert!(ui.worker.is_none(), "the obsolete worker should be drained, not left pending");
+        paint(&ctx, &mut ui, pointer(pos, true));
+        paint(&ctx, &mut ui, pointer(pos, false));
+        assert!(!ui.paused);
+        let (tx, rx) = mpsc::channel();
+        ui.worker = Some(rx);
+        tx.send(Ok(snap(11))).unwrap();
+        paint(&ctx, &mut ui, vec![]);
+        assert_eq!(ui.snapshot.as_ref().unwrap().dropped, 11, "new work after resume should publish");
+    }
+
+    #[test]
     fn cached_event_expires_between_polls_on_both_paths() {
         let responding = request_with(serde_json::json!({
             "status":"responding", "last_response_ms":4950, "last_upstream_ms":4980,
@@ -517,6 +594,44 @@ mod tests {
         let waiting = request_with(serde_json::json!({"status":"waiting", "last_upstream_ms":4950}));
         assert_eq!(waiting.label(49), "上游返回 / 等待下游");
         assert_eq!(waiting.label(50), "等待响应");
+    }
+
+    #[test]
+    fn pause_rejects_inflight_result_even_after_resuming() {
+        fn snap(dropped: u64) -> Snapshot {
+            serde_json::from_value(serde_json::json!({
+                "available": true, "dropped": dropped, "requests": []
+            })).unwrap()
+        }
+        let ctx = egui::Context::default();
+        let now = Instant::now();
+        let base = "http://127.0.0.1:1";
+        let (tx, rx) = mpsc::channel();
+        let mut ui = LiveUi {
+            base: base.to_owned(), paused: true, started: Some(now), received: Some(now),
+            snapshot: Some(snap(7)), worker: Some(rx), ..Default::default()
+        };
+        ui.poll(&ctx, base);
+        assert!(ui.worker_invalidated && ui.worker.is_some());
+        ui.paused = false;
+        tx.send(Ok(snap(9))).unwrap();
+        ui.poll(&ctx, base);
+        assert_eq!(ui.snapshot.as_ref().unwrap().dropped, 7);
+        assert_eq!(ui.received, Some(now));
+        assert!(ui.worker.is_none() && !ui.worker_invalidated);
+
+        let (tx, rx) = mpsc::channel();
+        ui.worker = Some(rx);
+        ui.paused = true;
+        tx.send(Err("stale error".into())).unwrap();
+        ui.poll(&ctx, base);
+        assert!(ui.error.is_none() && ui.worker.is_none());
+        let (tx, rx) = mpsc::channel();
+        ui.worker = Some(rx);
+        ui.paused = false;
+        tx.send(Ok(snap(11))).unwrap();
+        ui.poll(&ctx, base);
+        assert_eq!(ui.snapshot.as_ref().unwrap().dropped, 11);
     }
 
     #[test]

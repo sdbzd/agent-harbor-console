@@ -195,7 +195,38 @@ pub fn current_for_channel(component: Component, channel: Channel, core_version:
     version.filter(|v| version_key(v).is_some_and(|(lane, _)| lane == channel))
 }
 
+
+#[cfg(all(windows, feature = "console-frame-lab"))]
+fn manual_lab_root() -> Result<Option<PathBuf>, String> {
+    let Some(value) = std::env::var_os("HARBOR_MANUAL_UPDATE_LAB") else { return Ok(None); };
+    let root = std::fs::canonicalize(PathBuf::from(value)).map_err(|e| e.to_string())?;
+    let exe = std::fs::canonicalize(std::env::current_exe().map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let appdata = std::env::var_os("APPDATA").ok_or("Manual update lab requires isolated APPDATA")?;
+    let appdata = std::fs::canonicalize(PathBuf::from(appdata)).map_err(|e| e.to_string())?;
+    if exe != root.join("installed").join("fag-console.exe") || appdata != root.join("appdata") {
+        return Err("Manual update lab requires its own installed executable and APPDATA".into());
+    }
+    Ok(Some(root))
+}
+
+#[cfg(all(windows, feature = "console-frame-lab"))]
+fn manual_lab_file(root: &std::path::Path, name: &str) -> Result<PathBuf, String> {
+    let path = root.join(name);
+    if std::fs::canonicalize(&path).map_err(|e| e.to_string())? != path || !path.is_file() {
+        return Err("Manual update fixture must be a local file under the lab root".into());
+    }
+    Ok(path)
+}
+
 pub fn discover(component: Component) -> Result<Vec<Release>, String> {
+    #[cfg(all(windows, feature = "console-frame-lab"))]
+    if let Some(root) = manual_lab_root()? {
+        if component != Component::Console { return Ok(Vec::new()); }
+        let manifest = manual_lab_file(&root, "releases.json")?;
+        let json = std::fs::read_to_string(manifest).map_err(|e| e.to_string())?;
+        return serde_json::from_str(json.trim_start_matches('\u{feff}').trim()).map_err(|e| e.to_string());
+    }
     let url = format!("https://api.github.com/repos/sdbzd/{}/releases?per_page=30", component.repo());
     let json = powershell(
         "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; (Invoke-WebRequest -UseBasicParsing -Uri $env:HARBOR_UPDATE_URL -Headers @{'User-Agent'='Agent-Harbor-Console';'Accept'='application/vnd.github+json'} -TimeoutSec 25).Content",
@@ -205,6 +236,10 @@ pub fn discover(component: Component) -> Result<Vec<Release>, String> {
 }
 
 pub fn stage(candidate: &Candidate) -> Result<PathBuf, String> {
+    #[cfg(all(windows, feature = "console-frame-lab"))]
+    if let Some(root) = manual_lab_root()? {
+        return stage_at(&root.join("appdata").join("updates"), candidate);
+    }
     let root = super::store::settings::path().with_file_name("updates");
     stage_at(&root, candidate)
 }
@@ -216,10 +251,28 @@ fn stage_at(root: &std::path::Path, candidate: &Candidate) -> Result<PathBuf, St
     let tmp = dir.join(format!("{}.part", candidate.asset.name));
     let target = tmp.to_str().ok_or("Invalid staging path")?;
     let size = candidate.asset.size.to_string();
-    let result = powershell(
-        "$ErrorActionPreference='Stop'; Invoke-WebRequest -UseBasicParsing -Uri $env:HARBOR_UPDATE_URL -OutFile $env:HARBOR_UPDATE_PATH -TimeoutSec 180; if ((Get-Item -LiteralPath $env:HARBOR_UPDATE_PATH).Length -ne [long]$env:HARBOR_UPDATE_SIZE) { throw 'Size mismatch' }; if ((Get-FileHash -Algorithm SHA256 -LiteralPath $env:HARBOR_UPDATE_PATH).Hash.ToLowerInvariant() -ne $env:HARBOR_UPDATE_SHA) { throw 'SHA-256 mismatch' }",
-        &[("HARBOR_UPDATE_URL", &candidate.asset.browser_download_url), ("HARBOR_UPDATE_PATH", target), ("HARBOR_UPDATE_SIZE", &size), ("HARBOR_UPDATE_SHA", &candidate.sha256)]
-    );
+    const VERIFY: &str = "if ((Get-Item -LiteralPath $env:HARBOR_UPDATE_PATH).Length -ne [long]$env:HARBOR_UPDATE_SIZE) { throw 'Size mismatch' }; if ((Get-FileHash -Algorithm SHA256 -LiteralPath $env:HARBOR_UPDATE_PATH).Hash.ToLowerInvariant() -ne $env:HARBOR_UPDATE_SHA) { throw 'SHA-256 mismatch' }";
+    let download = |url: &str| {
+        powershell(
+            &format!("$ErrorActionPreference='Stop'; Invoke-WebRequest -UseBasicParsing -Uri $env:HARBOR_UPDATE_URL -OutFile $env:HARBOR_UPDATE_PATH -TimeoutSec 180; {VERIFY}"),
+            &[("HARBOR_UPDATE_URL", url), ("HARBOR_UPDATE_PATH", target), ("HARBOR_UPDATE_SIZE", &size), ("HARBOR_UPDATE_SHA", &candidate.sha256)]
+        )
+    };
+    #[cfg(all(windows, feature = "console-frame-lab"))]
+    let result = match manual_lab_root()? {
+        Some(root) => {
+            if candidate.component != Component::Console { return Err("Manual lab does not install Core".into()); }
+            let source = manual_lab_file(&root, "candidate.exe")?;
+            let source = source.to_str().ok_or("Invalid manual lab source path")?;
+            powershell(
+                &format!("$ErrorActionPreference='Stop'; Copy-Item -LiteralPath $env:HARBOR_UPDATE_FIXTURE -Destination $env:HARBOR_UPDATE_PATH; {VERIFY}"),
+                &[("HARBOR_UPDATE_FIXTURE", source), ("HARBOR_UPDATE_PATH", target), ("HARBOR_UPDATE_SIZE", &size), ("HARBOR_UPDATE_SHA", &candidate.sha256)]
+            )
+        }
+        None => download(&candidate.asset.browser_download_url),
+    };
+    #[cfg(not(all(windows, feature = "console-frame-lab")))]
+    let result = download(&candidate.asset.browser_download_url);
     if let Err(e) = result { let _ = std::fs::remove_file(&tmp); return Err(e); }
     std::fs::rename(&tmp, &file).map_err(|e| e.to_string())?;
     Ok(file)

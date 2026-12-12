@@ -1,0 +1,40 @@
+name: Windows root-frame probe binary
+on:
+  pull_request:
+    paths:
+      - 'examples/root_frame_receipt.rs'
+      - '.github/workflows/root-frame-probe.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build-probe:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - run: rustup update stable
+      - name: Build exact-commit probe and test atomic receipt
+        shell: pwsh
+        run: |
+          $env:HARBOR_PROBE_BUILD = (git rev-parse HEAD)
+          cargo +stable test --locked --example root_frame_receipt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable build --locked --example root_frame_receipt
+      - name: Stage binary and verification manifest
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path probe-out | Out-Null
+          Copy-Item target/debug/examples/root_frame_receipt.exe probe-out/
+          $digest = (Get-FileHash probe-out/root_frame_receipt.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$digest  root_frame_receipt.exe" | Set-Content -Encoding ascii probe-out/SHA256SUMS.txt
+          (git rev-parse HEAD) | Set-Content -Encoding ascii probe-out/BUILD_COMMIT.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-root-frame-probe
+          path: probe-out/
+          if-no-files-found: error
+          retention-days: 7

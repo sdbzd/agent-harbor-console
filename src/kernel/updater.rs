@@ -659,7 +659,7 @@ mod restart_tests {
             let tag = format!("v0.1.0-test.{i}");
             let row = Release { tag_name: tag.clone(), published_at: None, target_commitish: "test".into(), prerelease: true, draft: false, assets: Vec::new(), body: None };
             let asset = Asset { name: "fag-console.exe".into(), size: len, browser_download_url: url, digest: Some(format!("sha256:{digest}")) };
-            let result = stage_at(&root, &Candidate { component: Component::Console, release: row, asset, sha256: digest });
+            let result = stage_at(&root, &Candidate { component: Component::Console, release: row, asset, sha256: digest }, None);
             let dir = root.join("agent-harbor-console").join(tag);
             assert!(!dir.join("fag-console.exe.part").exists());
             if let Some(expected) = expected {

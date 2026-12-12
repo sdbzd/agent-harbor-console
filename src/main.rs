@@ -788,6 +788,11 @@ impl App {
 }
 
 impl eframe::App for App {
+    #[cfg(all(windows, feature = "console-frame-lab"))]
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(receipt) = self.frame_receipt.as_mut() { receipt.poll_render_result(ctx); }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         playground_page::tick(&ctx, &mut self.pui);

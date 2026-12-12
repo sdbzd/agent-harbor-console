@@ -65,6 +65,8 @@ jobs:
           $env:HARBOR_PROBE_BUILD = (git rev-parse HEAD)
           cargo +stable test --locked --features console-frame-lab --bin fag-console frame_lab::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable test --locked --features console-frame-lab --bin fag-console manual_fixture_verifies_bytes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo +stable build --locked --features console-frame-lab --bin fag-console
       - name: Stage exact Console binary and verification manifest
         shell: pwsh

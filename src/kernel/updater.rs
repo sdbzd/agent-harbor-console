@@ -238,13 +238,15 @@ pub fn discover(component: Component) -> Result<Vec<Release>, String> {
 pub fn stage(candidate: &Candidate) -> Result<PathBuf, String> {
     #[cfg(all(windows, feature = "console-frame-lab"))]
     if let Some(root) = manual_lab_root()? {
-        return stage_at(&root.join("appdata").join("updates"), candidate);
+        if candidate.component != Component::Console { return Err("Manual lab does not install Core".into()); }
+        let source = manual_lab_file(&root, "candidate.exe")?;
+        return stage_at(&root.join("appdata").join("updates"), candidate, Some(&source));
     }
     let root = super::store::settings::path().with_file_name("updates");
-    stage_at(&root, candidate)
+    stage_at(&root, candidate, None)
 }
 
-fn stage_at(root: &std::path::Path, candidate: &Candidate) -> Result<PathBuf, String> {
+fn stage_at(root: &std::path::Path, candidate: &Candidate, fixture: Option<&std::path::Path>) -> Result<PathBuf, String> {
     let dir = root.join(candidate.component.repo()).join(&candidate.release.tag_name);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let file = dir.join(&candidate.asset.name);
@@ -252,27 +254,22 @@ fn stage_at(root: &std::path::Path, candidate: &Candidate) -> Result<PathBuf, St
     let target = tmp.to_str().ok_or("Invalid staging path")?;
     let size = candidate.asset.size.to_string();
     const VERIFY: &str = "if ((Get-Item -LiteralPath $env:HARBOR_UPDATE_PATH).Length -ne [long]$env:HARBOR_UPDATE_SIZE) { throw 'Size mismatch' }; if ((Get-FileHash -Algorithm SHA256 -LiteralPath $env:HARBOR_UPDATE_PATH).Hash.ToLowerInvariant() -ne $env:HARBOR_UPDATE_SHA) { throw 'SHA-256 mismatch' }";
-    let download = |url: &str| {
-        powershell(
-            &format!("$ErrorActionPreference='Stop'; Invoke-WebRequest -UseBasicParsing -Uri $env:HARBOR_UPDATE_URL -OutFile $env:HARBOR_UPDATE_PATH -TimeoutSec 180; {VERIFY}"),
-            &[("HARBOR_UPDATE_URL", url), ("HARBOR_UPDATE_PATH", target), ("HARBOR_UPDATE_SIZE", &size), ("HARBOR_UPDATE_SHA", &candidate.sha256)]
-        )
-    };
-    #[cfg(all(windows, feature = "console-frame-lab"))]
-    let result = match manual_lab_root()? {
-        Some(root) => {
-            if candidate.component != Component::Console { return Err("Manual lab does not install Core".into()); }
-            let source = manual_lab_file(&root, "candidate.exe")?;
+    let result = match fixture {
+        #[cfg(all(windows, feature = "console-frame-lab"))]
+        Some(source) => {
             let source = source.to_str().ok_or("Invalid manual lab source path")?;
             powershell(
                 &format!("$ErrorActionPreference='Stop'; Copy-Item -LiteralPath $env:HARBOR_UPDATE_FIXTURE -Destination $env:HARBOR_UPDATE_PATH; {VERIFY}"),
                 &[("HARBOR_UPDATE_FIXTURE", source), ("HARBOR_UPDATE_PATH", target), ("HARBOR_UPDATE_SIZE", &size), ("HARBOR_UPDATE_SHA", &candidate.sha256)]
             )
         }
-        None => download(&candidate.asset.browser_download_url),
+        #[cfg(not(all(windows, feature = "console-frame-lab")))]
+        Some(_) => return Err("Local fixture not enabled".into()),
+        None => powershell(
+            &format!("$ErrorActionPreference='Stop'; Invoke-WebRequest -UseBasicParsing -Uri $env:HARBOR_UPDATE_URL -OutFile $env:HARBOR_UPDATE_PATH -TimeoutSec 180; {VERIFY}"),
+            &[("HARBOR_UPDATE_URL", &candidate.asset.browser_download_url), ("HARBOR_UPDATE_PATH", target), ("HARBOR_UPDATE_SIZE", &size), ("HARBOR_UPDATE_SHA", &candidate.sha256)]
+        ),
     };
-    #[cfg(not(all(windows, feature = "console-frame-lab")))]
-    let result = download(&candidate.asset.browser_download_url);
     if let Err(e) = result { let _ = std::fs::remove_file(&tmp); return Err(e); }
     std::fs::rename(&tmp, &file).map_err(|e| e.to_string())?;
     Ok(file)
@@ -286,6 +283,48 @@ mod tests {
             assets: vec![Asset { name: "fag-console.exe".into(), size: 10, digest: Some(format!("sha256:{}", "a".repeat(64))),
                 browser_download_url: format!("https://github.com/sdbzd/agent-harbor-console/releases/download/{tag}/fag-console.exe") }] }
     }
+    #[cfg(all(windows, feature = "console-frame-lab"))]
+    #[test]
+    fn manual_fixture_verifies_bytes_and_keeps_previous_good_stage() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("harbor-manual-stage-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let source = root.join("candidate.exe");
+        std::fs::write(&source, b"abc").unwrap();
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let tag = "v99.0.0-test.1";
+        let mut row = release(tag, true, "2026-01-01");
+        row.assets[0].size = 3;
+        row.assets[0].digest = Some(format!("sha256:{digest}"));
+        let candidate = select_newer(Component::Console, &[row], Channel::Test, None).unwrap();
+        let stage = root.join("stage");
+        let final_path = stage.join(Component::Console.repo()).join(tag).join("fag-console.exe");
+        let part = final_path.with_file_name("fag-console.exe.part");
+        for incorrect_size in [false, true] {
+            let mut bad = candidate.clone();
+            if incorrect_size { bad.asset.size = 4; } else { bad.sha256 = "0".repeat(64); }
+            let error = stage_at(&stage, &bad, Some(&source)).unwrap_err();
+            assert!(error.contains(if incorrect_size { "Size mismatch" } else { "SHA-256 mismatch" }), "{error}");
+            assert!(!final_path.exists() && !part.exists());
+        }
+        assert_eq!(stage_at(&stage, &candidate, Some(&source)).unwrap(), final_path);
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"abc");
+        std::fs::write(&source, b"bad").unwrap();
+        assert!(stage_at(&stage, &candidate, Some(&source)).unwrap_err().contains("SHA-256 mismatch"));
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"abc");
+        assert!(!part.exists());
+        std::fs::remove_file(&final_path).unwrap();
+        std::fs::remove_file(&source).unwrap();
+        let mut dir = final_path.parent();
+        while let Some(path) = dir {
+            if !path.starts_with(&root) { break; }
+            std::fs::remove_dir(path).unwrap();
+            if path == root { break; }
+            dir = path.parent();
+        }
+    }
+
     #[test]
     fn channels_are_disjoint_and_keep_legacy_rc() {
         let rows = vec![

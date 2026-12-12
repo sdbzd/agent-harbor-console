@@ -7,6 +7,7 @@ on:
       - 'tests/windows_frame_rollback_lab.ps1'
       - 'src/main.rs'
       - 'src/frame_lab.rs'
+      - 'src/kernel/updater.rs'
       - 'Cargo.toml'
   workflow_dispatch:
 permissions:

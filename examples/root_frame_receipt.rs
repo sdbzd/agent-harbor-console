@@ -14,10 +14,20 @@ struct Probe {
     requested: bool,
     receipt: Arc<AtomicBool>,
     token: UserData,
+    proof: Option<(String, String)>,
+    proven_at: Option<Instant>,
 }
 
 impl eframe::App for Probe {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if let Some(at) = self.proven_at {
+            if at.elapsed() >= Duration::from_secs(2) {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(60));
+            }
+            return;
+        }
         let painted = ctx.input(|input| {
             input.events.iter().any(|event| {
                 let Event::Screenshot { viewport_id, user_data, image } = event else {
@@ -35,8 +45,18 @@ impl eframe::App for Probe {
             })
         });
         if painted {
+            if let Some((path, nonce)) = &self.proof {
+                if let Err(err) = emit_proof(Path::new(path), nonce, option_env!("HARBOR_PROBE_BUILD").unwrap_or("")) {
+                    eprintln!("could not publish frame receipt: {err}");
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    return;
+                }
+                self.proven_at = Some(Instant::now());
+                ctx.request_repaint_after(Duration::from_millis(60));
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
             self.receipt.store(true, Ordering::Release);
-            ctx.send_viewport_cmd(ViewportCommand::Close);
         } else if self.started.elapsed() > Duration::from_secs(10) {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         } else {
@@ -100,6 +120,15 @@ fn receipt_never_overwrites_or_publishes_invalid_identity() {
 fn main() {
     let delay_ms = std::env::args().nth(1).and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0).min(5_000);
+    let args = std::env::args().skip(2).collect::<Vec<_>>();
+    let proof = match args.as_slice() {
+        [] => None,
+        [path, nonce] => Some((path.clone(), nonce.clone())),
+        _ => {
+            eprintln!("expected receipt path and nonce");
+            std::process::exit(3);
+        }
+    };
     let receipt = Arc::new(AtomicBool::new(false));
     let sink = receipt.clone();
     let opts = eframe::NativeOptions {
@@ -111,7 +140,7 @@ fn main() {
         Ok(Box::new(Probe {
             started: Instant::now(), delay: Duration::from_millis(delay_ms),
             requested: false, receipt: sink,
-            token: UserData::new("root-paint-probe-v1"),
+            token: UserData::new("root-paint-probe-v1"), proof, proven_at: None,
         }))
     }));
     if let Err(err) = outcome {
@@ -121,17 +150,6 @@ fn main() {
     if !receipt.load(Ordering::Acquire) {
         eprintln!("no matching root viewport swatch readback");
         std::process::exit(1);
-    }
-    let proof = std::env::args().skip(2).collect::<Vec<_>>();
-    if !proof.is_empty() {
-        let result = match proof.as_slice() {
-            [path, nonce] => emit_proof(Path::new(path), nonce, option_env!("HARBOR_PROBE_BUILD").unwrap_or("")),
-            _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "expected receipt path and nonce")),
-        };
-        if let Err(err) = result {
-            eprintln!("could not publish frame receipt: {err}");
-            std::process::exit(3);
-        }
     }
     println!("verified root viewport frame, matching token and intended pixels");
 }

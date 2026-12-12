@@ -47,6 +47,8 @@ $newGate=@'
   }
   Add-Content -LiteralPath $log -Value 'Update installed; root-frame receipt matched' -ErrorAction SilentlyContinue
 '@
+# Match literal sections against the LF-normalized Rust source.
+$oldLaunch,$newLaunch,$oldGate,$newGate=@($oldLaunch,$newLaunch,$oldGate,$newGate | ForEach-Object {$_.Replace([string][char]13,'')})
 if(!$stock.Contains($oldLaunch) -or !$stock.Contains($oldGate)){throw 'Pinned updater structure changed'}
 $lab=$stock.Replace($oldLaunch,$newLaunch).Replace($oldGate,$newGate)
 $root=Join-Path $env:LOCALAPPDATA ('Temp\harbor-rollback-lab-'+[guid]::NewGuid().ToString('N'))

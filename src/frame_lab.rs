@@ -1,5 +1,5 @@
 //! GUI receipt for the isolated Console lab only. Never enabled by default.
-use egui::{Color32, Context, Event, Id, LayerId, Order, UserData, ViewportCommand, ViewportId};
+use egui::{Color32, Context, Event, UserData, ViewportCommand, ViewportId};
 use std::{fs, io::Write, path::{Path, PathBuf}, time::{Duration, Instant}};
 
 const INK: Color32 = Color32::from_rgb(24, 181, 91);
@@ -42,6 +42,8 @@ pub struct Receipt {
     path: PathBuf,
     token: UserData,
     requested: Option<Instant>,
+    last_request: Option<Instant>,
+    matching_events: usize,
     done: bool,
 }
 
@@ -57,37 +59,46 @@ impl Receipt {
             return None;
         }
         Some(Self { token: UserData::new(nonce.clone()), nonce, path: root.join("frame.ready"),
-            requested: None, done: false })
+            requested: None, last_request: None, matching_events: 0, done: false })
+    }
+
+    pub fn poll_render_result(&mut self, ctx: &Context) {
+        if self.done || ctx.viewport_id() != ViewportId::ROOT { return; }
+        let Some(started) = self.requested else { return; };
+        let mut matched = self.matching_events;
+        let painted = ctx.input(|input| input.events.iter().any(|event| {
+            let Event::Screenshot { viewport_id, user_data, image } = event else { return false; };
+            if *viewport_id != ViewportId::ROOT || *user_data != self.token { return false; }
+            matched += 1;
+            recognizes_frame(image.size, &image.pixels)
+        }));
+        self.matching_events = matched;
+        if painted {
+            if let Err(err) = write_receipt(&self.path, &self.nonce, BUILD) {
+                eprintln!("could not publish isolated Console frame receipt: {err}");
+            }
+            self.done = true;
+        } else if started.elapsed() >= Duration::from_secs(5) {
+            eprintln!("isolated Console frame receipt timed out; matching callbacks={matched}");
+            self.done = true;
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
     }
 
     pub fn completed_console_ui(&mut self, ctx: &Context) {
-        if self.done || ctx.viewport_id() != ViewportId::ROOT {
-            return;
-        }
-        if let Some(started) = self.requested {
-            let painted = ctx.input(|input| input.events.iter().any(|event| {
-                let Event::Screenshot { viewport_id, user_data, image } = event else { return false; };
-                *viewport_id == ViewportId::ROOT && *user_data == self.token
-                    && recognizes_frame(image.size, &image.pixels)
-            }));
-            if painted {
-                if let Err(err) = write_receipt(&self.path, &self.nonce, BUILD) {
-                    eprintln!("could not publish isolated Console frame receipt: {err}");
-                }
-                self.done = true;
-            } else if started.elapsed() < Duration::from_secs(5) {
-                ctx.request_repaint_after(Duration::from_millis(60));
-            } else {
-                self.done = true;
-            }
-            return;
-        }
+        if self.done || ctx.viewport_id() != ViewportId::ROOT { return; }
         let corner = ctx.content_rect().left_top() + egui::vec2(12.0, 12.0);
         let square = egui::Rect::from_min_size(corner, egui::vec2(12.0, 12.0));
-        ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("harbor-frame-lab")))
-            .rect_filled(square, 0.0, INK);
-        self.requested = Some(Instant::now());
-        ctx.send_viewport_cmd(ViewportCommand::Screenshot(self.token.clone()));
+        // Paint in the highest layer on every intervening pass: egui may discard
+        // the first layout pass, and a separate Tooltip layer can sort underneath panels.
+        ctx.debug_painter().rect_filled(square, 0.0, INK);
+        let now = Instant::now();
+        self.requested.get_or_insert(now);
+        if self.last_request.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(350)) {
+            self.last_request = Some(now);
+            ctx.send_viewport_cmd(ViewportCommand::Screenshot(self.token.clone()));
+        }
         ctx.request_repaint_after(Duration::from_millis(60));
     }
 }

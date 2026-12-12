@@ -2,6 +2,8 @@
 
 mod kernel;
 mod ui;
+#[cfg(all(windows, feature = "console-frame-lab"))]
+mod frame_lab;
 
 // 内核层（纯逻辑，零 egui）。用 `pub use` 把旧路径原样保留，
 // 让 UI 文件在 Phase 1 一行都不用改：
@@ -118,6 +120,8 @@ impl Page {
 }
 
 struct App {
+    #[cfg(all(windows, feature = "console-frame-lab"))]
+    frame_receipt: Option<frame_lab::Receipt>,
     repaint: kernel::repaint::Repaint,
     page: Page,
     titled: Option<Page>,
@@ -318,6 +322,8 @@ impl App {
 
 
         Self {
+            #[cfg(all(windows, feature = "console-frame-lab"))]
+            frame_receipt: frame_lab::Receipt::from_env(),
             repaint: repaint.clone(),
             page: start_page,
             titled: None,
@@ -1451,6 +1457,8 @@ impl eframe::App for App {
             ui.add_space(18.0);
             ui.label(i18n::t("尚未取得网关运行数据"));
             if widgets::outline_button(ui, i18n::t("进入设置")).clicked() { self.page = Page::Settings; }
+            #[cfg(all(windows, feature = "console-frame-lab"))]
+            if let Some(receipt) = self.frame_receipt.as_mut() { receipt.completed_console_ui(&ctx); }
             return;
         }
         // Share the immutable snapshot for a frame instead of deep-copying all keys.
@@ -1951,6 +1959,8 @@ impl eframe::App for App {
         }
 
         // 操作提示统一显示在状态栏（见上），不再弹浮动 toast。
+        #[cfg(all(windows, feature = "console-frame-lab"))]
+        if let Some(receipt) = self.frame_receipt.as_mut() { receipt.completed_console_ui(&ctx); }
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {

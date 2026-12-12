@@ -17,7 +17,13 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - run: rustup update stable
-      - run: cargo +stable build --locked --example root_frame_receipt
+      - name: Build exact-commit probe and test atomic receipt
+        shell: pwsh
+        run: |
+          $env:HARBOR_PROBE_BUILD = (git rev-parse HEAD)
+          cargo +stable test --locked --example root_frame_receipt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable build --locked --example root_frame_receipt
       - name: Stage binary and verification manifest
         shell: pwsh
         run: |

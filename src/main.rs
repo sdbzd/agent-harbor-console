@@ -2,6 +2,12 @@
 
 mod kernel;
 mod ui;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod ready_marker;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod update_paint;
 
 // 内核层（纯逻辑，零 egui）。用 `pub use` 把旧路径原样保留，
 // 让 UI 文件在 Phase 1 一行都不用改：
@@ -118,6 +124,8 @@ impl Page {
 }
 
 struct App {
+    #[cfg(windows)]
+    update_paint: Option<update_paint::PaintReceipt>,
     repaint: kernel::repaint::Repaint,
     page: Page,
     titled: Option<Page>,
@@ -318,6 +326,8 @@ impl App {
 
 
         Self {
+            #[cfg(windows)]
+            update_paint: update_paint::PaintReceipt::from_env(),
             repaint: repaint.clone(),
             page: start_page,
             titled: None,
@@ -782,6 +792,10 @@ impl App {
 }
 
 impl eframe::App for App {
+    #[cfg(windows)]
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(receipt) = &mut self.update_paint { receipt.process_render_event(ctx); }
+    }
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         playground_page::tick(&ctx, &mut self.pui);
@@ -1451,6 +1465,8 @@ impl eframe::App for App {
             ui.add_space(18.0);
             ui.label(i18n::t("尚未取得网关运行数据"));
             if widgets::outline_button(ui, i18n::t("进入设置")).clicked() { self.page = Page::Settings; }
+            #[cfg(windows)]
+            if let Some(receipt) = &mut self.update_paint { receipt.finished_root_ui(&ctx); }
             return;
         }
         // Share the immutable snapshot for a frame instead of deep-copying all keys.
@@ -1949,6 +1965,9 @@ impl eframe::App for App {
             self.radar.data.force(&self.base_url, gateway::fetch_radar);
             ctx.request_repaint();
         }
+
+        #[cfg(windows)]
+        if let Some(receipt) = &mut self.update_paint { receipt.finished_root_ui(&ctx); }
 
         // 操作提示统一显示在状态栏（见上），不再弹浮动 toast。
     }

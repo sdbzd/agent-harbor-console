@@ -348,6 +348,8 @@ $child=$null
 $replaced=$false
 $closed=$false
 $previousSha=$null
+$receiptDir=$null
+$receipt=$null
 function Console-Sha([string]$path) {
   (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
@@ -374,14 +376,60 @@ try {
   [IO.File]::Replace($incoming,$target,$backup)
   $replaced=$true
   if((Console-Sha $target) -ne $env:AH_SHA){throw 'Installed checksum mismatch'}
-  $child=Restart-Console
-  if($child.WaitForExit(5000)){throw 'Updated Console exited during startup'}
-  Add-Content -LiteralPath $log -Value 'Update installed; startup process alive' -ErrorAction SilentlyContinue
+  # Never inherit a receipt nonce from the original app or send it to a rollback.
+  $nonce=[Guid]::NewGuid().ToString('N')
+  $freshDir=[IO.Path]::Combine($env:AH_READY_PARENT,('.fag-console-ready-'+$nonce))
+  if([IO.Directory]::Exists($freshDir) -or [IO.File]::Exists($freshDir)){throw 'Startup receipt path already exists'}
+  [IO.Directory]::CreateDirectory($freshDir) | Out-Null
+  $receiptDir=$freshDir
+  $receipt=[IO.Path]::Combine($receiptDir,'frame.ready')
+  $timer=[Diagnostics.Stopwatch]::StartNew()
+  $env:HARBOR_CONSOLE_UPDATE_NONCE=$nonce
+  try { $child=Restart-Console } finally {
+    Remove-Item Env:HARBOR_CONSOLE_UPDATE_NONCE -ErrorAction SilentlyContinue
+  }
+  $expected=('harbor-console-ready-v1 '+$nonce+' '+$child.Id+' '+$env:AH_EXPECTED_TAG+[char]10)
+  $waitMs=[int]$env:AH_FRAME_WAIT_MS
+  while($true){
+    if($child.HasExited){throw 'Updated Console exited before first frame'}
+    if($timer.ElapsedMilliseconds -ge $waitMs){throw 'Updated Console first frame timed out'}
+    $nRead=0
+    $packet=[byte[]]::new(181)
+    $stream=$null
+    try {
+      $stream=[IO.File]::Open($receipt,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+      while($nRead -lt $packet.Length){
+        $n=$stream.Read($packet,$nRead,($packet.Length-$nRead))
+        if($n -eq 0){break}
+        $nRead += $n
+      }
+    } catch [IO.IOException] {
+      $nRead=0
+    } finally {
+      if($stream){$stream.Dispose()}
+    }
+    if($timer.ElapsedMilliseconds -ge $waitMs){throw 'Updated Console first frame timed out'}
+    if($nRead -gt 0){
+      $actual=[Text.Encoding]::ASCII.GetString($packet,0,$nRead)
+      if([string]::Equals($actual,$expected,[StringComparison]::Ordinal)){
+        if($child.WaitForExit(250)){throw 'Updated Console exited after first frame'}
+        break
+      }
+      if($nRead -gt 180 -or -not $expected.StartsWith($actual,[StringComparison]::Ordinal)){
+        throw 'Updated Console first-frame identity mismatch'
+      }
+    }
+    Start-Sleep -Milliseconds 40
+  }
+  Add-Content -LiteralPath $log -Value 'Update installed; first frame verified' -ErrorAction SilentlyContinue
 } catch {
   $msg=$_.Exception.Message
   if($replaced -and (Test-Path -LiteralPath $backup)){
     try {
-      if($child -and -not $child.HasExited){$child.Kill();$child.WaitForExit()}
+      if($child -and -not $child.HasExited){
+        $child.Kill()
+        if(-not $child.WaitForExit(3000)){throw 'Updated Console did not stop for rollback'}
+      }
       if((Console-Sha $backup) -ne $previousSha){throw 'Backup checksum mismatch'}
       # Reuse our same-directory temporary path as the real destination backup;
       # Windows PowerShell can coerce the optional null path into an empty string.
@@ -400,14 +448,21 @@ try {
   }
   Add-Content -LiteralPath $log -Value $msg -ErrorAction SilentlyContinue
   exit 1
+} finally {
+  if($receiptDir){
+    try { [IO.File]::Delete($receipt) } catch {}
+    try { [IO.Directory]::Delete($receiptDir,$false) } catch {}
+  }
 }
 "#;
 
 #[cfg(windows)]
 fn installer_command(
     target: &std::path::Path, staged: &std::path::Path, digest: &str,
-    pid: u32, started: i64, cwd: &std::path::Path, line: &str,
+    pid: u32, started: i64, cwd: &std::path::Path, line: &str, tag: &str,
 ) -> Result<Command, String> {
+    if !crate::ready_marker::tag_ok(tag) { return Err("Cannot confirm expected Console build tag".into()); }
+    let parent = target.parent().filter(|p| p.is_absolute()).ok_or("Missing Console installation directory")?;
     let mut command = windows_powershell(CONSOLE_INSTALL_SCRIPT)?;
     command.env("AH_TARGET", target)
         .env("AH_SOURCE", staged)
@@ -415,7 +470,11 @@ fn installer_command(
         .env("AH_PID", pid.to_string())
         .env("AH_STARTED", started.to_string())
         .env("AH_CWD", cwd)
-        .env("AH_ARG_LINE", line);
+        .env("AH_ARG_LINE", line)
+        .env("AH_READY_PARENT", parent)
+        .env("AH_EXPECTED_TAG", tag)
+        .env("AH_FRAME_WAIT_MS", "12000")
+        .env_remove("HARBOR_CONSOLE_UPDATE_NONCE");
     Ok(command)
 }
 
@@ -438,7 +497,7 @@ pub fn install_console(candidate: &Candidate, staged: &std::path::Path) -> Resul
         &[("AH_LOOKUP_PID", &pid.to_string())],
     )?.trim().parse::<i64>().map_err(|_| "Cannot confirm Console process identity".to_string())?;
     if started <= 0 { return Err("Cannot confirm Console process identity".into()); }
-    installer_command(&exe, staged, &candidate.sha256, pid, started, &cwd, &line)?
+    installer_command(&exe, staged, &candidate.sha256, pid, started, &cwd, &line, &candidate.release.tag_name)?
         .spawn().map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -596,8 +655,18 @@ mod restart_tests {
         // a trailing slash: if it splits into extra args, test startup fails.
         assert!(std::env::args().any(|a| a == "测试 path with spaces\\"));
         assert_eq!(std::env::current_dir().unwrap().canonicalize().unwrap(), root.join("launch cwd").canonicalize().unwrap());
+        if variant == "old" {
+            assert!(std::env::var_os("HARBOR_CONSOLE_UPDATE_NONCE").is_none());
+        }
         std::fs::write(root.join(variant), variant).unwrap();
-        if variant == "new" && mode == "success" {
+        if variant == "new" && mode != "early_exit" {
+            let nonce = std::env::var("HARBOR_CONSOLE_UPDATE_NONCE").unwrap();
+            if mode == "late" { std::thread::sleep(std::time::Duration::from_secs(4)); }
+            if mode != "missing" {
+                let tag = if mode == "wrong" { "v0.1.0-rc.2" } else { "v0.1.0-rc.3" };
+                crate::ready_marker::write_after_render(&std::env::current_exe().unwrap(),
+                    &nonce, std::process::id(), tag).unwrap();
+            }
             // Stay alive past the installer's startup check. End as soon as the
             // parent has consumed the observable results to keep CI lean.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
@@ -614,8 +683,8 @@ mod restart_tests {
         let root = std::env::temp_dir().join(format!("harbor-installer-test-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         fs::create_dir(&root).unwrap();
         let test_exe = std::env::current_exe().unwrap();
-        for mode in ["success", "early_exit", "checksum", "pid_reuse"] {
-            let dir = root.join(mode);
+        for mode in ["success", "early_exit", "checksum", "pid_reuse", "wrong", "missing", "late"] {
+            let dir = root.join(format!("{mode} 测试 path"));
             fs::create_dir(&dir).unwrap();
             let cwd = dir.join("launch cwd");
             fs::create_dir(&cwd).unwrap();
@@ -638,7 +707,8 @@ mod restart_tests {
             assert!(exited.wait().unwrap().success());
             let line = windows_command_line(["--ignored", "--exact", "kernel::updater::restart_tests::installer_child_fixture", "--skip", "测试 path with spaces\\"]);
             if mode == "pid_reuse" { pid = std::process::id(); } // live process, deliberately different creation time
-            let status = installer_command(&target, &staged, &digest, pid, 0, &cwd, &line).unwrap()
+            let status = installer_command(&target, &staged, &digest, pid, 0, &cwd, &line, "v0.1.0-rc.3").unwrap()
+                .env("AH_FRAME_WAIT_MS", if matches!(mode, "missing" | "late") { "2500" } else { "12000" })
                 .env("AH_TEST_ROOT", &dir).env("AH_TEST_MODE", mode).status().unwrap();
             // The fixture failure must carry the updater's actual reason, not
             // just a missing marker.
@@ -646,6 +716,14 @@ mod restart_tests {
             let log: Vec<_> = log.into_iter().filter(|&b| b != 0).collect();
             let log = String::from_utf8_lossy(&log);
             assert_eq!(status.success(), mode == "success", "{mode}: {log}");
+            match mode {
+                "success" => assert!(log.contains("first frame verified"), "{log}"),
+                "wrong" => assert!(log.contains("first-frame identity mismatch") && log.contains("previous executable restored"), "{log}"),
+                "missing" | "late" => assert!(log.contains("first frame timed out") && log.contains("previous executable restored"), "{log}"),
+                "early_exit" => assert!(log.contains("exited before first frame") && log.contains("previous executable restored"), "{log}"),
+                _ => {}
+            }
+            assert!(fs::read_dir(&dir).unwrap().all(|x| !x.unwrap().file_name().to_string_lossy().starts_with(".fag-console-ready-")));
             let marker = dir.join(if mode == "success" { "new" } else { "old" });
             let deadline = Instant::now() + Duration::from_secs(10);
             if mode == "pid_reuse" {

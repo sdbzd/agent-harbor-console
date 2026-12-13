@@ -391,6 +391,23 @@ mod tests {
         assert_eq!(pick(Channel::Stable), "v1.10.0");
     }
     #[test]
+    fn skipped_bad_test_asset_never_crosses_channel_or_offers_installed_test() {
+        let mut invalid = release("v0.1.0-test.11", true, "2026-12-13");
+        invalid.assets[0].digest = None;
+        let older = release("v0.1.0-test.10", true, "2026-12-12");
+        let mut public_rc = release("v0.1.0-rc.2", true, "2026-12-02");
+        public_rc.assets[0].digest = Some("sha256:a6ddc879a400f0258dd3ec7e1cd0074c1f9df8e496af6a39b8d2903845e6aa87".into());
+        let rows = [invalid, public_rc, older];
+        let current = Some("v0.1.0-test.9");
+        let selected = select_newer(Component::Console, &rows, Channel::Test, current).unwrap();
+        assert_eq!(selected.release.tag_name, "v0.1.0-test.10");
+        for installed in ["v0.1.0-test.10", "v0.1.0-test.11", "v0.1.0-test.12"] {
+            assert!(select_newer(Component::Console, &rows, Channel::Test, Some(installed)).is_none());
+        }
+        let preview = select_newer(Component::Console, &rows, Channel::Preview, current).unwrap();
+        assert_eq!(preview.release.tag_name, "v0.1.0-rc.2");
+    }
+    #[test]
     fn rejects_unverified_or_untrusted_assets() {
         let mut r = release("v1", false, "2026-01-01");
         r.assets[0].digest = None;

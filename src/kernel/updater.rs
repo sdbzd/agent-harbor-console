@@ -219,6 +219,18 @@ fn manual_lab_file(root: &std::path::Path, name: &str) -> Result<PathBuf, String
     Ok(path)
 }
 
+#[cfg(all(windows, feature = "console-frame-lab"))]
+fn fixture_frame_commit(record: &str, verified_sha256: &str) -> Result<String, String> {
+    fn hex(value: &str, len: usize) -> bool {
+        value.len() == len && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+    let mut fields = record.split_ascii_whitespace();
+    match (fields.next(), fields.next(), fields.next()) {
+        (Some(sha), Some(commit), None) if sha == verified_sha256 && hex(sha,64) && hex(commit,40) => Ok(commit.into()),
+        _ => Err("Manual update fixture must bind the staged SHA-256 to its embedded build".into()),
+    }
+}
+
 pub fn discover(component: Component) -> Result<Vec<Release>, String> {
     #[cfg(all(windows, feature = "console-frame-lab"))]
     if let Some(root) = manual_lab_root()? {
@@ -282,6 +294,18 @@ mod tests {
         Release { tag_name: tag.into(), published_at: Some(date.into()), target_commitish: "main".into(), prerelease: pre, draft: false, body: None,
             assets: vec![Asset { name: "fag-console.exe".into(), size: 10, digest: Some(format!("sha256:{}", "a".repeat(64))),
                 browser_download_url: format!("https://github.com/sdbzd/agent-harbor-console/releases/download/{tag}/fag-console.exe") }] }
+    }
+    #[cfg(all(windows, feature = "console-frame-lab"))]
+    #[test]
+    fn fixture_frame_commit_requires_exact_canonical_identity() {
+        let sha = "a".repeat(64);
+        let build = "b".repeat(40);
+        assert_eq!(fixture_frame_commit(&format!("{sha} {build}\r\n"), &sha).unwrap(), build);
+        for record in [format!("{sha} {build} extra"), format!("{sha} main"),
+            format!("{sha} {}", build.to_uppercase()), format!("{} {build}", "c".repeat(64)),
+            String::new()] {
+            assert!(fixture_frame_commit(&record, &sha).is_err(), "{record:?}");
+        }
     }
     #[cfg(all(windows, feature = "console-frame-lab"))]
     #[test]
@@ -456,6 +480,8 @@ $log=$target+'.update.log'
 $child=$null
 $replaced=$false
 $closed=$false
+$receiptDir=$null
+$requireFrame=-not [string]::IsNullOrEmpty($env:AH_FRAME_CASE)
 $previousSha=$null
 function Console-Sha([string]$path) {
   (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -483,9 +509,36 @@ try {
   [IO.File]::Replace($incoming,$target,$backup)
   $replaced=$true
   if((Console-Sha $target) -ne $env:AH_SHA){throw 'Installed checksum mismatch'}
-  $child=Restart-Console
-  if($child.WaitForExit(5000)){throw 'Updated Console exited during startup'}
-  Add-Content -LiteralPath $log -Value 'Update installed; startup process alive' -ErrorAction SilentlyContinue
+  if($requireFrame) {
+    $nonce=[Guid]::NewGuid().ToString('N')
+    $receiptDir=Join-Path $env:AH_FRAME_CASE ('first-frame-'+$nonce)
+    New-Item -Path $receiptDir -ItemType Directory -ErrorAction Stop | Out-Null
+    $env:HARBOR_FRAME_LAB_ROOT=$receiptDir
+    $env:HARBOR_FRAME_LAB_NONCE=$nonce
+    try { $child=Restart-Console } finally {
+      Remove-Item Env:HARBOR_FRAME_LAB_ROOT,Env:HARBOR_FRAME_LAB_NONCE -ErrorAction SilentlyContinue
+    }
+    $receipt=Join-Path $receiptDir 'frame.ready'
+    $expected="harbor-frame-v1 $nonce $($child.Id) $env:AH_FRAME_COMMIT"
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    while($true) {
+      if($child.HasExited){throw 'Updated Console exited before first frame'}
+      if($timer.ElapsedMilliseconds -ge 12000){throw 'Updated Console first frame timed out'}
+      if(Test-Path -LiteralPath $receipt -PathType Leaf) {
+        $actual=[IO.File]::ReadAllText($receipt).TrimEnd([char[]]@(13,10))
+        if($timer.ElapsedMilliseconds -ge 12000){throw 'Updated Console first frame timed out'}
+        if($actual -cne $expected){throw 'Updated Console first-frame identity mismatch'}
+        if($child.WaitForExit(250)){throw 'Updated Console exited after first frame'}
+        break
+      }
+      Start-Sleep -Milliseconds 60
+    }
+    Add-Content -LiteralPath $log -Value 'Update installed; verified isolated first frame' -ErrorAction SilentlyContinue
+  } else {
+    $child=Restart-Console
+    if($child.WaitForExit(5000)){throw 'Updated Console exited during startup'}
+    Add-Content -LiteralPath $log -Value 'Update installed; startup process alive' -ErrorAction SilentlyContinue
+  }
 } catch {
   $msg=$_.Exception.Message
   if($replaced -and (Test-Path -LiteralPath $backup)){
@@ -509,6 +562,11 @@ try {
   }
   Add-Content -LiteralPath $log -Value $msg -ErrorAction SilentlyContinue
   exit 1
+} finally {
+  if($receiptDir){
+    Remove-Item -LiteralPath (Join-Path $receiptDir 'frame.ready') -Force -ErrorAction SilentlyContinue
+    try { [IO.Directory]::Delete($receiptDir,$false) } catch {}
+  }
 }
 "#;
 
@@ -524,7 +582,9 @@ fn installer_command(
         .env("AH_PID", pid.to_string())
         .env("AH_STARTED", started.to_string())
         .env("AH_CWD", cwd)
-        .env("AH_ARG_LINE", line);
+        .env("AH_ARG_LINE", line)
+        .env_remove("AH_FRAME_CASE")
+        .env_remove("AH_FRAME_COMMIT");
     Ok(command)
 }
 
@@ -547,8 +607,20 @@ pub fn install_console(candidate: &Candidate, staged: &std::path::Path) -> Resul
         &[("AH_LOOKUP_PID", &pid.to_string())],
     )?.trim().parse::<i64>().map_err(|_| "Cannot confirm Console process identity".to_string())?;
     if started <= 0 { return Err("Cannot confirm Console process identity".into()); }
-    installer_command(&exe, staged, &candidate.sha256, pid, started, &cwd, &line)?
-        .spawn().map_err(|e| e.to_string())?;
+    let mut command = installer_command(&exe, staged, &candidate.sha256, pid, started, &cwd, &line)?;
+    #[cfg(feature = "console-frame-lab")]
+    if let Some(root) = manual_lab_root()? {
+        let staged = std::fs::canonicalize(staged).map_err(|e| e.to_string())?;
+        if !staged.starts_with(root.join("appdata").join("updates")) || !staged.is_file() {
+            return Err("Manual update staging must stay under isolated APPDATA".into());
+        }
+        let identity = std::fs::read_to_string(manual_lab_file(&root, "candidate-frame.txt")?)
+            .map_err(|e| e.to_string())?;
+        let expected = fixture_frame_commit(&identity, &candidate.sha256)?;
+        command.env("AH_FRAME_CASE", root).env("AH_FRAME_COMMIT", expected)
+            .env_remove("HARBOR_FRAME_LAB_ROOT").env_remove("HARBOR_FRAME_LAB_NONCE");
+    }
+    command.spawn().map_err(|e| e.to_string())?;
     Ok(())
 }
 #[cfg(not(windows))]

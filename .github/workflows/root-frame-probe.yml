@@ -67,6 +67,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo +stable test --locked --features console-frame-lab --bin fag-console manual_fixture_verifies_bytes
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable test --locked --features console-frame-lab --bin fag-console fixture_frame_commit_requires_exact_canonical_identity
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:HARBOR_CONSOLE_BUILD_VERSION = '99.0.0-test.1'
           cargo +stable build --locked --features console-frame-lab --bin fag-console
       - name: Stage exact Console binary and verification manifest
         shell: pwsh
@@ -80,5 +83,47 @@ jobs:
         with:
           name: windows-console-frame-lab
           path: console-lab-out/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Build a separate versioned manual-update pair (local lab only)
+        shell: pwsh
+        run: |
+          $root = Join-Path (Get-Location) 'manual-upgrade-pair'
+          New-Item -ItemType Directory -Path (Join-Path $root 'installed') -Force | Out-Null
+          Copy-Item console-lab-out/fag-console.exe (Join-Path $root 'installed/fag-console.exe')
+          $installed = Get-FileHash (Join-Path $root 'installed/fag-console.exe') -Algorithm SHA256
+          $env:HARBOR_PROBE_BUILD = (git rev-parse HEAD)
+          $env:HARBOR_CONSOLE_BUILD_VERSION = '99.0.0-test.2'
+          cargo +stable build --locked --features console-frame-lab --bin fag-console
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item target/debug/fag-console.exe (Join-Path $root 'candidate.exe')
+          $file = Get-Item (Join-Path $root 'candidate.exe')
+          $targetSha = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sourceSha = $installed.Hash.ToLowerInvariant()
+          if ($sourceSha -eq $targetSha) { throw 'Expected independently versioned Console binaries' }
+          $build = $env:HARBOR_PROBE_BUILD
+          "$targetSha $build" | Set-Content -Path (Join-Path $root 'candidate-frame.txt') -Encoding ascii
+          @("$sourceSha  installed/fag-console.exe", "$targetSha  candidate.exe") |
+            Set-Content -Path (Join-Path $root 'SHA256SUMS.txt') -Encoding ascii
+          $build | Set-Content -Path (Join-Path $root 'BUILD_COMMIT.txt') -Encoding ascii
+          $release = @{
+            tag_name = 'v99.0.0-test.2'
+            published_at = '2026-01-01T00:00:00Z'
+            target_commitish = $build
+            prerelease = $true
+            draft = $false
+            assets = @(@{
+              name = 'fag-console.exe'
+              size = $file.Length
+              browser_download_url = 'https://github.com/sdbzd/agent-harbor-console/releases/download/v99.0.0-test.2/fag-console.exe'
+              digest = "sha256:$targetSha"
+            })
+          }
+          ConvertTo-Json -InputObject @($release) -Depth 6 |
+            Set-Content -Path (Join-Path $root 'releases.json') -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-console-manual-upgrade-pair
+          path: manual-upgrade-pair/
           if-no-files-found: error
           retention-days: 7

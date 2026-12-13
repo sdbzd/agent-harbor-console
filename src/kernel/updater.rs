@@ -511,20 +511,20 @@ try {
   if((Console-Sha $target) -ne $env:AH_SHA){throw 'Installed checksum mismatch'}
   if($requireFrame) {
     $nonce=[Guid]::NewGuid().ToString('N')
-    $receiptDir=Join-Path $env:AH_FRAME_CASE ('first-frame-'+$nonce)
-    New-Item -Path $receiptDir -ItemType Directory -ErrorAction Stop | Out-Null
+    $receiptDir=[IO.Path]::Combine($env:AH_FRAME_CASE,('first-frame-'+$nonce))
+    [IO.Directory]::CreateDirectory($receiptDir) | Out-Null
     $env:HARBOR_FRAME_LAB_ROOT=$receiptDir
     $env:HARBOR_FRAME_LAB_NONCE=$nonce
     try { $child=Restart-Console } finally {
       Remove-Item Env:HARBOR_FRAME_LAB_ROOT,Env:HARBOR_FRAME_LAB_NONCE -ErrorAction SilentlyContinue
     }
-    $receipt=Join-Path $receiptDir 'frame.ready'
+    $receipt=[IO.Path]::Combine($receiptDir,'frame.ready')
     $expected="harbor-frame-v1 $nonce $($child.Id) $env:AH_FRAME_COMMIT"
     $timer=[Diagnostics.Stopwatch]::StartNew()
     while($true) {
       if($child.HasExited){throw 'Updated Console exited before first frame'}
       if($timer.ElapsedMilliseconds -ge 12000){throw 'Updated Console first frame timed out'}
-      if(Test-Path -LiteralPath $receipt -PathType Leaf) {
+      if([IO.File]::Exists($receipt)) {
         $actual=[IO.File]::ReadAllText($receipt).TrimEnd([char[]]@(13,10))
         if($timer.ElapsedMilliseconds -ge 12000){throw 'Updated Console first frame timed out'}
         if($actual -cne $expected){throw 'Updated Console first-frame identity mismatch'}
@@ -564,7 +564,7 @@ try {
   exit 1
 } finally {
   if($receiptDir){
-    Remove-Item -LiteralPath (Join-Path $receiptDir 'frame.ready') -Force -ErrorAction SilentlyContinue
+    try { [IO.File]::Delete([IO.Path]::Combine($receiptDir,'frame.ready')) } catch {}
     try { [IO.Directory]::Delete($receiptDir,$false) } catch {}
   }
 }

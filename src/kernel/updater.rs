@@ -195,7 +195,50 @@ pub fn current_for_channel(component: Component, channel: Channel, core_version:
     version.filter(|v| version_key(v).is_some_and(|(lane, _)| lane == channel))
 }
 
+
+#[cfg(all(windows, feature = "console-frame-lab"))]
+fn manual_lab_root() -> Result<Option<PathBuf>, String> {
+    let Some(value) = std::env::var_os("HARBOR_MANUAL_UPDATE_LAB") else { return Ok(None); };
+    let root = std::fs::canonicalize(PathBuf::from(value)).map_err(|e| e.to_string())?;
+    let exe = std::fs::canonicalize(std::env::current_exe().map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let appdata = std::env::var_os("APPDATA").ok_or("Manual update lab requires isolated APPDATA")?;
+    let appdata = std::fs::canonicalize(PathBuf::from(appdata)).map_err(|e| e.to_string())?;
+    if exe != root.join("installed").join("fag-console.exe") || appdata != root.join("appdata") {
+        return Err("Manual update lab requires its own installed executable and APPDATA".into());
+    }
+    Ok(Some(root))
+}
+
+#[cfg(all(windows, feature = "console-frame-lab"))]
+fn manual_lab_file(root: &std::path::Path, name: &str) -> Result<PathBuf, String> {
+    let path = root.join(name);
+    if std::fs::canonicalize(&path).map_err(|e| e.to_string())? != path || !path.is_file() {
+        return Err("Manual update fixture must be a local file under the lab root".into());
+    }
+    Ok(path)
+}
+
+#[cfg(all(windows, feature = "console-frame-lab"))]
+fn fixture_frame_commit(record: &str, verified_sha256: &str) -> Result<String, String> {
+    fn hex(value: &str, len: usize) -> bool {
+        value.len() == len && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+    let mut fields = record.split_ascii_whitespace();
+    match (fields.next(), fields.next(), fields.next()) {
+        (Some(sha), Some(commit), None) if sha == verified_sha256 && hex(sha,64) && hex(commit,40) => Ok(commit.into()),
+        _ => Err("Manual update fixture must bind the staged SHA-256 to its embedded build".into()),
+    }
+}
+
 pub fn discover(component: Component) -> Result<Vec<Release>, String> {
+    #[cfg(all(windows, feature = "console-frame-lab"))]
+    if let Some(root) = manual_lab_root()? {
+        if component != Component::Console { return Ok(Vec::new()); }
+        let manifest = manual_lab_file(&root, "releases.json")?;
+        let json = std::fs::read_to_string(manifest).map_err(|e| e.to_string())?;
+        return serde_json::from_str(json.trim_start_matches('\u{feff}').trim()).map_err(|e| e.to_string());
+    }
     let url = format!("https://api.github.com/repos/sdbzd/{}/releases?per_page=30", component.repo());
     let json = powershell(
         "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; (Invoke-WebRequest -UseBasicParsing -Uri $env:HARBOR_UPDATE_URL -Headers @{'User-Agent'='Agent-Harbor-Console';'Accept'='application/vnd.github+json'} -TimeoutSec 25).Content",
@@ -205,21 +248,40 @@ pub fn discover(component: Component) -> Result<Vec<Release>, String> {
 }
 
 pub fn stage(candidate: &Candidate) -> Result<PathBuf, String> {
+    #[cfg(all(windows, feature = "console-frame-lab"))]
+    if let Some(root) = manual_lab_root()? {
+        if candidate.component != Component::Console { return Err("Manual lab does not install Core".into()); }
+        let source = manual_lab_file(&root, "candidate.exe")?;
+        return stage_at(&root.join("appdata").join("updates"), candidate, Some(&source));
+    }
     let root = super::store::settings::path().with_file_name("updates");
-    stage_at(&root, candidate)
+    stage_at(&root, candidate, None)
 }
 
-fn stage_at(root: &std::path::Path, candidate: &Candidate) -> Result<PathBuf, String> {
+fn stage_at(root: &std::path::Path, candidate: &Candidate, fixture: Option<&std::path::Path>) -> Result<PathBuf, String> {
     let dir = root.join(candidate.component.repo()).join(&candidate.release.tag_name);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let file = dir.join(&candidate.asset.name);
     let tmp = dir.join(format!("{}.part", candidate.asset.name));
     let target = tmp.to_str().ok_or("Invalid staging path")?;
     let size = candidate.asset.size.to_string();
-    let result = powershell(
-        "$ErrorActionPreference='Stop'; Invoke-WebRequest -UseBasicParsing -Uri $env:HARBOR_UPDATE_URL -OutFile $env:HARBOR_UPDATE_PATH -TimeoutSec 180; if ((Get-Item -LiteralPath $env:HARBOR_UPDATE_PATH).Length -ne [long]$env:HARBOR_UPDATE_SIZE) { throw 'Size mismatch' }; if ((Get-FileHash -Algorithm SHA256 -LiteralPath $env:HARBOR_UPDATE_PATH).Hash.ToLowerInvariant() -ne $env:HARBOR_UPDATE_SHA) { throw 'SHA-256 mismatch' }",
-        &[("HARBOR_UPDATE_URL", &candidate.asset.browser_download_url), ("HARBOR_UPDATE_PATH", target), ("HARBOR_UPDATE_SIZE", &size), ("HARBOR_UPDATE_SHA", &candidate.sha256)]
-    );
+    const VERIFY: &str = "if ((Get-Item -LiteralPath $env:HARBOR_UPDATE_PATH).Length -ne [long]$env:HARBOR_UPDATE_SIZE) { throw 'Size mismatch' }; if ((Get-FileHash -Algorithm SHA256 -LiteralPath $env:HARBOR_UPDATE_PATH).Hash.ToLowerInvariant() -ne $env:HARBOR_UPDATE_SHA) { throw 'SHA-256 mismatch' }";
+    let result = match fixture {
+        #[cfg(all(windows, feature = "console-frame-lab"))]
+        Some(source) => {
+            let source = source.to_str().ok_or("Invalid manual lab source path")?;
+            powershell(
+                &format!("$ErrorActionPreference='Stop'; Copy-Item -LiteralPath $env:HARBOR_UPDATE_FIXTURE -Destination $env:HARBOR_UPDATE_PATH; {VERIFY}"),
+                &[("HARBOR_UPDATE_FIXTURE", source), ("HARBOR_UPDATE_PATH", target), ("HARBOR_UPDATE_SIZE", &size), ("HARBOR_UPDATE_SHA", &candidate.sha256)]
+            )
+        }
+        #[cfg(not(all(windows, feature = "console-frame-lab")))]
+        Some(_) => return Err("Local fixture not enabled".into()),
+        None => powershell(
+            &format!("$ErrorActionPreference='Stop'; Invoke-WebRequest -UseBasicParsing -Uri $env:HARBOR_UPDATE_URL -OutFile $env:HARBOR_UPDATE_PATH -TimeoutSec 180; {VERIFY}"),
+            &[("HARBOR_UPDATE_URL", &candidate.asset.browser_download_url), ("HARBOR_UPDATE_PATH", target), ("HARBOR_UPDATE_SIZE", &size), ("HARBOR_UPDATE_SHA", &candidate.sha256)]
+        ),
+    };
     if let Err(e) = result { let _ = std::fs::remove_file(&tmp); return Err(e); }
     std::fs::rename(&tmp, &file).map_err(|e| e.to_string())?;
     Ok(file)
@@ -233,6 +295,60 @@ mod tests {
             assets: vec![Asset { name: "fag-console.exe".into(), size: 10, digest: Some(format!("sha256:{}", "a".repeat(64))),
                 browser_download_url: format!("https://github.com/sdbzd/agent-harbor-console/releases/download/{tag}/fag-console.exe") }] }
     }
+    #[cfg(all(windows, feature = "console-frame-lab"))]
+    #[test]
+    fn fixture_frame_commit_requires_exact_canonical_identity() {
+        let sha = "a".repeat(64);
+        let build = "b".repeat(40);
+        assert_eq!(fixture_frame_commit(&format!("{sha} {build}\r\n"), &sha).unwrap(), build);
+        for record in [format!("{sha} {build} extra"), format!("{sha} main"),
+            format!("{sha} {}", build.to_uppercase()), format!("{} {build}", "c".repeat(64)),
+            String::new()] {
+            assert!(fixture_frame_commit(&record, &sha).is_err(), "{record:?}");
+        }
+    }
+    #[cfg(all(windows, feature = "console-frame-lab"))]
+    #[test]
+    fn manual_fixture_verifies_bytes_and_keeps_previous_good_stage() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("harbor-manual-stage-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let source = root.join("candidate.exe");
+        std::fs::write(&source, b"abc").unwrap();
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let tag = "v99.0.0-test.1";
+        let mut row = release(tag, true, "2026-01-01");
+        row.assets[0].size = 3;
+        row.assets[0].digest = Some(format!("sha256:{digest}"));
+        let candidate = select_newer(Component::Console, &[row], Channel::Test, None).unwrap();
+        let stage = root.join("stage");
+        let final_path = stage.join(Component::Console.repo()).join(tag).join("fag-console.exe");
+        let part = final_path.with_file_name("fag-console.exe.part");
+        for incorrect_size in [false, true] {
+            let mut bad = candidate.clone();
+            if incorrect_size { bad.asset.size = 4; } else { bad.sha256 = "0".repeat(64); }
+            let error = stage_at(&stage, &bad, Some(&source)).unwrap_err();
+            assert!(error.contains(if incorrect_size { "Size mismatch" } else { "SHA-256 mismatch" }), "{error}");
+            assert!(!final_path.exists() && !part.exists());
+        }
+        assert_eq!(stage_at(&stage, &candidate, Some(&source)).unwrap(), final_path);
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"abc");
+        std::fs::write(&source, b"bad").unwrap();
+        assert!(stage_at(&stage, &candidate, Some(&source)).unwrap_err().contains("SHA-256 mismatch"));
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"abc");
+        assert!(!part.exists());
+        std::fs::remove_file(&final_path).unwrap();
+        std::fs::remove_file(&source).unwrap();
+        let mut dir = final_path.parent();
+        while let Some(path) = dir {
+            if !path.starts_with(&root) { break; }
+            std::fs::remove_dir(path).unwrap();
+            if path == root { break; }
+            dir = path.parent();
+        }
+    }
+
     #[test]
     fn channels_are_disjoint_and_keep_legacy_rc() {
         let rows = vec![
@@ -299,6 +415,23 @@ mod tests {
         assert_eq!(pick(Channel::Stable), "v1.10.0");
     }
     #[test]
+    fn skipped_bad_test_asset_never_crosses_channel_or_offers_installed_test() {
+        let mut invalid = release("v0.1.0-test.11", true, "2026-12-13");
+        invalid.assets[0].digest = None;
+        let older = release("v0.1.0-test.10", true, "2026-12-12");
+        let mut public_rc = release("v0.1.0-rc.2", true, "2026-12-02");
+        public_rc.assets[0].digest = Some("sha256:a6ddc879a400f0258dd3ec7e1cd0074c1f9df8e496af6a39b8d2903845e6aa87".into());
+        let rows = [invalid, public_rc, older];
+        let current = Some("v0.1.0-test.9");
+        let selected = select_newer(Component::Console, &rows, Channel::Test, current).unwrap();
+        assert_eq!(selected.release.tag_name, "v0.1.0-test.10");
+        for installed in ["v0.1.0-test.10", "v0.1.0-test.11", "v0.1.0-test.12"] {
+            assert!(select_newer(Component::Console, &rows, Channel::Test, Some(installed)).is_none());
+        }
+        let preview = select_newer(Component::Console, &rows, Channel::Preview, current).unwrap();
+        assert_eq!(preview.release.tag_name, "v0.1.0-rc.2");
+    }
+    #[test]
     fn rejects_unverified_or_untrusted_assets() {
         let mut r = release("v1", false, "2026-01-01");
         r.assets[0].digest = None;
@@ -347,6 +480,8 @@ $log=$target+'.update.log'
 $child=$null
 $replaced=$false
 $closed=$false
+$receiptDir=$null
+$requireFrame=-not [string]::IsNullOrEmpty($env:AH_FRAME_CASE)
 $previousSha=$null
 function Console-Sha([string]$path) {
   (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -374,9 +509,36 @@ try {
   [IO.File]::Replace($incoming,$target,$backup)
   $replaced=$true
   if((Console-Sha $target) -ne $env:AH_SHA){throw 'Installed checksum mismatch'}
-  $child=Restart-Console
-  if($child.WaitForExit(5000)){throw 'Updated Console exited during startup'}
-  Add-Content -LiteralPath $log -Value 'Update installed; startup process alive' -ErrorAction SilentlyContinue
+  if($requireFrame) {
+    $nonce=[Guid]::NewGuid().ToString('N')
+    $receiptDir=[IO.Path]::Combine($env:AH_FRAME_CASE,('first-frame-'+$nonce))
+    [IO.Directory]::CreateDirectory($receiptDir) | Out-Null
+    $env:HARBOR_FRAME_LAB_ROOT=$receiptDir
+    $env:HARBOR_FRAME_LAB_NONCE=$nonce
+    try { $child=Restart-Console } finally {
+      Remove-Item Env:HARBOR_FRAME_LAB_ROOT,Env:HARBOR_FRAME_LAB_NONCE -ErrorAction SilentlyContinue
+    }
+    $receipt=[IO.Path]::Combine($receiptDir,'frame.ready')
+    $expected="harbor-frame-v1 $nonce $($child.Id) $env:AH_FRAME_COMMIT"
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    while($true) {
+      if($child.HasExited){throw 'Updated Console exited before first frame'}
+      if($timer.ElapsedMilliseconds -ge 12000){throw 'Updated Console first frame timed out'}
+      if([IO.File]::Exists($receipt)) {
+        $actual=[IO.File]::ReadAllText($receipt).TrimEnd([char[]]@(13,10))
+        if($timer.ElapsedMilliseconds -ge 12000){throw 'Updated Console first frame timed out'}
+        if($actual -cne $expected){throw 'Updated Console first-frame identity mismatch'}
+        if($child.WaitForExit(250)){throw 'Updated Console exited after first frame'}
+        break
+      }
+      Start-Sleep -Milliseconds 60
+    }
+    Add-Content -LiteralPath $log -Value 'Update installed; verified isolated first frame' -ErrorAction SilentlyContinue
+  } else {
+    $child=Restart-Console
+    if($child.WaitForExit(5000)){throw 'Updated Console exited during startup'}
+    Add-Content -LiteralPath $log -Value 'Update installed; startup process alive' -ErrorAction SilentlyContinue
+  }
 } catch {
   $msg=$_.Exception.Message
   if($replaced -and (Test-Path -LiteralPath $backup)){
@@ -400,6 +562,11 @@ try {
   }
   Add-Content -LiteralPath $log -Value $msg -ErrorAction SilentlyContinue
   exit 1
+} finally {
+  if($receiptDir){
+    try { [IO.File]::Delete([IO.Path]::Combine($receiptDir,'frame.ready')) } catch {}
+    try { [IO.Directory]::Delete($receiptDir,$false) } catch {}
+  }
 }
 "#;
 
@@ -415,7 +582,9 @@ fn installer_command(
         .env("AH_PID", pid.to_string())
         .env("AH_STARTED", started.to_string())
         .env("AH_CWD", cwd)
-        .env("AH_ARG_LINE", line);
+        .env("AH_ARG_LINE", line)
+        .env_remove("AH_FRAME_CASE")
+        .env_remove("AH_FRAME_COMMIT");
     Ok(command)
 }
 
@@ -438,8 +607,20 @@ pub fn install_console(candidate: &Candidate, staged: &std::path::Path) -> Resul
         &[("AH_LOOKUP_PID", &pid.to_string())],
     )?.trim().parse::<i64>().map_err(|_| "Cannot confirm Console process identity".to_string())?;
     if started <= 0 { return Err("Cannot confirm Console process identity".into()); }
-    installer_command(&exe, staged, &candidate.sha256, pid, started, &cwd, &line)?
-        .spawn().map_err(|e| e.to_string())?;
+    let mut command = installer_command(&exe, staged, &candidate.sha256, pid, started, &cwd, &line)?;
+    #[cfg(feature = "console-frame-lab")]
+    if let Some(root) = manual_lab_root()? {
+        let staged = std::fs::canonicalize(staged).map_err(|e| e.to_string())?;
+        if !staged.starts_with(root.join("appdata").join("updates")) || !staged.is_file() {
+            return Err("Manual update staging must stay under isolated APPDATA".into());
+        }
+        let identity = std::fs::read_to_string(manual_lab_file(&root, "candidate-frame.txt")?)
+            .map_err(|e| e.to_string())?;
+        let expected = fixture_frame_commit(&identity, &candidate.sha256)?;
+        command.env("AH_FRAME_CASE", root).env("AH_FRAME_COMMIT", expected)
+            .env_remove("HARBOR_FRAME_LAB_ROOT").env_remove("HARBOR_FRAME_LAB_NONCE");
+    }
+    command.spawn().map_err(|e| e.to_string())?;
     Ok(())
 }
 #[cfg(not(windows))]
@@ -567,7 +748,7 @@ mod restart_tests {
             let tag = format!("v0.1.0-test.{i}");
             let row = Release { tag_name: tag.clone(), published_at: None, target_commitish: "test".into(), prerelease: true, draft: false, assets: Vec::new(), body: None };
             let asset = Asset { name: "fag-console.exe".into(), size: len, browser_download_url: url, digest: Some(format!("sha256:{digest}")) };
-            let result = stage_at(&root, &Candidate { component: Component::Console, release: row, asset, sha256: digest });
+            let result = stage_at(&root, &Candidate { component: Component::Console, release: row, asset, sha256: digest }, None);
             let dir = root.join("agent-harbor-console").join(tag);
             assert!(!dir.join("fag-console.exe.part").exists());
             if let Some(expected) = expected {

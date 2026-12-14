@@ -15,11 +15,21 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: '4a38fb851125416da72153a29b6b2b70770048bb'
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: '1.100.1'
-      - run: cargo test --locked --all-targets
-      - run: cargo build --locked --release
+      - name: Validate and build the exact release review commit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $actual = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -ne '4a38fb851125416da72153a29b6b2b70770048bb') { throw 'Checkout does not match release review commit' }
+          $env:GITHUB_SHA = $actual
+          cargo test --locked --all-targets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Seal Windows candidate for separate test and promotion
         shell: pwsh
         run: |
@@ -33,7 +43,7 @@ jobs:
           "$asset  fag-console.exe" | Set-Content -LiteralPath dist/SHA256SUMS.txt -Encoding ascii
           $tree = (git rev-parse 'HEAD^{tree}').Trim()
           if ($LASTEXITCODE -ne 0 -or $tree -notmatch '^[0-9a-f]{40}$') { throw 'Cannot verify staged source tree' }
-          @("tag=$env:HARBOR_BUILD_TAG","commit=$env:GITHUB_SHA","tree=$tree","rustc=$(rustc --version)") | Set-Content -LiteralPath dist/BUILD.txt -Encoding ascii
+          @("tag=$env:HARBOR_BUILD_TAG","commit=$(git rev-parse HEAD)","tree=$tree","rustc=$(rustc --version)") | Set-Content -LiteralPath dist/BUILD.txt -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
           name: console-rc3-staged-windows-do-not-publish

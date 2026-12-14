@@ -1263,6 +1263,9 @@ mod connection_http_tests {
                     Err(e) => panic!("loopback fixture accept: {e}"),
                 }
             };
+            // On Winsock, accept can inherit the listener's nonblocking mode.
+            // Use a blocking stream with the existing bounded read/write timeouts.
+            socket.set_nonblocking(false).unwrap();
             socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             socket.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut request = Vec::new();

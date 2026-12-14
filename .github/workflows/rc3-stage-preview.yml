@@ -1,0 +1,52 @@
+name: Stage fixed Harbor Console RC3 bytes
+on:
+  pull_request:
+    branches: ['test/rc3-native-first-frame-20261214']
+    paths: ['.github/workflows/rc3-stage-preview.yml']
+permissions:
+  contents: read
+jobs:
+  windows-rc3:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      HARBOR_BUILD_TAG: 'v0.1.0-rc.3'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: '4a38fb851125416da72153a29b6b2b70770048bb'
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.1'
+      - name: Validate and build the exact release review commit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $actual = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -ne '4a38fb851125416da72153a29b6b2b70770048bb') { throw 'Checkout does not match release review commit' }
+          $env:GITHUB_SHA = $actual
+          cargo test --locked --all-targets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Seal Windows candidate for separate test and promotion
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item -LiteralPath target/release/fag-console.exe -Destination dist/
+          foreach ($f in @('README.md','CHANGELOG.md','LICENSE')) {
+            Copy-Item -LiteralPath $f -Destination dist/
+          }
+          $asset = (Get-FileHash -LiteralPath dist/fag-console.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$asset  fag-console.exe" | Set-Content -LiteralPath dist/SHA256SUMS.txt -Encoding ascii
+          $tree = (git rev-parse 'HEAD^{tree}').Trim()
+          if ($LASTEXITCODE -ne 0 -or $tree -notmatch '^[0-9a-f]{40}$') { throw 'Cannot verify staged source tree' }
+          @("tag=$env:HARBOR_BUILD_TAG","commit=$(git rev-parse HEAD)","tree=$tree","rustc=$(rustc --version)") | Set-Content -LiteralPath dist/BUILD.txt -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: console-rc3-staged-windows-do-not-publish
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7

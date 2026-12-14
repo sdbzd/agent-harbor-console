@@ -1,0 +1,55 @@
+name: Promote the native-tested RC3 Windows artifact
+on:
+  push:
+    branches: [release/rc3-promote-verified-artifact-20261214]
+    paths: [.github/workflows/promote-rc3-verified-artifact.yml]
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: console-release-v0.1.0-rc.3
+  cancel-in-progress: false
+jobs:
+  promote:
+    if: github.repository == 'sdbzd/agent-harbor-console' && github.ref == 'refs/heads/release/rc3-promote-verified-artifact-20261214'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: sdbzd/agent-harbor-console
+    steps:
+      - name: Verify, draft, upload and publish exact tested bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=v0.1.0-rc.3
+          target=4a38fb851125416da72153a29b6b2b70770048bb
+          exe_sha=6be8343045fa9d9dac19d1ea51a9334c0fd8f241ccf75e4ce471bb3ec16d8be8
+          zip_sha=35b78a81f6c26cb7258af83e5be76af3e9213733077bef55a64e6ea93ba77281
+          zip=Harbor-Console-v0.1.0-rc.3-Windows.zip
+          w=$(mktemp -d)
+          cd "$w"
+          gh api "repos/$GH_REPO/actions/artifacts/16719485917" |
+            jq -e '.expired == false and .workflow_run.id == 49216430004 and .workflow_run.head_sha == "0ae94adb3cd7a34436fd17ea9f63abea50ff8469"'
+          gh api "repos/$GH_REPO/actions/artifacts/16719485917/zip" > "$zip"
+          printf '%s  %s\n' "$zip_sha" "$zip" | sha256sum -c -
+          unzip -q "$zip" -d dist
+          printf '%s  %s\n' "$exe_sha" dist/fag-console.exe | sha256sum -c -
+          tr -d '\r' < dist/BUILD.txt > manifest.txt
+          grep -Fx "tag=$tag" manifest.txt
+          grep -Fx "commit=$target" manifest.txt
+          grep -Fx 'tree=9190eda0b70aaa3ab5b47210fb50905afb335106' manifest.txt
+          gh api --paginate "repos/$GH_REPO/tags?per_page=100" |
+            jq -s -e --arg tag "$tag" 'add | all(.name != $tag)'
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+            jq -s -e --arg tag "$tag" 'add | all(.tag_name != $tag)'
+          gh release create "$tag" "$zip" dist/fag-console.exe dist/SHA256SUMS.txt dist/BUILD.txt \
+            --repo "$GH_REPO" --target "$target" --draft --prerelease --latest=false \
+            --title "Agent Harbor Console $tag" \
+            --notes "Windows portable preview. Native GUI installation and rollback after a deliberate first-frame identity mismatch were verified in isolation. Public Preview-channel discovery is to be checked separately. This release updates the Console only, not the gateway."
+          gh release view "$tag" --repo "$GH_REPO" --json isDraft,isPrerelease,targetCommitish,assets |
+            jq -e --arg target "$target" --arg exe "sha256:$exe_sha" --arg zip "sha256:$zip_sha" --arg name "$zip" \
+              '.isDraft and .isPrerelease and .targetCommitish == $target and any(.assets[]; .name == "fag-console.exe" and .digest == $exe) and any(.assets[]; .name == $name and .digest == $zip)'
+          gh release edit "$tag" --repo "$GH_REPO" --draft=false --prerelease --latest=false
+          gh api "repos/$GH_REPO/git/ref/tags/$tag" |
+            jq -e --arg target "$target" '.object.type == "commit" and .object.sha == $target'

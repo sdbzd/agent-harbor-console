@@ -64,10 +64,59 @@ pub struct UpdateUi {
 }
 impl Default for UpdateUi {
     fn default() -> Self {
-        Self { prefs: Preferences::load(), checks: None, results: Vec::new(), staging: None, staged: None, staged_candidate: None, confirm_install: false, message: None }
+        let state = Self { prefs: Preferences::load(), checks: None, results: Vec::new(), staging: None, staged: None, staged_candidate: None, confirm_install: false, message: None };
+        #[cfg(all(windows, debug_assertions))]
+        if let (Some("1"), true) = (option_env!("HARBOR_BUILD_UI_FIXTURE"), std::env::args_os().any(|arg| arg == "--harbor-ui-close-fixture")) {
+            let mut state = state;
+            if std::env::var_os("HARBOR_CONSOLE_UPDATE_NONCE").is_none() {
+                if let Err(reason) = state.seed_close_fixture() {
+                    state.message = Some(format!("UI close fixture refused: {reason}"));
+                }
+            }
+            return state;
+        }
+        state
     }
 }
 impl UpdateUi {
+    #[cfg(all(windows, debug_assertions))]
+    fn seed_close_fixture(&mut self) -> Result<(), String> {
+        use std::{env, fs, path::Path};
+        let exe = env::current_exe().and_then(|p| p.canonicalize()).map_err(|e| e.to_string())?;
+        let root = exe.parent().ok_or("Missing fixture directory")?;
+        let temp = env::temp_dir().canonicalize().map_err(|e| e.to_string())?;
+        let label = root.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if root.parent() != Some(temp.as_path()) || !label.starts_with("harbor-ui-close-") || exe.file_name().and_then(|n| n.to_str()) != Some("fag-console.exe") {
+            return Err("Must run copied fag-console.exe from a fresh harbor-ui-close-* OS temp directory".into());
+        }
+        for (key, name) in [("APPDATA", "profile"), ("LOCALAPPDATA", "local"), ("FAG_GATEWAY_DIR", "gateway")] {
+            let p = env::var_os(key).ok_or("Missing isolation variable")?;
+            if Path::new(&p).canonicalize().map_err(|e| e.to_string())? != root.join(name) {
+                return Err("Profile or gateway is not isolated".into());
+            }
+        }
+        let manifest = fs::read_to_string(root.join("fixture.txt")).map_err(|e| e.to_string())?;
+        let mut values = manifest.split_whitespace();
+        let tag = values.next().ok_or("Missing tag")?;
+        let sha = values.next().ok_or("Missing digest")?;
+        if values.next().is_some() || !crate::ready_marker::tag_ok(tag) || sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Expected fixture.txt with one build tag and SHA-256".into());
+        }
+        let staged = root.join("fixture-staged.exe");
+        if staged.canonicalize().map_err(|e| e.to_string())? != staged {
+            return Err("Staged test file does not resolve inside fixture".into());
+        }
+        let size = fs::metadata(&staged).map_err(|e| e.to_string())?.len();
+        if size == 0 || size > 256 * 1024 * 1024 {
+            return Err("Unexpected staged fixture size".into());
+        }
+        let asset = updater::Asset { name: "fag-console.exe".into(), size, browser_download_url: String::new(), digest: None };
+        let release = Release { tag_name: tag.into(), published_at: None, target_commitish: "isolated-fixture".into(), prerelease: true, draft: false, assets: Vec::new(), body: None };
+        self.staged = Some(staged);
+        self.staged_candidate = Some(Candidate { component: Component::Console, release, asset, sha256: sha.to_ascii_lowercase() });
+        self.message = Some("Isolated UI close fixture. Installer still verifies the staged digest.".into());
+        Ok(())
+    }
     fn check(&mut self, ctx: &egui::Context) {
         self.check_using(ctx, updater::discover);
     }

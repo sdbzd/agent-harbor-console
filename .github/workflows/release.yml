@@ -9,6 +9,8 @@ on:
         default: false
 permissions:
   contents: read
+env:
+  HARBOR_BUILD_TAG: v0.1.0-rc.3
 concurrency:
   group: console-release-v0.1.0-rc.3
   cancel-in-progress: false
@@ -62,12 +64,12 @@ jobs:
         run: |
           set -euo pipefail
           (cd dist && sha256sum --check SHA256SUMS.txt)
-          tag=v0.1.0-rc.3
+          tag="$HARBOR_BUILD_TAG"
           if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
             echo "Release already exists; refusing to replace assets."
             exit 1
           fi
           gh release create "$tag" dist/fag-console.exe dist/SHA256SUMS.txt dist/README.md dist/CHANGELOG.md dist/LICENSE \
             --repo "$GH_REPO" --target "$GITHUB_SHA" --prerelease \
-            --title "Agent Harbor Console v0.1.0-rc.3" \
+            --title "Agent Harbor Console $tag" \
             --notes-file dist/CHANGELOG.md

@@ -581,6 +581,93 @@ fn fetch_usage_days(base: &str, days: u32) -> Result<Vec<DayView>, String> {
 pub fn fetch_usage_week(base: &str) -> Result<Vec<DayView>, String> { fetch_usage_days(base, 7) }
 pub fn fetch_usage_year(base: &str) -> Result<Vec<DayView>, String> { fetch_usage_days(base, 365) }
 
+pub fn fetch_model_usage_week(base: &str) -> Result<ModelUsageWeek, String> {
+    let v = get_json(base, "/admin/metadata/usage/daily?days=7&by_model=true")?;
+    parse_model_usage_week(&v)
+}
+
+fn parse_model_usage_week(v: &Value) -> Result<ModelUsageWeek, String> {
+    let days = v
+        .get("days")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Missing daily usage buckets".to_string())?;
+    let Some(raw_models) = v.get("models") else {
+        return Ok(ModelUsageWeek::default());
+    };
+    let mut dates = Vec::with_capacity(days.len());
+    for day in days {
+        let date = day["date"].as_str().ok_or("Missing daily usage date")?;
+        let parsed = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            .map_err(|_| "Invalid daily usage date")?;
+        if parsed.format("%Y-%m-%d").to_string() != date {
+            return Err("Non-canonical daily usage date".into());
+        }
+        dates.push(date.to_string());
+    }
+    dates.sort_unstable();
+    if dates.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err("Duplicate daily usage date".into());
+    }
+    let models: Vec<ModelUsageDay> =
+        serde_json::from_value(raw_models.clone()).map_err(|e| format!("Invalid model usage: {e}"))?;
+    let mut seen = std::collections::HashSet::new();
+    for row in &models {
+        if dates.binary_search(&row.date).is_err()
+            || row.provider.trim().is_empty()
+            || row.model_id.trim().is_empty()
+            || !seen.insert((&row.date, &row.provider, &row.model_id))
+        {
+            return Err("Invalid or duplicate model usage bucket".into());
+        }
+    }
+    Ok(ModelUsageWeek {
+        dates,
+        models: Some(models),
+    })
+}
+
+#[cfg(test)]
+mod daily_model_usage_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn bucket(provider: &str, day: &str, total: u64) -> Value {
+        json!({
+            "provider": provider, "model_id": "same-model", "date": day,
+            "total_requests": 4, "total_prompt_tokens": total, "total_completion_tokens": 10,
+            "token_reported_requests": 2, "reported_prompt_tokens": 12,
+            "reported_completion_tokens": 8, "estimated_prompt_tokens": 5,
+            "estimated_completion_tokens": 2,
+        })
+    }
+
+    #[test]
+    fn daily_model_parser_keeps_gateway_dates_and_providers() {
+        let usage = parse_model_usage_week(&json!({
+            "days": [{"date":"2026-12-16"},{"date":"2026-12-15"}],
+            "models": [bucket("a", "2026-12-15", 50), bucket("b", "2026-12-16", 100)]
+        })).unwrap();
+        assert_eq!(usage.dates, ["2026-12-15", "2026-12-16"]);
+        let rows = usage.models.unwrap();
+        assert_eq!((rows[0].provider.as_str(), rows[0].tokens()), ("a", 60));
+        assert_eq!((rows[1].provider.as_str(), rows[1].tokens()), ("b", 110));
+        assert_eq!((rows[1].reported(), rows[1].estimated()), (20, 7));
+        assert!(rows[1].tokens() > rows[1].reported() + rows[1].estimated());
+    }
+
+    #[test]
+    fn daily_model_parser_distinguishes_old_empty_and_malformed() {
+        let days = json!([{"date":"2026-12-16"}]);
+        assert!(parse_model_usage_week(&json!({"days":days})).unwrap().models.is_none());
+        assert!(parse_model_usage_week(&json!({"days":days,"models":[]})).unwrap().models.unwrap().is_empty());
+        assert!(parse_model_usage_week(&json!({"error":"read failed"})).is_err());
+        assert!(parse_model_usage_week(&json!({"days":days,"models":[{}]})).is_err());
+        assert!(parse_model_usage_week(&json!({"days":days,"models":[bucket("a","2026-12-15",50)]})).is_err());
+        let a = bucket("a", "2026-12-16", 50);
+        assert!(parse_model_usage_week(&json!({"days":days,"models":[a,a]})).is_err());
+    }
+}
+
 pub fn fetch_usage_hours(base: &str) -> Result<Vec<HourView>, String> {
     let v = get_json(base, "/admin/metadata/usage/hourly?hours=24")?;
     let rows = v["hours"].as_array().ok_or_else(|| "Missing hourly usage buckets".to_string())?;
@@ -1280,6 +1367,18 @@ mod connection_http_tests {
             let _ = socket.write_all(response.as_bytes());
         });
         (base, worker)
+    }
+
+    #[test]
+    fn daily_model_http_200_error_is_not_a_zero_or_an_unsupported_gateway() {
+        let (base, worker) = serve_once(
+            "200 OK",
+            r#"{"days":[],"models":[],"error":"ledger unavailable"}"#,
+            Duration::ZERO,
+        );
+        let error = fetch_model_usage_week(&base).unwrap_err();
+        worker.join().unwrap();
+        assert_eq!(error, "ledger unavailable");
     }
 
     #[test]

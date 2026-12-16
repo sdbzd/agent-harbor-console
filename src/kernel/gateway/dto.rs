@@ -212,6 +212,42 @@ impl DayView {
     }
 }
 
+/// Daily per-model accounting returned only by a compatible gateway.
+#[derive(Clone, Debug, Default)]
+pub struct ModelUsageWeek {
+    /// Gateway-local calendar, oldest to newest, including today.
+    pub dates: Vec<String>,
+    /// None means the gateway did not provide the optional breakdown.
+    pub models: Option<Vec<ModelUsageDay>>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct ModelUsageDay {
+    pub date: String,
+    pub provider: String,
+    pub model_id: String,
+    pub total_requests: u64,
+    pub total_prompt_tokens: u64,
+    pub total_completion_tokens: u64,
+    pub reported_prompt_tokens: u64,
+    pub reported_completion_tokens: u64,
+    pub estimated_prompt_tokens: u64,
+    pub estimated_completion_tokens: u64,
+    pub token_reported_requests: u64,
+}
+
+impl ModelUsageDay {
+    pub fn tokens(&self) -> u64 {
+        self.total_prompt_tokens.saturating_add(self.total_completion_tokens)
+    }
+    pub fn reported(&self) -> u64 {
+        self.reported_prompt_tokens.saturating_add(self.reported_completion_tokens)
+    }
+    pub fn estimated(&self) -> u64 {
+        self.estimated_prompt_tokens.saturating_add(self.estimated_completion_tokens)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct HourView {
     pub hour: String,

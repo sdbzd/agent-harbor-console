@@ -622,3 +622,65 @@ fn tab_meta(ui: &mut Ui, snap: &Snapshot, analytics: Option<&AnalyticsView>) {
         });
     });
 }
+
+#[cfg(test)]
+mod daily_model_render_tests {
+    use super::*;
+    use crate::gateway::{Fetcher, ModelUsageWeek};
+
+    fn fixture(provider: &str, date: &str, total: u64) -> ModelUsageDay {
+        ModelUsageDay {
+            date: date.to_owned(), provider: provider.to_owned(), model_id: "same-model".into(),
+            total_requests: 1, token_reported_requests: 1,
+            total_prompt_tokens: total, total_completion_tokens: 10,
+            reported_prompt_tokens: 30, reported_completion_tokens: 10,
+            estimated_prompt_tokens: 12, estimated_completion_tokens: 0,
+        }
+    }
+
+    fn render(data: ModelUsageWeek, state: &mut AnalyticsUi) -> Vec<String> {
+        fn text_from_shape(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => { for s in shapes { text_from_shape(s, out); } }
+                _ => {}
+            }
+        }
+        let mut history = crate::gateway::UsageHistory::new(crate::kernel::repaint::repaint_fn(|| {}));
+        history.model_week = Fetcher::default();
+        history.model_week.value = Some(data);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1150.0, 800.0))),
+            ..Default::default()
+        };
+        let frame = egui::Context::default().run_ui(input, |ui| {
+            show(ui, &Snapshot::default(), None, None, None, &history, false, None, None, state);
+        });
+        let mut words = Vec::new();
+        for shape in &frame.shapes { text_from_shape(&shape.shape, &mut words); }
+        words
+    }
+
+    #[test]
+    fn daily_model_page_renders_default_today_filter_and_unsupported() {
+        let mut state = AnalyticsUi::default();
+        let usage = ModelUsageWeek {
+            dates: vec!["2026-12-15".into(), "2026-12-16".into()],
+            models: Some(vec![fixture("provider-a", "2026-12-16", 100), fixture("provider-b", "2026-12-15", 200)]),
+        };
+        let current = render(usage.clone(), &mut state);
+        assert!(current.iter().any(|text| text.contains("110 Token")), "{current:?}");
+        assert!(current.iter().any(|text| text.contains("210 Token")), "{current:?}");
+        assert!(current.iter().any(|text| text == "provider-a"), "{current:?}");
+        assert!(!current.iter().any(|text| text == "provider-b"), "{current:?}");
+        state.model_usage_selection = Some(("provider-b".into(), "same-model".into()));
+        state.model_usage_date = Some("2026-12-15".into());
+        let filtered = render(usage, &mut state);
+        assert!(filtered.iter().any(|text| text.contains("210 Token")), "{filtered:?}");
+        assert!(!filtered.iter().any(|text| text.contains("110 Token")), "{filtered:?}");
+        assert!(filtered.iter().any(|text| text == "provider-b"), "{filtered:?}");
+        let old = render(ModelUsageWeek::default(), &mut state);
+        assert!(old.iter().any(|word| word == i18n::t("当前网关未提供按模型的每日用量")), "{old:?}");
+        assert!(!old.iter().any(|text| text.contains("0 Token")), "{old:?}");
+    }
+}

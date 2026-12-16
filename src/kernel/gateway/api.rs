@@ -1370,6 +1370,18 @@ mod connection_http_tests {
     }
 
     #[test]
+    fn daily_model_http_200_error_is_not_a_zero_or_an_unsupported_gateway() {
+        let (base, worker) = serve_once(
+            "200 OK",
+            r#"{"days":[],"models":[],"error":"ledger unavailable"}"#,
+            Duration::ZERO,
+        );
+        let error = fetch_model_usage_week(&base).unwrap_err();
+        worker.join().unwrap();
+        assert_eq!(error, "ledger unavailable");
+    }
+
+    #[test]
     fn healthy_management_snapshot_has_real_http_status() {
         let (base, worker) = serve_once("200 OK", r#"{"version":"test","uptime_seconds":1,"providers":[]}"#, Duration::ZERO);
         let snapshot = fetch_admin_snapshot(&base);

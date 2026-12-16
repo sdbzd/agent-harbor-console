@@ -1,0 +1,39 @@
+name: Stage Harbor Console daily-usage Test 0.1.1-test.1
+on:
+  push:
+    branches: ['stage/daily-usage-console-test-011-1']
+permissions:
+  contents: read
+concurrency:
+  group: harbor-console-daily-test-011-1-stage
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      HARBOR_BUILD_TAG: v0.1.1-test.1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify exact Windows source with all locked tests
+        run: cargo test --locked --all-targets
+      - name: Build named Test binary
+        run: cargo build --locked --release
+      - name: Prepare executable and integrity manifest, do not publish
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $out=Join-Path $env:RUNNER_TEMP 'console-daily-test'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          Copy-Item -LiteralPath 'target/release/fag-console.exe' -Destination $out
+          Copy-Item -LiteralPath 'LICENSE' -Destination $out
+          $hash=(Get-FileHash -LiteralPath (Join-Path $out 'fag-console.exe')).Hash.ToLowerInvariant()
+          "$hash  fag-console.exe" | Set-Content (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii
+          "$env:GITHUB_SHA" | Set-Content (Join-Path $out 'SOURCE.txt') -Encoding ascii
+          "v0.1.1-test.1" | Set-Content (Join-Path $out 'TAG.txt') -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: harbor-console-daily-test-011-1-windows-do-not-publish
+          path: ${{ runner.temp }}/console-daily-test/
+          if-no-files-found: error

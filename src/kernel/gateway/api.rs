@@ -1290,38 +1290,97 @@ mod connection_http_tests {
     // A bounded, private loopback fixture. No real Gateway, keys, files or
     // external network; ephemeral ports allow concurrent CI tests.
     fn serve_once(status: &str, body: &str, delay: Duration) -> (String, thread::JoinHandle<()>) {
+        serve_sequence(vec![(None, status, body, delay)])
+    }
+
+    fn serve_sequence(cases: Vec<(Option<&str>, &str, &str, Duration)>) -> (String, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
-        let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        let cases: Vec<_> = cases.into_iter().map(|(expected, status, body, delay)| {
+            let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            (expected.map(str::to_owned), response, delay)
+        }).collect();
         let worker = thread::spawn(move || {
-            let until = Instant::now() + Duration::from_secs(3);
-            let mut socket = loop {
-                match listener.accept() {
-                    Ok((socket, _)) => break socket,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until => {
-                        thread::sleep(Duration::from_millis(5));
+            for (expected, response, delay) in cases {
+                let until = Instant::now() + Duration::from_secs(3);
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(e) => panic!("loopback fixture accept: {e}"),
                     }
-                    Err(e) => panic!("loopback fixture accept: {e}"),
+                };
+                // On Winsock, accept can inherit the listener's nonblocking mode.
+                // Use a blocking stream with the existing bounded read/write timeouts.
+                socket.set_nonblocking(false).unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                socket.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0; 1024];
+                while !request.windows(4).any(|s| s == b"\r\n\r\n") && request.len() < 16384 {
+                    let n = socket.read(&mut buf).unwrap();
+                    if n == 0 { break; }
+                    request.extend_from_slice(&buf[..n]);
                 }
-            };
-            // On Winsock, accept can inherit the listener's nonblocking mode.
-            // Use a blocking stream with the existing bounded read/write timeouts.
-            socket.set_nonblocking(false).unwrap();
-            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            socket.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
-            let mut request = Vec::new();
-            let mut buf = [0; 1024];
-            while !request.windows(4).any(|s| s == b"\r\n\r\n") && request.len() < 16384 {
-                let n = socket.read(&mut buf).unwrap();
-                if n == 0 { break; }
-                request.extend_from_slice(&buf[..n]);
+                if let Some(expected) = expected {
+                    let actual = request.split(|b| *b == b'\r').next().unwrap();
+                    assert_eq!(actual, expected.as_bytes());
+                }
+                thread::sleep(delay);
+                // A timed-out client is expected to close before the delayed response.
+                let _ = socket.write_all(response.as_bytes());
             }
-            thread::sleep(delay);
-            // A timed-out client is expected to close before the delayed response.
-            let _ = socket.write_all(response.as_bytes());
         });
         (base, worker)
+    }
+
+
+    #[test]
+    fn model_gate_durability_is_confirmed_over_http_without_replaying_toggle() {
+        let get = Some("GET /admin/providers/demo/gates HTTP/1.1");
+        let toggle = Some("POST /admin/providers/demo/models/m/toggle HTTP/1.1");
+        let ok = "200 OK";
+        let no_delay = Duration::ZERO;
+        let enabled = r#"{"models":["m"]}"#;
+        let disabled = r#"{"models":[]}"#;
+        for (reply, expected) in [
+            (r#"{"success":true,"enabled":false,"persisted":true}"#, GatePersistence::Saved),
+            (r#"{"success":true,"enabled":false,"persisted":false}"#, GatePersistence::AppliedNotSaved),
+            (r#"{"success":true,"enabled":false}"#, GatePersistence::Unknown),
+        ] {
+            let (base, worker) = serve_sequence(vec![
+                (get, ok, enabled, no_delay), (toggle, ok, reply, no_delay), (get, ok, disabled, no_delay),
+            ]);
+            assert_eq!(set_model_enabled(&base, "demo", "m", false), Ok(expected));
+            worker.join().unwrap();
+        }
+        let (base, worker) = serve_sequence(vec![(get, ok, disabled, no_delay), (get, ok, disabled, no_delay)]);
+        assert_eq!(set_model_enabled(&base, "demo", "m", false), Ok(GatePersistence::Unknown));
+        worker.join().unwrap();
+        let (base, worker) = serve_sequence(vec![
+            (get, ok, enabled, no_delay),
+            (toggle, ok, r#"{"success":false,"message":"write rejected"}"#, no_delay),
+        ]);
+        assert_eq!(set_model_enabled(&base, "demo", "m", false), Err("write rejected".into()));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn manual_save_uses_application_receipt_over_http() {
+        for (body, expected) in [
+            (r#"{"success":true}"#, Ok(())),
+            (r#"{"success":false,"message":"disk unavailable"}"#, Err("disk unavailable".to_owned())),
+            (r#"{"message":"ok"}"#, Err("Gateway did not confirm saving to disk".to_owned())),
+        ] {
+            let (base, worker) = serve_sequence(vec![
+                (Some("POST /admin/save HTTP/1.1"), "200 OK", body, Duration::ZERO),
+            ]);
+            assert_eq!(save_state(&base), expected);
+            worker.join().unwrap();
+        }
     }
 
     #[test]

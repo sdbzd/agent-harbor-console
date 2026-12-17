@@ -211,6 +211,7 @@ pub static EN: &[(&str, &str)] = &[
     ("正在确认模型放行状态…", "Confirming model gate state…"),
     ("尚未取得全局模型放行清单", "Global model allowlist unavailable"),
     ("已确认模型放行状态：{} / {} · {}", "Confirmed model gate: {} / {} · {}"),
+    ("已生效但未保存。检查写入权限后，在设置中重试保存，不要再次切换。", "Applied but not saved. Restore write access, then choose Save in Settings. Do not toggle again."),
     ("本地配置已写入，待网关热加载：{}", "Local configuration written; awaiting reload: {}"),
     ("路由配置已写入（{} 项），待网关热加载", "Routing configuration written ({} items); awaiting reload"),
     ("已写入自动路由排除配置，待热加载：{} / {}", "Auto-route exclusion written; awaiting reload: {} / {}"),

@@ -145,8 +145,8 @@ struct App {
     picker_rx: Receiver<keys_page::PickerMsg>,
     models_tx: Sender<Result<Vec<ModelView>, String>>,
     models_rx: Receiver<Result<Vec<ModelView>, String>>,
-    model_op_tx: Sender<Result<String, String>>,
-    model_op_rx: Receiver<Result<String, String>>,
+    model_op_tx: Sender<Result<(String, gateway::GatePersistence), String>>,
+    model_op_rx: Receiver<Result<(String, gateway::GatePersistence), String>>,
     model_op_busy: bool,
     analytics_tx: Sender<Result<AnalyticsView, String>>,
     analytics_rx: Receiver<Result<AnalyticsView, String>>,
@@ -1035,7 +1035,12 @@ impl eframe::App for App {
         while let Ok(r) = self.model_op_rx.try_recv() {
             self.model_op_busy = false;
             self.toast = Some(match r {
-                Ok(msg) => (msg, theme::GREEN, Instant::now()),
+                Ok((msg, gateway::GatePersistence::AppliedNotSaved)) => (
+                    format!("{} · {}", msg, i18n::t("已生效但未保存。检查写入权限后，在设置中重试保存，不要再次切换。")),
+                    theme::AMBER,
+                    Instant::now(),
+                ),
+                Ok((msg, _)) => (msg, theme::GREEN, Instant::now()),
                 Err(e) => (e, theme::RED, Instant::now()),
             });
             // A pre-mutation request cannot be used to confirm the new state.
@@ -1586,7 +1591,7 @@ impl eframe::App for App {
                             let repaint = ctx.clone();
                             std::thread::spawn(move || {
                                 let r = gateway::set_model_enabled(&base, &p, &m, desired)
-                                    .map(|_| i18n::tf("已确认模型放行状态：{} / {} · {}", &[&p, &m, &if desired { i18n::t("已启用") } else { i18n::t("已停用") }]));
+                                    .map(|persistence| (i18n::tf("已确认模型放行状态：{} / {} · {}", &[&p, &m, &if desired { i18n::t("已启用") } else { i18n::t("已停用") }]), persistence));
                                 let _ = tx.send(r);
                                 repaint.request_repaint();
                             });

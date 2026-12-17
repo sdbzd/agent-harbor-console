@@ -248,26 +248,58 @@ fn gate_enabled(v: &Value, model: &str) -> Result<bool, String> {
     Ok(models.iter().any(|v| v.as_str() == Some(model) || v.as_str() == Some("*")))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GatePersistence {
+    Saved,
+    AppliedNotSaved,
+    Unknown,
+}
+
+fn gate_persistence(v: &Value) -> GatePersistence {
+    match v.get("persisted").and_then(Value::as_bool) {
+        Some(true) => GatePersistence::Saved,
+        Some(false) => GatePersistence::AppliedNotSaved,
+        None => GatePersistence::Unknown,
+    }
+}
+
 /// The existing endpoint flips a bit, so check intent before issuing the mutation.
 /// Never automatically retry a possibly committed toggle after a transport error.
-pub fn set_model_enabled(base: &str, provider: &str, model: &str, desired: bool) -> Result<(), String> {
+pub fn set_model_enabled(base: &str, provider: &str, model: &str, desired: bool) -> Result<GatePersistence, String> {
     let path = format!("/admin/providers/{}/gates", enc_segment(provider));
     let before = gate_enabled(&get_json(base, &path)?, model)?;
+    let mut persistence = GatePersistence::Unknown;
     if before != desired {
         let raw = toggle_model(base, provider, model)?;
         let v: Value = serde_json::from_str(&raw).map_err(|_| "Toggle response could not be verified; refresh before retrying".to_string())?;
         if v.get("enabled").and_then(Value::as_bool) != Some(desired) {
             return Err("Gateway returned a different model state; refresh before retrying".into());
         }
+        persistence = gate_persistence(&v);
     }
     let after = gate_enabled(&get_json(base, &path)?, model)?;
     if after != desired { return Err("Model state read-back differs from requested state".into()); }
-    Ok(())
+    Ok(persistence)
 }
 
 #[cfg(test)]
 mod gate_confirmation_tests {
     use super::*;
+
+    #[test]
+    fn gate_persistence_distinguishes_saved_unsaved_and_legacy() {
+        assert_eq!(gate_persistence(&serde_json::json!({"persisted":true})), GatePersistence::Saved);
+        assert_eq!(gate_persistence(&serde_json::json!({"persisted":false})), GatePersistence::AppliedNotSaved);
+        assert_eq!(gate_persistence(&serde_json::json!({"enabled":false})), GatePersistence::Unknown);
+    }
+
+    #[test]
+    fn save_requires_affirmative_application_receipt() {
+        assert!(check_save_receipt(r#"{"success":true}"#).is_ok());
+        assert_eq!(check_save_receipt(r#"{"success":false,"message":"disk unavailable"}"#), Err("disk unavailable".into()));
+        assert!(check_save_receipt(r#"{"message":"ok"}"#).is_err());
+        assert!(check_save_receipt("<html>ok</html>").is_err());
+    }
     #[test]
     fn gate_readback_is_channel_specific_and_handles_wildcard() {
         assert_eq!(gate_enabled(&serde_json::json!({"models":["*"]}), "x"), Ok(true));
@@ -325,8 +357,18 @@ pub fn cb_force_open(base: &str, key: &str) -> Result<String, String> {
 }
 
 /// 保存当前配置到磁盘：POST /admin/save（无 body）
-pub fn save_state(base: &str) -> Result<String, String> {
-    post_url(base, "/admin/save")
+pub fn save_state(base: &str) -> Result<(), String> {
+    let body = post_url(base, "/admin/save")?;
+    check_save_receipt(&body)
+}
+
+fn check_save_receipt(body: &str) -> Result<(), String> {
+    let v: Value = serde_json::from_str(body).map_err(|_| "Gateway save response could not be verified".to_string())?;
+    let v = checked_json(v)?;
+    if v.get("success").and_then(Value::as_bool) != Some(true) {
+        return Err("Gateway did not confirm saving to disk".into());
+    }
+    Ok(())
 }
 
 /// 放行清单状态：GET /admin/models/allowlist

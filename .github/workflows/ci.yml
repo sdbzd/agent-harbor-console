@@ -12,11 +12,37 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' && github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' && '2' || '1' }}
+      - name: Bind the validated integration tree to the Test.2 release identity
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' }}
+        shell: pwsh
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $head = (git rev-parse HEAD).Trim()
+          if ($head -cne $env:EXPECTED_HEAD) { throw 'Candidate source is not the exact PR head' }
+          $validated = 'ce8529391de7c2b244e4811bc2c78dec9725728c'
+          $actualParent = (git rev-parse HEAD^).Trim()
+          if ($actualParent -ceq $validated) {
+            $changed = @(git diff --name-only $validated $head)
+            if ($changed.Count -ne 1 -or $changed[0] -cne '.github/workflows/ci.yml') {
+              throw 'Test.2 staging changed runtime source'
+            }
+            "HARBOR_BUILD_TAG=v0.1.1-test.2" | Add-Content -LiteralPath $env:GITHUB_ENV
+            "HARBOR_PACKAGE_SOURCE=$head" | Add-Content -LiteralPath $env:GITHUB_ENV
+          }
       - run: rustup update stable
       - run: cargo +stable check --locked --all-targets
       - run: cargo +stable test --locked --all-targets
       - name: Build Windows portable executable
-        run: cargo +stable build --locked --release
+        shell: pwsh
+        run: |
+          if ($env:HARBOR_PACKAGE_SOURCE) { $env:GITHUB_SHA = $env:HARBOR_PACKAGE_SOURCE }
+          cargo +stable build --locked --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stage portable package
         shell: pwsh
         run: |
@@ -29,8 +55,17 @@ jobs:
           Get-FileHash dist/fag-console.exe -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLowerInvariant())  fag-console.exe" } |
             Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          if ($env:HARBOR_PACKAGE_SOURCE) {
+            if ($env:HARBOR_BUILD_TAG -cne 'v0.1.1-test.2') { throw 'Unexpected Test channel version' }
+            $raw = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path -LiteralPath 'dist/fag-console.exe').Path))
+            if (!$raw.Contains($env:HARBOR_BUILD_TAG) -or !$raw.Contains($env:HARBOR_PACKAGE_SOURCE)) {
+              throw 'Candidate lacks the version/source build identity'
+            }
+            $env:HARBOR_PACKAGE_SOURCE | Set-Content -Encoding ascii dist/SOURCE.txt
+            $env:HARBOR_BUILD_TAG | Set-Content -Encoding ascii dist/TAG.txt
+          }
       - uses: actions/upload-artifact@v4
         with:
-          name: agent-harbor-console-windows-x64
+          name: ${{ env.HARBOR_PACKAGE_SOURCE && 'harbor-console-v0.1.1-test.2-windows-x64-staging' || 'agent-harbor-console-windows-x64' }}
           path: dist/
           if-no-files-found: error

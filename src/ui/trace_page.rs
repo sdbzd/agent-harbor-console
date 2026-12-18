@@ -123,10 +123,24 @@ enum Outcome {
     Unknown,
 }
 
+fn dispatched(node: &AttemptNode) -> bool {
+    // Core assigns positive dispatch IDs. Negative and zero rows are admission
+    // bookkeeping, not upstream calls. Older cores may omit dispatched.
+    node.attempt_index > 0
+        && node.dispatched.unwrap_or_else(|| !matches!(
+            node.error_category.as_deref(), Some("no_available_key" | "circuit_open")
+        ))
+}
+
+fn dispatch_count(tr: &RequestTrace) -> usize {
+    tr.attempts.iter().filter(|a| dispatched(a)).count()
+}
+
 fn outcome(tr: &RequestTrace) -> Outcome {
-    if tr.attempts.is_empty() { return Outcome::Unknown; }
-    if !tr.success || !tr.attempts.iter().any(|a| a.success) { return Outcome::NoSuccess; }
-    if tr.attempts.len() == 1 { Outcome::SingleSuccess } else { Outcome::Recovered }
+    let count = dispatch_count(tr);
+    if count == 0 { return Outcome::Unknown; }
+    if !tr.success || !tr.attempts.iter().any(|a| dispatched(a) && a.success) { return Outcome::NoSuccess; }
+    if count == 1 { Outcome::SingleSuccess } else { Outcome::Recovered }
 }
 
 fn outcome_label(o: Outcome) -> (&'static str, Color32) {
@@ -145,7 +159,7 @@ fn ordered(tr: &RequestTrace) -> Vec<&AttemptNode> {
 }
 
 fn observed_fallback(tr: &RequestTrace) -> bool {
-    tr.attempts.iter().any(|a| a.fallback == Some(true))
+    tr.attempts.iter().any(|a| dispatched(a) && a.fallback == Some(true))
 }
 
 fn fmt_time(ts: i64) -> String {
@@ -331,9 +345,9 @@ fn summary(ui: &mut Ui, traces: &[RequestTrace]) {
 fn request_table(ui: &mut Ui, rows: &[&RequestTrace], selected: &mut Option<String>, height: f32) {
     widgets::section_title(ui, i18n::t("请求记录"), "");
     let w = ui.available_width();
-    widgets::data_table(ui, "trace_request_list", &[Column::initial(w * 0.56), Column::initial(48.0), Column::remainder()], height - 42.0)
+    widgets::data_table(ui, "trace_request_list", &[Column::initial(w * 0.56), Column::initial(96.0), Column::remainder()], height - 42.0)
         .header(28.0, |mut h| {
-            for title in [i18n::t("请求 / 首次观测模型"), i18n::t("尝试"), i18n::t("结果")] {
+            for title in [i18n::t("请求 / 首次观测模型"), i18n::t("上游派发"), i18n::t("结果")] {
                 h.col(|ui| { ui.label(RichText::new(title).strong()); });
             }
         })
@@ -350,7 +364,7 @@ fn request_table(ui: &mut Ui, rows: &[&RequestTrace], selected: &mut Option<Stri
                     ui.add(egui::Label::new(RichText::new(model).small().color(theme::TEXT_MUTED)).truncate()).on_hover_text(model);
                 });
             });
-            row.col(|ui| { ui.label(tr.attempts.len().to_string()); });
+            row.col(|ui| { ui.label(dispatch_count(tr).to_string()); });
             row.col(|ui| {
                 let (label, color) = outcome_label(outcome(tr));
                 ui.vertical(|ui| {
@@ -365,12 +379,7 @@ fn request_table(ui: &mut Ui, rows: &[&RequestTrace], selected: &mut Option<Stri
 // This is dispatch sequence, not a time axis. Negative attempt indices are
 // admission records on the Gateway; do not draw them as outgoing requests.
 fn dispatch_path<'a>(nodes: &[&'a AttemptNode]) -> Vec<&'a AttemptNode> {
-    let mut path: Vec<_> = nodes.iter().copied().filter(|n| {
-        n.attempt_index > 0
-            && n.dispatched.unwrap_or_else(|| !matches!(
-                n.error_category.as_deref(), Some("no_available_key" | "circuit_open")
-            ))
-    }).collect();
+    let mut path: Vec<_> = nodes.iter().copied().filter(|n| dispatched(n)).collect();
     path.sort_by_key(|n| n.attempt_index);
     path
 }
@@ -620,11 +629,30 @@ mod trace_tests {
         }
     }
     #[test]
+    fn admission_records_do_not_inflate_success_or_fallback() {
+        let mut tr: RequestTrace = serde_json::from_str(r#"{"request_id":"realistic","success":true,"attempts":[
+            {"attempt_index":-1,"provider":"skipped","model":"m","success":false,"error_category":"no_available_key","fallback":true},
+            {"attempt_index":0,"provider":"legacy-admission","model":"m","success":false,"error_category":"circuit_open"},
+            {"attempt_index":2,"provider":"explicit-skip","model":"m","success":false,"dispatched":false},
+            {"attempt_index":1,"provider":"winner","model":"m","success":true}
+        ]}"#).unwrap();
+        assert_eq!(dispatch_count(&tr), 1);
+        assert_eq!(dispatch_path(&ordered(&tr)).len(), 1);
+        assert_eq!(outcome(&tr), Outcome::SingleSuccess);
+        assert!(!observed_fallback(&tr));
+        assert_eq!(ordered(&tr).len(), 4);
+        tr.attempts.pop();
+        tr.success = false;
+        assert_eq!(dispatch_count(&tr), 0);
+        assert_eq!(outcome(&tr), Outcome::Unknown);
+    }
+
+    #[test]
     fn explicit_fallback_and_observed_outcome() {
-        let mut tr = RequestTrace { success: true, attempts: vec![AttemptNode { model: "same".into(), fallback: Some(true), success: true, ..Default::default() }], ..Default::default() };
+        let mut tr = RequestTrace { success: true, attempts: vec![AttemptNode { attempt_index: 1, model: "same".into(), fallback: Some(true), success: true, ..Default::default() }], ..Default::default() };
         assert!(observed_fallback(&tr));
         assert_eq!(outcome(&tr), Outcome::SingleSuccess);
-        tr.attempts.push(AttemptNode { model: "other".into(), fallback: Some(false), ..Default::default() });
+        tr.attempts.push(AttemptNode { attempt_index: 2, model: "other".into(), fallback: Some(false), ..Default::default() });
         assert_eq!(outcome(&tr), Outcome::Recovered);
         assert!(matches(&tr, 4, None, None, false, "same"));
         assert_eq!(aggregate(&[tr]).values().map(|(n, _)| n.total()).sum::<usize>(), 2);
@@ -632,8 +660,8 @@ mod trace_tests {
     #[test]
     fn scoped_filters_match_the_same_attempt_in_recovered_requests() {
         let tr = RequestTrace { request_id: "req-1".into(), success: true, attempts: vec![
-            AttemptNode { provider: "p1".into(), key_id: "k1".into(), http_status: Some(429), error_message: Some("rate limit".into()), ..Default::default() },
-            AttemptNode { provider: "p2".into(), key_id: "k2".into(), success: true, ..Default::default() },
+            AttemptNode { attempt_index: 1, provider: "p1".into(), key_id: "k1".into(), http_status: Some(429), error_message: Some("rate limit".into()), ..Default::default() },
+            AttemptNode { attempt_index: 2, provider: "p2".into(), key_id: "k2".into(), success: true, ..Default::default() },
         ] };
         assert!(matches(&tr, 0, Some("p1"), Some("k1"), true, "http 429"));
         assert!(matches(&tr, 2, Some("p1"), Some("k1"), true, "rate limit"));

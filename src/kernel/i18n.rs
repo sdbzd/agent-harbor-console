@@ -765,6 +765,7 @@ pub static EN: &[(&str, &str)] = &[
     ("暂无热点部署", "No hot deployments"),
     ("部署", "Deployment"),
     ("尝试", "Attempts"),
+    ("上游派发", "Upstream sends"),
     ("已打开", "Open"),
     ("半开", "Half-open"),
     ("已关闭", "Closed"),

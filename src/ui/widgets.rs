@@ -36,17 +36,31 @@ pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
 /// 尺寸可调的开关：用于区分层级（provider 大、key 小）。
 /// `interactive=false` 时只画、不响应点击（用于「上级已关闭」的从属状态）。
 pub fn switch_sized(ui: &mut Ui, on: &mut bool, w: f32, h: f32, interactive: bool) -> Response {
+    let (response, next) = switch_control(ui, *on, w, h, interactive, true);
+    *on = next;
+    response
+}
+
+/// Emit click intent without painting unconfirmed state, even on the clicked frame.
+pub(crate) fn confirmed_switch_sized(ui: &mut Ui, on: bool, w: f32, h: f32, interactive: bool) -> Response {
+    switch_control(ui, on, w, h, interactive, false).0
+}
+
+fn switch_control(ui: &mut Ui, on: bool, w: f32, h: f32, interactive: bool, optimistic: bool) -> (Response, bool) {
     let sense = if interactive {
         Sense::click()
     } else {
         Sense::hover()
     };
     let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(w, h), sense);
-    if interactive && resp.clicked() {
-        *on = !*on;
+    let next = if interactive && resp.clicked() {
         resp.mark_changed();
-    }
-    let track = if *on {
+        !on
+    } else {
+        on
+    };
+    let shown = if optimistic { next } else { on };
+    let track = if shown {
         GREEN
     } else if interactive {
         BORDER
@@ -56,7 +70,7 @@ pub fn switch_sized(ui: &mut Ui, on: &mut bool, w: f32, h: f32, interactive: boo
     ui.painter().rect_filled(rect, h * 0.5, track);
     let pad = (h * 0.16).max(2.0);
     let r = h * 0.5 - pad;
-    let cx = if *on {
+    let cx = if shown {
         rect.right() - pad - r
     } else {
         rect.left() + pad + r
@@ -68,7 +82,7 @@ pub fn switch_sized(ui: &mut Ui, on: &mut bool, w: f32, h: f32, interactive: boo
     };
     ui.painter()
         .circle_filled(Pos2::new(cx, rect.center().y), r, knob);
-    resp
+    (resp, next)
 }
 
 // ── 按钮 ─────────────────────────────────────────────────────────────

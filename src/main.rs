@@ -997,6 +997,7 @@ impl eframe::App for App {
             self.connection.observe(&s);
             self.svc.observe_api(s.ok);
             if s.ok {
+                self.kui.observe_key_snapshot(&s);
                 let recovered = !self.conn_ok;
                 self.snapshot = Some(std::sync::Arc::new(s));
                 self.conn_ok = true;
@@ -1090,6 +1091,20 @@ impl eframe::App for App {
                     self.trace.diag_err = Some(e);
                 }
             }
+        }
+        if let Some(result) = self.kui.poll_key_switch() {
+            if let Some(snapshot) = self.snapshot.as_deref() {
+                self.kui.observe_key_snapshot(snapshot);
+            }
+            self.toast = Some(match result {
+                Ok((msg, color)) => (msg, color, Instant::now()),
+                Err(msg) => (msg, theme::RED, Instant::now()),
+            });
+            // Refresh even on rejection; the server may have acted before a transport or disk error.
+            let _ = self.cmd_tx.send(Cmd::Refresh);
+            (self.models_tx, self.models_rx) = std::sync::mpsc::channel();
+            self.models_loading = false;
+            self.spawn_models();
         }
         while let Ok(r) = self.act_rx.try_recv() {
             match r {
@@ -1726,6 +1741,7 @@ impl eframe::App for App {
                     ui,
                     &snap,
                     &self.base_url.clone(),
+                    self.conn_ok,
                     &self.cmd_tx.clone(),
                     &self.act_tx.clone(),
                     &self.export_tx.clone(),

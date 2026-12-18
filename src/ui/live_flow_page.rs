@@ -346,7 +346,20 @@ impl LiveUi {
                         if ui.interact(Rect::from_center_size(end,Vec2::new(90.0,35.0)),ui.id().with(("live_provider",name)),egui::Sense::click()).clicked() { self.provider=Some(name.clone()); }
                     }
                 } else {
-                    ui.label(format!("请求入口 → Harbor · {} 活跃",active.len()));
+                    ui.label(format!("请求入口 → Harbor → 渠道 · {} 活跃", active.len()));
+                    let compact_rate = |value: Option<f64>| {
+                        if !fresh { "快照 · 速率已过期".to_owned() }
+                        else if let Some(value) = value { format!("{value:.0} B/s") }
+                        else { "速率暂不可测".to_owned() }
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(green, "渠道 → Harbor · 上游返回");
+                        ui.label(format!("{} 条 · {}", upstream, compact_rate(sample.map(|v| v.upstream_bps))));
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(blue, "Harbor → 请求入口 · 下游入队");
+                        ui.label(format!("{} 条 · {}", returning, compact_rate(sample.map(|v| v.downstream_bps))));
+                    });
                 }
                 ui.horizontal_wrapped(|ui| { for (name,(n,_,err)) in &groups { if ui.selectable_label(self.provider.as_ref()==Some(name),format!("{name} · {n}运行 / {err}失败")).clicked() { self.provider=Some(name.clone()); } } });
             });
@@ -511,6 +524,50 @@ mod tests {
                 assert!(rendered.contains(&format!("最长有效输出间隔：{gap}")), "{rendered:?}");
             }
         }
+    }
+
+    #[test]
+    fn compact_topology_shows_both_return_paths_and_disables_stale_rates() {
+        fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(inner) => inner.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        fn paint(width: f32, stale: bool, measured: bool) -> Vec<String> {
+            let ctx = egui::Context::default();
+            let base = "http://127.0.0.1:1";
+            let now = Instant::now();
+            let snapshot = Snapshot { available: true, counters: None, dropped: 0,
+                requests: vec![request_with(serde_json::json!({
+                    "status":"responding", "last_response_ms":100, "last_upstream_ms":120,
+                }))] };
+            let mut view = LiveUi { base: base.to_owned(), started: Some(now),
+                received: Some(now), paused: stale, graph_only: true, snapshot: Some(snapshot),
+                interval: measured.then_some(Interval { upstream_bps: 231.0,
+                    downstream_bps: 0.0, ..Default::default() }), ..Default::default() };
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO,
+                egui::vec2(width, 800.0))), ..Default::default() };
+            let output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| view.show(ui, base));
+            });
+            let mut result = Vec::new();
+            for clipped in &output.shapes { texts(&clipped.shape, &mut result); }
+            result
+        }
+        let incoming = "渠道 → Harbor · 上游返回";
+        let outgoing = "Harbor → 请求入口 · 下游入队";
+        let narrow = paint(334.0, false, true);
+        assert!(narrow.iter().any(|x| x == incoming) && narrow.iter().any(|x| x == outgoing), "{narrow:?}");
+        assert!(narrow.iter().any(|x| x == "1 条 · 231 B/s") && narrow.iter().any(|x| x == "1 条 · 0 B/s"), "{narrow:?}");
+        let missing = paint(334.0, false, false);
+        assert_eq!(missing.iter().filter(|x| x.contains("速率暂不可测")).count(), 2, "{missing:?}");
+        let stale = paint(334.0, true, true);
+        assert_eq!(stale.iter().filter(|x| x.contains("速率已过期")).count(), 2, "{stale:?}");
+        assert!(!stale.iter().any(|x| x == "1 条 · 231 B/s"));
+        let wide = paint(1024.0, false, true);
+        assert!(wide.iter().any(|x| x == "请求入口 1") && !wide.iter().any(|x| x == incoming), "{wide:?}");
     }
 
     #[test]

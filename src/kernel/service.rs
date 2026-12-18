@@ -216,6 +216,17 @@ impl Svc {
         { false }
     }
 
+    pub fn owned_core_target(&self) -> Option<crate::kernel::updater::AutoCoreTarget> {
+        #[cfg(windows)]
+        {
+            self.child.as_ref().filter(|_| self.can_install_core()).map(|c| crate::kernel::updater::AutoCoreTarget {
+                dir: c.dir.clone(), port: self.port,
+            })
+        }
+        #[cfg(not(windows))]
+        { None }
+    }
+
     #[cfg(windows)]
     pub fn begin_core_install(
         &mut self, candidate: crate::kernel::updater::Candidate, archive: PathBuf, current: String,

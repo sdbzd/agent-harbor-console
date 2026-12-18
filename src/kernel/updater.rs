@@ -85,15 +85,34 @@ impl Channel {
     pub fn accepts(self, release: &Release) -> bool { self.key(release).is_some() }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoCoreTarget {
+    pub dir: PathBuf,
+    pub port: u16,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AutoCoreAttempt {
+    pub target: AutoCoreTarget,
+    pub tag: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub automatic: bool,
     pub experimental: bool,
     pub channel: Option<Channel>,
+    /// Deliberate opt-in scoped to one local Test deployment. Never inferred
+    /// from the legacy general-purpose automatic flag.
+    pub auto_core_test: Option<AutoCoreTarget>,
+    pub last_auto_core_attempt: Option<AutoCoreAttempt>,
 }
 impl Default for Preferences {
-    fn default() -> Self { Self { automatic: false, experimental: false, channel: None } }
+    fn default() -> Self {
+        Self { automatic: false, experimental: false, channel: None,
+            auto_core_test: None, last_auto_core_attempt: None }
+    }
 }
 impl Preferences {
     pub fn selected_channel(&self) -> Channel {
@@ -208,6 +227,20 @@ pub fn core_install_eligible(candidate: &Candidate, current: Option<&str>) -> bo
         candidate.asset.browser_download_url == format!(
             "https://github.com/sdbzd/agent-harbor/releases/download/{}/{}",
             candidate.release.tag_name, candidate.asset.name)
+}
+
+pub fn auto_core_test_eligible(
+    prefs: &Preferences, target: &AutoCoreTarget, candidate: &Candidate, current: Option<&str>,
+) -> bool {
+    if prefs.selected_channel() != Channel::Test || prefs.auto_core_test.as_ref() != Some(target)
+        || current.and_then(version_key).is_none_or(|(channel, _)| channel != Channel::Test) ||
+        !core_install_eligible(candidate, current)
+    { return false; }
+    let key = Channel::Test.key(&candidate.release).unwrap();
+    prefs.last_auto_core_attempt.as_ref()
+        .filter(|a| &a.target == target)
+        .and_then(|a| version_key(&a.tag))
+        .is_none_or(|(lane, last)| lane != Channel::Test || key > last)
 }
 
 pub fn discover(component: Component) -> Result<Vec<Release>, String> {
@@ -555,6 +588,24 @@ mod core_discovery_tests {
         let mut altered = candidate;
         altered.sha256 = "0".repeat(64);
         assert!(!core_install_eligible(&altered, Some("2.0.0-test.10")));
+    }
+
+    #[test]
+    fn automatic_test_install_requires_explicit_bound_consent_and_remembers_attempts() {
+        let mut prefs: Preferences = serde_json::from_str(r#"{"automatic":true,"channel":"test"}"#).unwrap();
+        let target = AutoCoreTarget { dir: PathBuf::from("fixture"), port: 4321 };
+        let other = AutoCoreTarget { dir: PathBuf::from("other"), port: 4321 };
+        let candidate = select_newer(Component::Core, &[release("v2.0.0-test.11")], Channel::Test, None).unwrap();
+        let newer = select_newer(Component::Core, &[release("v2.0.0-test.12")], Channel::Test, None).unwrap();
+        assert!(!auto_core_test_eligible(&prefs, &target, &candidate, Some("2.0.0-test.10")));
+        prefs.auto_core_test = Some(target.clone());
+        assert!(auto_core_test_eligible(&prefs, &target, &candidate, Some("2.0.0-test.10")));
+        assert!(!auto_core_test_eligible(&prefs, &other, &candidate, Some("2.0.0-test.10")));
+        assert!(!auto_core_test_eligible(&prefs, &target, &candidate, Some("2.0.0-preview.1")));
+        prefs.last_auto_core_attempt = Some(AutoCoreAttempt { target: target.clone(), tag: candidate.release.tag_name.clone() });
+        let restored = serde_json::from_str::<Preferences>(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert!(!auto_core_test_eligible(&restored, &target, &candidate, Some("2.0.0-test.10")));
+        assert!(auto_core_test_eligible(&restored, &target, &newer, Some("2.0.0-test.10")));
     }
 
     #[test]

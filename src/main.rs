@@ -964,6 +964,13 @@ impl eframe::App for App {
         // 后端服务存活：本地端口探测很便宜，但内部按 1.5s 节流，别每帧连一次
         let service_was_busy = self.svc.busy();
         self.svc.scan(false);
+        let auto_core_version = kernel::updater::fresh_core_version(
+            self.snapshot.as_deref().map(|s| s.version.as_str()),
+            self.conn_ok,
+            self.last_ok_at.map(|t| t.elapsed()),
+            Duration::from_secs(self.poll_secs.saturating_add(6)),
+        );
+        self.sui.updater.tick_core_auto(&ctx, auto_core_version, &mut self.svc);
         if self.svc.local {
             ctx.request_repaint_after(Duration::from_millis(if self.svc.busy() || self.svc.core_recovery_pending() || self.svc.starting.is_some() { 200 } else { 1500 }));
         }

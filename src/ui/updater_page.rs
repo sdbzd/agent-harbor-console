@@ -1,6 +1,6 @@
-use crate::kernel::updater::{self, Candidate, Channel, Component, Preferences, Release};
+use crate::kernel::updater::{self, AutoCoreAttempt, AutoCoreTarget, Candidate, Channel, Component, Preferences, Release};
 use egui::Ui;
-use std::{path::PathBuf, sync::mpsc};
+use std::{path::PathBuf, sync::mpsc, time::{Duration, Instant}};
 
 type CheckRow = (Component, Result<Vec<Release>, String>);
 type CheckResult = Vec<CheckRow>;
@@ -52,6 +52,11 @@ fn check_failure(component: Component) -> &'static str {
         Component::Core => "未能读取 Harbor Core 的 GitHub Release。请检查到 GitHub 的网络连接后重试。",
     }
 }
+const AUTO_CORE_CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
+enum AutoWork {
+    Check(AutoCoreTarget, mpsc::Receiver<Result<Vec<Release>, String>>),
+    Stage(AutoCoreTarget, Candidate, mpsc::Receiver<Result<PathBuf, String>>),
+}
 pub struct UpdateUi {
     prefs: Preferences,
     checks: Option<mpsc::Receiver<CheckRow>>,
@@ -61,10 +66,12 @@ pub struct UpdateUi {
     staged_candidate: Option<Candidate>,
     confirm_install: bool,
     message: Option<String>,
+    auto: Option<AutoWork>,
+    next_auto_check: Option<Instant>,
 }
 impl Default for UpdateUi {
     fn default() -> Self {
-        Self { prefs: Preferences::load(), checks: None, results: Vec::new(), staging: None, staged: None, staged_candidate: None, confirm_install: false, message: None }
+        Self { prefs: Preferences::load(), checks: None, results: Vec::new(), staging: None, staged: None, staged_candidate: None, confirm_install: false, message: None, auto: None, next_auto_check: None }
     }
 }
 impl UpdateUi {
@@ -76,7 +83,7 @@ impl UpdateUi {
         ctx: &egui::Context,
         discover: impl Fn(Component) -> Result<Vec<Release>, String> + Send + Sync + 'static,
     ) {
-        if self.checks.is_some() || self.staging.is_some() { return; }
+        if self.checks.is_some() || self.staging.is_some() || self.auto.is_some() { return; }
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         self.checks = Some(rx);
@@ -118,11 +125,93 @@ impl UpdateUi {
             }
         }
     }
+    pub fn tick_core_auto(&mut self, ctx: &egui::Context, current: Option<&str>, svc: &mut crate::gwsrv::Svc) {
+        if self.prefs.selected_channel() != Channel::Test || self.prefs.auto_core_test.is_none() {
+            self.auto = None;
+            return;
+        }
+        let local = svc.owned_core_target();
+        let scope = &self.prefs.auto_core_test;
+        let can_continue = local.is_some() && &local == scope &&
+            updater::current_for_channel(Component::Core, Channel::Test, current).is_some();
+        if let Some(work) = self.auto.take() {
+            match work {
+                AutoWork::Check(target, rx) => match rx.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) => self.auto = Some(AutoWork::Check(target, rx)),
+                    Err(mpsc::TryRecvError::Disconnected) | Ok(Err(_)) => {
+                        self.message = Some("Core 测试通道自动检查失败；下次例行检查前不会反复请求。".into());
+                    }
+                    Ok(Ok(releases)) => {
+                        let selected = updater::select_newer(Component::Core, &releases, Channel::Test, current);
+                        self.results.retain(|(component, _)| *component != Component::Core);
+                        self.results.push((Component::Core, Ok(releases)));
+                        if let Some(candidate) = selected.filter(|c| can_continue &&
+                            local.as_ref() == Some(&target) &&
+                            updater::auto_core_test_eligible(&self.prefs, &target, c, current))
+                        {
+                            // Persist before the download to avoid hammering a bad
+                            // revision after a refresh, failed install, or relaunch.
+                            let previous = self.prefs.last_auto_core_attempt.replace(AutoCoreAttempt {
+                                target: target.clone(), tag: candidate.release.tag_name.clone(),
+                            });
+                            if let Err(e) = self.prefs.save() {
+                                self.prefs.last_auto_core_attempt = previous;
+                                self.message = Some(format!("自动升级未开始，无法保存版本尝试记录：{e}"));
+                                return;
+                            }
+                            let (tx, rx) = mpsc::channel();
+                            let c = candidate.clone();
+                            let repaint = ctx.clone();
+                            std::thread::spawn(move || { let _ = tx.send(updater::stage(&c)); repaint.request_repaint(); });
+                            self.auto = Some(AutoWork::Stage(target, candidate, rx));
+                            self.message = Some("正在自动下载并校验 Core 测试版。".into());
+                        }
+                    }
+                },
+                AutoWork::Stage(target, candidate, rx) => match rx.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) => self.auto = Some(AutoWork::Stage(target, candidate, rx)),
+                    Err(mpsc::TryRecvError::Disconnected) | Ok(Err(_)) => {
+                        self.message = Some("Core 测试版自动下载未通过；不会自动重试同一版本，可手动下载。".into());
+                    }
+                    Ok(Ok(path)) => {
+                        let result = if can_continue && local.as_ref() == Some(&target) &&
+                            updater::core_install_eligible(&candidate, current)
+                        {
+                            svc.begin_core_install(candidate.clone(), path.clone(), current.unwrap().to_owned())
+                        } else { Err("本机内核已变化或不再就绪，未自动安装。".into()) };
+                        self.staged = Some(path);
+                        self.staged_candidate = Some(candidate);
+                        self.confirm_install = false;
+                        self.message = Some(match result {
+                            Ok(()) => "Core 测试版已完成校验并开始安装。请保留 Console，结果见服务状态。".into(),
+                            Err(e) => e,
+                        });
+                    }
+                },
+            }
+            return;
+        }
+        if can_continue && self.checks.is_none() && self.staging.is_none() &&
+            self.next_auto_check.is_none_or(|next| Instant::now() >= next)
+        {
+            let target = local.unwrap();
+            self.next_auto_check = Some(Instant::now() + AUTO_CORE_CHECK_INTERVAL);
+            let (tx, rx) = mpsc::channel();
+            let repaint = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(updater::discover(Component::Core));
+                repaint.request_repaint();
+            });
+            self.auto = Some(AutoWork::Check(target, rx));
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui, core_version: Option<&str>, mut svc: Option<&mut crate::gwsrv::Svc>) {
-        let busy = self.checks.is_some() || self.staging.is_some() || svc.as_ref().is_some_and(|s| s.busy());
+        let busy = self.checks.is_some() || self.staging.is_some() || self.auto.is_some() ||
+            svc.as_ref().is_some_and(|s| s.busy());
         ui.label("软件更新 · GitHub Release");
         let mut channel = self.prefs.selected_channel();
-        ui.small("仅手动检查；切换通道不会自动联网。");
+        ui.small("默认仅手动检查；正式版、预览版和 Console 不自动升级。");
         ui.add_enabled_ui(!busy, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for choice in [Channel::Stable, Channel::Preview, Channel::Test] {
@@ -133,6 +222,8 @@ impl UpdateUi {
         if channel != self.prefs.selected_channel() {
             self.prefs.channel = Some(channel);
             self.prefs.automatic = false;
+            self.prefs.auto_core_test = None;
+            self.next_auto_check = None;
             self.prefs.experimental = channel != Channel::Stable;
             self.results.clear();
             self.staged = None;
@@ -141,13 +232,40 @@ impl UpdateUi {
             self.message = Some("通道已切换，请手动检查更新。".into());
             if let Err(e) = self.prefs.save() { self.message = Some(e); }
         }
+        if channel == Channel::Test && cfg!(windows) {
+            let target = svc.as_ref().and_then(|s| s.owned_core_target())
+                .filter(|_| updater::current_for_channel(Component::Core, Channel::Test, core_version).is_some());
+            let before = self.prefs.auto_core_test.clone();
+            let mut enabled = before.is_some();
+            if ui.add_enabled(enabled || target.is_some(), egui::Checkbox::new(
+                &mut enabled, "自动检查并升级由本 Console 启动的 Core 测试版",
+            )).changed() {
+                self.prefs.auto_core_test = if enabled { target } else { None };
+                self.next_auto_check = None;
+                if !enabled { self.auto = None; }
+                self.message = Some(if enabled {
+                    "已启用本机该部署的 Core 测试版自动升级。"
+                } else {
+                    "已关闭后续自动检查和安装；已开始的安装会安全完成。"
+                }.into());
+                if let Err(e) = self.prefs.save() {
+                    if enabled { self.prefs.auto_core_test = before; }
+                    self.message = Some(if enabled {
+                        format!("未启用自动升级，设置保存失败：{e}")
+                    } else {
+                        format!("本次会话已关闭，但无法保存；请处理设置文件后再重开 Console：{e}")
+                    });
+                }
+            }
+            ui.small("仅此部署、仅 Console 打开时约每 30 分钟检查；先校验，再等待请求结束。同一版本自动尝试一次。");
+        }
         if ui.add_enabled(!busy && cfg!(windows), egui::Button::new("检查更新")).clicked() { self.check(ui.ctx()); }
         if self.checks.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(format!("正在从 GitHub 检查{}…", channel_name(channel)));
             });
-        } else if self.staging.is_some() {
+        } else if self.staging.is_some() || self.auto.is_some() {
             ui.spinner();
         }
         ui.label(format!("Console 当前版本：{}", env!("HARBOR_CONSOLE_BUILD_VERSION")));
@@ -324,7 +442,7 @@ mod tests {
             let mut ui = UpdateUi {
                 prefs: Preferences { channel: Some(Channel::Test), ..Preferences::default() }, checks: None, results: Vec::new(),
                 staging: None, staged: None, staged_candidate: None,
-                confirm_install: false, message: None,
+                confirm_install: false, message: None, auto: None, next_auto_check: None,
             };
             let calls = Arc::new(Mutex::new(Vec::new()));
             let count = calls.clone();

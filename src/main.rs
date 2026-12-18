@@ -965,7 +965,7 @@ impl eframe::App for App {
         let service_was_busy = self.svc.busy();
         self.svc.scan(false);
         if self.svc.local {
-            ctx.request_repaint_after(Duration::from_millis(if self.svc.busy() || self.svc.starting.is_some() { 200 } else { 1500 }));
+            ctx.request_repaint_after(Duration::from_millis(if self.svc.busy() || self.svc.core_recovery_pending() || self.svc.starting.is_some() { 200 } else { 1500 }));
         }
         if let Some(result) = self.svc.msg.take() {
             // An outstanding status request may belong to the process before restart.

@@ -70,6 +70,7 @@ pub(super) struct OwnedChild {
     child: Child,
     control: Option<Control>,
     ready: bool,
+    pub(super) pending_recovery: Option<Recovery>,
     pub(super) exe: PathBuf,
     pub(super) dir: PathBuf,
 }
@@ -97,7 +98,9 @@ impl OwnedChild {
         }
     }
 
-    pub(super) fn can_drain(&self) -> bool { self.ready && self.control.is_some() }
+    pub(super) fn can_drain(&self) -> bool {
+        self.ready && self.control.is_some() && self.pending_recovery.is_none()
+    }
 }
 
 /// Uses a system RNG (Guid.NewGuid on Windows). A launch that cannot obtain a
@@ -152,7 +155,7 @@ pub(super) fn spawn(mut cmd: Command, exe: PathBuf, dir: PathBuf, log: File) -> 
         });
         Some(Control { input, replies })
     } else { None };
-    Ok(OwnedChild { child, control, ready: false, exe, dir })
+    Ok(OwnedChild { child, control, ready: false, pending_recovery: None, exe, dir })
 }
 
 fn capture(mut command: Command, timeout: Duration) -> Result<String, String> {
@@ -350,42 +353,56 @@ fn x64_pe(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Require an authenticated prepare and committed-before-exit sequence. Never
-/// kill the old process, and do not keep the admission gate drained after an abort.
-fn drain(c: &mut OwnedChild) -> Result<(), String> {
-    let io = c.control.as_mut().filter(|_| c.ready).ok_or("Current Core does not support owned drain")?;
-    io.send("prepare\n")?;
+/// Require an authenticated prepare and committed-before-exit sequence.
+/// A lost commit might still stop the child later. An installer may resume
+/// that exact old image, but never replace it on ambiguous evidence.
+struct DrainError { message: String, maybe_committed: bool }
+impl DrainError {
+    fn safe(message: impl Into<String>) -> Self { Self { message: message.into(), maybe_committed: false } }
+    fn uncertain(message: impl Into<String>) -> Self { Self { message: message.into(), maybe_committed: true } }
+}
+fn drain(c: &mut OwnedChild) -> Result<(), DrainError> {
+    let io = c.control.as_mut().filter(|_| c.ready).ok_or_else(|| DrainError::safe("Current Core does not support owned drain"))?;
+    io.send("prepare\n").map_err(DrainError::safe)?;
     let epoch = match io.recv(ACK_WINDOW) {
         Ok(Reply::Prepared(e)) if e != 0 => e,
-        Ok(_) => return Err("Core refused to begin drain; installation skipped".into()),
+        Ok(_) => return Err(DrainError::safe("Core refused to begin drain; installation skipped")),
         Err(e) => {
             // Closing stdin cancels a prepare whose reply was lost.
             c.control = None; c.ready = false;
-            return Err(e);
+            return Err(DrainError::safe(e));
         }
     };
     let until = Instant::now() + DRAIN_WINDOW;
-    let committed = (|| {
-        while Instant::now() < until {
-            io.send(&format!("commit {epoch}\n"))?;
-            match io.recv(ACK_WINDOW)? {
-                Reply::Committed => return Ok(()),
-                Reply::Busy => thread::sleep(POLL),
-                Reply::Stale => return Err("Core drain expired; installation skipped".into()),
-                _ => return Err("Unexpected Core drain reply; installation skipped".into()),
-            }
+    let committed = loop {
+        if Instant::now() >= until {
+            break Err(DrainError::safe("Active Core requests did not finish in the allotted time; installation skipped"));
         }
-        Err("Active Core requests did not finish in the allotted time; installation skipped".into())
-    })();
-    if let Err(e) = committed {
+        // Even an interrupted write may have delivered the whole command.
+        if let Err(e) = io.send(&format!("commit {epoch}\n")) {
+            break Err(DrainError::uncertain(e));
+        }
+        match io.recv(ACK_WINDOW) {
+            Ok(Reply::Committed) => break Ok(()),
+            Ok(Reply::Busy) => thread::sleep(POLL),
+            Ok(Reply::Stale) => break Err(DrainError::safe("Core drain expired; installation skipped")),
+            Ok(_) => break Err(DrainError::uncertain("Unexpected Core drain reply; installation skipped")),
+            Err(e) => break Err(DrainError::uncertain(e)),
+        }
+    };
+    if let Err(mut error) = committed {
         let cancelled = io.send(&format!("cancel {epoch}\n")).and_then(|_| io.recv(ACK_WINDOW));
-        if cancelled != Ok(Reply::Cancelled(epoch)) && cancelled != Ok(Reply::Stale) {
+        if cancelled == Ok(Reply::Cancelled(epoch)) {
+            error.maybe_committed = false;
+        } else if cancelled != Ok(Reply::Stale) || error.maybe_committed {
             c.control = None; c.ready = false;
         }
-        return Err(e);
+        return Err(error);
     }
-    let status = wait_exit(c, EXIT_WINDOW)?;
-    if !status.success() { return Err(format!("Core shutdown reported {status}; executable not replaced")); }
+    let status = wait_exit(c, EXIT_WINDOW).map_err(DrainError::uncertain)?;
+    if !status.success() {
+        return Err(DrainError::uncertain(format!("Core shutdown reported {status}; executable not replaced")));
+    }
     Ok(())
 }
 
@@ -402,13 +419,29 @@ fn listen_ready(port: u16) -> bool {
         .is_ok_and(|v| v.get("status").and_then(|v| v.as_str()) == Some("ok"))
 }
 
+fn listener_owned(pid: u32, port: u16) -> Result<(), String> {
+    let mut cmd = windows_powershell(r#"
+$ErrorActionPreference='Stop'
+# NetTCPIP resides under System32, beside Windows PowerShell.
+$mod=Join-Path $PSHOME 'Modules\NetTCPIP\NetTCPIP.psd1'
+Import-Module -Name $mod -ErrorAction Stop
+$owners=@(Get-NetTCPConnection -LocalPort ([int]$env:AH_PORT) -State Listen |
+  Where-Object { $_.LocalAddress -in @('127.0.0.1','0.0.0.0','::','::ffff:127.0.0.1') } |
+  Select-Object -ExpandProperty OwningProcess -Unique)
+if($owners.Count -ne 1 -or $owners[0] -ne [int]$env:AH_OWNER_PID){throw 'Loopback listener does not belong to the owned Core'}
+"#)?;
+    cmd.env("AH_PORT", port.to_string()).env("AH_OWNER_PID", pid.to_string());
+    capture(cmd, Duration::from_secs(8)).map(|_| ())
+}
+
 fn startup(c: &mut OwnedChild, port: u16) -> Result<(), String> {
     let until = Instant::now() + READY_WINDOW;
     while Instant::now() < until {
         if let Some(exit) = c.try_wait().map_err(|e| e.to_string())? { return Err(format!("Updated Core exited: {exit}")); }
         c.observe_ready();
-        if c.can_drain() && listen_ready(port) && c.try_wait().map_err(|e| e.to_string())?.is_none() {
-            return Ok(());
+        if c.can_drain() && listen_ready(port) {
+            listener_owned(c.id(), port)?;
+            if c.try_wait().map_err(|e| e.to_string())?.is_none() && listen_ready(port) { return Ok(()); }
         }
         thread::sleep(POLL);
     }
@@ -457,6 +490,7 @@ pub(super) fn install(
     if exe != dir.join(EXE_NAME) || candidates(&dir) != [exe.clone()] || port_from_config(&dir) != port {
         return Err("Core update requires one ordinary portable executable and the original deployment directory/port".into());
     }
+    listener_owned(running.id(), port)?;
     let _lock = Lock::take(&dir)?;
     let stage = Stage::new(&dir)?;
     let old_sha = file_sha(&exe)?;
@@ -468,14 +502,23 @@ pub(super) fn install(
     }
     check_version(&stage.incoming, &stage.root, &candidate.release.tag_name)?;
 
-    if let Err(e) = drain(running) {
-        // If a commit reply was interrupted or the old exit was unclean, never
-        // replace it. Restart the identical image only if exit is confirmed.
-        if running.try_wait().ok().flatten().is_some() {
+    if let Err(error) = drain(running) {
+        // A blocked or failed commit is never permission to replace. If a
+        // command could have committed but we didn't see its outcome, wait
+        // for the original child to exit and restart its verified image.
+        let reason = error.message;
+        let exited = if error.maybe_committed {
+            wait_exit(running, EXIT_WINDOW).is_ok()
+        } else { running.try_wait().ok().flatten().is_some() };
+        if exited {
             *child = None;
-            return Err(restore_old(child, &exe, &dir, port, &old_sha, e));
+            return Err(restore_old(child, &exe, &dir, port, &old_sha, reason));
         }
-        return Err(e);
+        if error.maybe_committed {
+            running.pending_recovery = Some(Recovery { exe, dir, port, old_sha, reason: reason.clone() });
+            return Err(format!("{reason}; no files changed. Watching for late old-process exit; keep Console open."));
+        }
+        return Err(reason);
     }
     *child = None;
     let attempt = (|| {
@@ -503,6 +546,15 @@ pub(super) fn install(
             }
             Err(restore_old(child, &exe, &dir, port, &old_sha, e))
         }
+    }
+}
+
+pub(super) struct Recovery { exe: PathBuf, dir: PathBuf, port: u16, old_sha: String, reason: String }
+impl Recovery {
+    pub(super) fn recover(self) -> (Option<OwnedChild>, String) {
+        let mut child = None;
+        let message = restore_old(&mut child, &self.exe, &self.dir, self.port, &self.old_sha, self.reason);
+        (child, message)
     }
 }
 
@@ -581,6 +633,118 @@ try {
             }
             fs::remove_file(&path).unwrap();
         }
+    }
+
+    #[test]
+    fn end_to_end_owned_core_update_and_failed_start_rollback() {
+        use crate::kernel::{service::{Svc, SvcAction}, updater::{Asset, Component, Release}};
+        let root = Stage::new(&std::env::temp_dir()).unwrap();
+        // Freely allocated loopback port; no use of a default or live gateway.
+        let held = std::net::TcpListener::bind(("127.0.0.1",0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let config = format!("server:\n  host: 127.0.0.1\n  port: {port}\n");
+        fs::write(root.root.join("config.yaml"), &config).unwrap();
+        fs::write(root.root.join("runtime.db"), b"fixture-db").unwrap();
+        let source = root.root.join("owned_fixture.rs");
+        fs::write(&source, include_str!("../../../tests/fixtures/owned_core_fixture.rs.txt")).unwrap();
+
+        fn compile(source: &Path, bin: &Path, version: &str, fail: bool) {
+            let mut c = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+            c.arg("--edition=2021").arg(source).arg("-o").arg(bin)
+                .env("AH_FIXTURE_VERSION", version).env("AH_FIXTURE_FAIL_START", if fail {"1"} else {"0"})
+                .creation_flags(NO_WINDOW);
+            capture(c, Duration::from_secs(60)).unwrap();
+        }
+        fn package(out: &Path, bin: &Path, tag: &str) -> (PathBuf, Candidate) {
+            let name = format!("agent-harbor-{tag}-windows-x64-portable.zip");
+            let archive = out.join(&name);
+            let mut cmd = windows_powershell(r#"
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zip=[IO.Compression.ZipFile]::Open($env:AH_ZIP,[IO.Compression.ZipArchiveMode]::Create)
+try {
+ [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$env:AH_BIN,'free-agent-gateway.exe') | Out-Null
+} finally { $zip.Dispose() }
+"#).unwrap();
+            cmd.env("AH_ZIP", &archive).env("AH_BIN", bin);
+            capture(cmd, STAGE_WINDOW).unwrap();
+            let sha = file_sha(&archive).unwrap();
+            let url = format!("https://github.com/sdbzd/agent-harbor/releases/download/{tag}/{name}");
+            let asset = Asset { name, size: fs::metadata(&archive).unwrap().len(),
+                browser_download_url: url, digest: Some(format!("sha256:{sha}")) };
+            let release = Release { tag_name: tag.into(), published_at: None, target_commitish: "fixture".into(),
+                prerelease: true, draft: false, assets: vec![asset.clone()], body: None };
+            (archive, Candidate { component: Component::Core, release, asset, sha256: sha })
+        }
+        struct Running(Svc);
+        impl Drop for Running {
+            fn drop(&mut self) {
+                if let Some(ref mut c) = self.0.child { let _ = stop_failed_candidate(c); }
+            }
+        }
+        fn poll(svc: &mut Svc) -> Result<String, String> {
+            let until = Instant::now() + Duration::from_secs(130);
+            while Instant::now() < until {
+                svc.scan(false);
+                if !svc.busy() {
+                    let msg = svc.msg.take().expect("completed operation receipt");
+                    let ready = Instant::now() + Duration::from_secs(12);
+                    while Instant::now() < ready {
+                        svc.scan(false);
+                        if listen_ready(svc.port) { svc.observe_api(true); }
+                        if svc.can_install_core() { return msg; }
+                        thread::sleep(POLL);
+                    }
+                    panic!("owned synthetic Gateway failed readiness: {msg:?}");
+                }
+                thread::sleep(POLL);
+            }
+            panic!("owned synthetic operation timed out");
+        }
+        // Place packaged fixtures outside the deployment, as a real staged download would be.
+        let files = Stage::new(&std::env::temp_dir()).unwrap();
+        let target = root.root.join(EXE_NAME);
+        let newer = files.root.join("newer.exe");
+        let bad = files.root.join("broken-start.exe");
+        compile(&source, &target, "1.0.0-test.1", false);
+        compile(&source, &newer, "1.0.0-test.2", false);
+        compile(&source, &bad, "1.0.0-test.3", true);
+        let old_sha = file_sha(&target).unwrap();
+        let new_sha = file_sha(&newer).unwrap();
+        let (zip, candidate) = package(&files.root, &newer, "v1.0.0-test.2");
+        let (bad_zip, bad_candidate) = package(&files.root, &bad, "v1.0.0-test.3");
+        let mut app = Running(Svc::new(&root.root));
+        drop(held);
+        app.0.begin(SvcAction::Start).unwrap();
+        poll(&mut app.0).unwrap();
+        let original_pid = app.0.child.as_ref().unwrap().id();
+
+        let mut corrupt = candidate.clone();
+        corrupt.sha256 = "0".repeat(64);
+        corrupt.asset.digest = Some(format!("sha256:{}", corrupt.sha256));
+        app.0.begin_core_install(corrupt, zip.clone(), "1.0.0-test.1".into()).unwrap();
+        assert!(poll(&mut app.0).unwrap_err().contains("SHA-256 mismatch"));
+        assert_eq!(app.0.child.as_ref().unwrap().id(), original_pid);
+        assert_eq!(file_sha(&target).unwrap(), old_sha);
+
+        let marker = root.root.join("simulate-lost-commit");
+        fs::write(&marker, b"fixture only").unwrap();
+        app.0.begin_core_install(candidate.clone(), zip.clone(), "1.0.0-test.1".into()).unwrap();
+        assert!(poll(&mut app.0).unwrap_err().contains("previous Core restored and healthy"));
+        assert_ne!(app.0.child.as_ref().unwrap().id(), original_pid);
+        assert_eq!(file_sha(&target).unwrap(), old_sha);
+        fs::remove_file(marker).unwrap();
+
+        app.0.begin_core_install(candidate, zip, "1.0.0-test.1".into()).unwrap();
+        assert!(poll(&mut app.0).unwrap().contains("v1.0.0-test.2"));
+        assert_eq!(file_sha(&target).unwrap(), new_sha);
+
+        app.0.begin_core_install(bad_candidate, bad_zip, "1.0.0-test.2".into()).unwrap();
+        assert!(poll(&mut app.0).unwrap_err().contains("previous Core restored and healthy"));
+        assert_eq!(file_sha(&target).unwrap(), new_sha);
+        assert_eq!(fs::read_to_string(root.root.join("config.yaml")).unwrap(), config);
+        assert_eq!(fs::read(root.root.join("runtime.db")).unwrap(), b"fixture-db");
     }
 
     #[test]

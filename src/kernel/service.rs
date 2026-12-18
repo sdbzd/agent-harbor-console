@@ -202,6 +202,12 @@ impl Svc {
     pub fn has_child(&self) -> bool { self.child.is_some() }
 
     pub fn core_install_busy(&self) -> bool { self.operation == Some(SvcAction::InstallCore) }
+    pub fn core_recovery_pending(&self) -> bool {
+        #[cfg(windows)]
+        { self.child.as_ref().is_some_and(|c| c.pending_recovery.is_some()) }
+        #[cfg(not(windows))]
+        { false }
+    }
 
     pub fn can_install_core(&self) -> bool {
         #[cfg(windows)]
@@ -291,7 +297,7 @@ impl Svc {
     }
 
     pub fn begin(&mut self, action: SvcAction) -> Result<(), String> {
-        if !self.local || self.busy() { return Err("Local service operation unavailable or already running".into()); }
+        if !self.local || self.busy() || self.core_recovery_pending() { return Err("Local service operation unavailable while update/recovery is pending".into()); }
         if !matches!(action, SvcAction::Start | SvcAction::Stop | SvcAction::Restart) { return Err("Invalid service operation".into()); }
         if action == SvcAction::Start && (self.child.is_some() || self.running || self.starting.is_some()) {
             return Err("Gateway already running or starting".into());
@@ -351,6 +357,20 @@ impl Svc {
             child.observe_ready();
             match child.try_wait() {
                 Ok(Some(status)) => {
+                    #[cfg(windows)]
+                    if let Some(restore) = child.pending_recovery.take() {
+                        let (tx, rx) = mpsc::channel();
+                        self.child = None;
+                        self.op_rx = Some(rx);
+                        self.operation = Some(SvcAction::InstallCore);
+                        self.msg = Some(Err("内核迟到退出，正在重启已校验的原版本。".into()));
+                        std::thread::spawn(move || {
+                            let (child, message) = restore.recover();
+                            let launched = child.is_some();
+                            let _ = tx.send(Operation { child, launched, result: Err(message) });
+                        });
+                        return;
+                    }
                     self.child = None;
                     self.starting = None;
                     self.api_ok = false;

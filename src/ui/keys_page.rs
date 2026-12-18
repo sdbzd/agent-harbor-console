@@ -207,6 +207,26 @@ impl KeysUi {
         (key.operator_disabled, key.disabled_by_config, key.in_flight)
     }
 
+    /// Grouped Keys control. The list deliberately exposes status only.
+    fn key_switch_widget(&self, ui: &mut egui::Ui, p: &ProviderView, k: &KeyView) -> (egui::Response, bool) {
+        let (runtime_disabled, config_disabled, _) = self.key_display(&p.name, k);
+        let prov_on = p.computed_status != "disabled" && p.status != "disabled"
+            && (runtime_disabled.is_some() || self.provider_on(&p.name));
+        let displayed_off = runtime_disabled.unwrap_or_else(|| self.key_off(&p.name, &k.key_id));
+        let displayed_on = prov_on && !displayed_off;
+        let toggle_allowed = prov_on && self.key_runtime_accessible && self.key_switch.is_none()
+            && config_disabled == Some(false) && runtime_disabled.is_some() && !k.key_id.is_empty();
+        let tip = if !prov_on { i18n::t("渠道已停用，密钥一并停用") }
+            else if config_disabled == Some(true) { i18n::t("配置文件停用，需显式修改配置才能恢复") }
+            else if !self.key_runtime_accessible { i18n::t("网关未连接或未通过管理认证，不能切换密钥") }
+            else if config_disabled.is_none() || runtime_disabled.is_none() { i18n::t("仅本地配置，运行态未确认") }
+            else if self.key_switch.is_some() { i18n::t("密钥启停状态正在确认…") }
+            else { i18n::t("启用 / 停用密钥（由网关处理）") };
+        let response = confirmed_switch_sized(ui, displayed_on, 26.0, 15.0, toggle_allowed)
+            .on_hover_text(tip).on_disabled_hover_text(tip);
+        (response, displayed_on)
+    }
+
     pub(crate) fn observe_key_snapshot(&mut self, snap: &Snapshot) {
         let Some(start) = snap.sample_started else { return; };
         self.key_reads.retain(|_, states| {
@@ -831,21 +851,8 @@ fn key_row(
                 // Do not update the displayed state from the clicked value. Only a
                 // confirmed server response (or a fresh snapshot) may replace it.
                 let (runtime_disabled, config_disabled, in_flight) = kui.key_display(&p.name, k);
-                let prov_on = p.computed_status != "disabled" && p.status != "disabled"
-                    && (runtime_disabled.is_some() || kui.provider_on(&p.name));
-                let displayed_off = runtime_disabled.unwrap_or_else(|| kui.key_off(&p.name, &k.key_id));
-                let displayed_on = prov_on && !displayed_off;
-                let toggle_allowed = prov_on && kui.key_runtime_accessible && kui.key_switch.is_none()
-                    && config_disabled == Some(false) && runtime_disabled.is_some() && !k.key_id.is_empty();
-                let tip = if !prov_on { i18n::t("渠道已停用，密钥一并停用") }
-                    else if config_disabled == Some(true) { i18n::t("配置文件停用，需显式修改配置才能恢复") }
-                    else if !kui.key_runtime_accessible { i18n::t("网关未连接或未通过管理认证，不能切换密钥") }
-                    else if config_disabled.is_none() || runtime_disabled.is_none() { i18n::t("仅本地配置，运行态未确认") }
-                    else if kui.key_switch.is_some() { i18n::t("密钥启停状态正在确认…") }
-                    else { i18n::t("启用 / 停用密钥（由网关处理）") };
-                let changed = confirmed_switch_sized(ui, displayed_on, 26.0, 15.0, toggle_allowed)
-                    .on_hover_text(tip).on_disabled_hover_text(tip).changed();
-                if changed {
+                let (response, displayed_on) = kui.key_switch_widget(ui, p, k);
+                if response.changed() {
                     if let Err(err) = kui.send_key_switch(ui.ctx(), base, &p.name, &k.masked, &k.key_id, displayed_on) {
                         let _ = act_tx.send(Err(err));
                     }
@@ -1460,5 +1467,89 @@ mod key_switch_ui_tests {
         snapshot.providers[0].keys[0].operator_disabled = Some(true);
         ui.observe_key_snapshot(&snapshot);
         assert_eq!(ui.key_display("p", &snapshot.providers[0].keys[0]), (Some(true), None, Some(0)));
+    }
+
+    fn click_event(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+        vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        }]
+    }
+
+    fn frame(ctx: &egui::Context, ui: &KeysUi, provider: &ProviderView, key: &KeyView,
+             events: Vec<egui::Event>) -> (egui::Pos2, Option<bool>, bool) {
+        let mut clicked = None;
+        let mut rect = egui::Rect::NOTHING;
+        let output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 460.0))),
+            events, ..Default::default()
+        }, |root| {
+            egui::CentralPanel::default().show_inside(root, |root| {
+                let (resp, desired_disabled) = ui.key_switch_widget(root, provider, key);
+                rect = resp.rect;
+                clicked = resp.changed().then_some(desired_disabled);
+            });
+        });
+        fn track_color(shape: &egui::Shape, rect: egui::Rect) -> Option<Color32> {
+            match shape {
+                egui::Shape::Rect(b) if b.rect == rect && b.rect.size() == egui::vec2(26.0, 15.0) => Some(b.fill),
+                egui::Shape::Vec(items) => items.iter().find_map(|item| track_color(item, rect)),
+                _ => None,
+            }
+        }
+        let color = output.shapes.iter().find_map(|shape| track_color(&shape.shape, rect))
+            .expect("actual shared grouped key switch painted its track");
+        (rect.center(), clicked, color == GREEN)
+    }
+
+    #[test]
+    fn grouped_key_switch_click_waits_for_authoritative_result() {
+        let ctx = egui::Context::default();
+        let mut state = KeysUi { key_runtime_accessible: true, ..Default::default() };
+        let provider = ProviderView { name: "one".into(), ..Default::default() };
+        let key = KeyView { key_id: "fp".into(), operator_disabled: Some(false),
+            disabled_by_config: Some(false), ..Default::default() };
+        let (pos, click, on) = frame(&ctx, &state, &provider, &key, vec![]);
+        assert_eq!((click, on), (None, true));
+        assert_eq!(frame(&ctx, &state, &provider, &key, click_event(pos, true)).1, None);
+        let (_, desired, on) = frame(&ctx, &state, &provider, &key, click_event(pos, false));
+        assert_eq!((desired, on), (Some(true), true), "send disable but still paint confirmed enabled");
+
+        // Use the same result receiver consumed by App. No network or desktop input.
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.key_switch = Some(PendingKeySwitch {
+            provider: provider.name.clone(), fingerprint: key.key_id.clone(), masked: "masked".into(),
+            desired: desired.unwrap(), rx,
+        });
+        frame(&ctx, &state, &provider, &key, click_event(pos, true));
+        assert_eq!(frame(&ctx, &state, &provider, &key, click_event(pos, false)).1, None);
+        tx.send(crate::gateway::KeyToggleUpdate {
+            live_completed_at: Instant::now(), write: Ok(GatePersistence::AppliedNotSaved),
+            live: Ok(crate::gateway::KeyOperatorState { disabled: true, disabled_by_config: Some(false),
+                in_flight: Some(1) }),
+        }).unwrap();
+        assert_eq!(state.poll_key_switch().unwrap().unwrap().1, AMBER);
+        let (_, click, on) = frame(&ctx, &state, &provider, &key, vec![]);
+        assert_eq!((click, on), (None, false));
+        // The list uses this same authoritative state and displays its drain count.
+        let (disabled, _, count) = state.key_display(&provider.name, &key);
+        assert_eq!(draining_count(disabled, count), Some(1));
+    }
+
+    #[test]
+    fn grouped_key_switch_cannot_click_config_locked_or_unsupported() {
+        let provider = ProviderView { name: "one".into(), ..Default::default() };
+        for (disabled, config, accessible) in [
+            (Some(true), Some(true), true), (Some(false), None, true),
+            (None, Some(false), true), (Some(false), Some(false), false),
+        ] {
+            let ctx = egui::Context::default();
+            let state = KeysUi { key_runtime_accessible: accessible, ..Default::default() };
+            let key = KeyView { key_id: "fp".into(), operator_disabled: disabled,
+                disabled_by_config: config, ..Default::default() };
+            let (pos, _, on) = frame(&ctx, &state, &provider, &key, vec![]);
+            frame(&ctx, &state, &provider, &key, click_event(pos, true));
+            let (_, desired, newly_on) = frame(&ctx, &state, &provider, &key, click_event(pos, false));
+            assert_eq!((desired, newly_on), (None, on));
+        }
     }
 }

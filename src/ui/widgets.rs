@@ -11,6 +11,18 @@ use egui::{
 };
 use egui_extras::{Column, TableBuilder};
 
+/// Four-point strip; exact quantities remain in the adjoining text.
+pub(crate) fn metric_strip(ui: &mut Ui, width: f32, ratio: f32, color: Color32) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width.max(1.0), 10.0), Sense::hover());
+    let track = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), 4.0));
+    ui.painter().rect_filled(track, 2.0, SECONDARY);
+    let fill = track.width() * ratio.clamp(0.0, 1.0);
+    if fill > 0.0 {
+        ui.painter().rect_filled(Rect::from_min_size(track.min, Vec2::new(fill, 4.0)), 2.0, color);
+    }
+    response
+}
+
 /// Freshness marker for independently cached data.
 pub fn fetch_freshness<T>(ui: &mut Ui, data: &crate::gateway::Fetcher<T>) {
     ui.horizontal_wrapped(|ui| {

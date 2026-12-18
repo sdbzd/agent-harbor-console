@@ -75,14 +75,25 @@ pub fn show(
                         range_changed = true;
                     }
                     ui.add_space(12.0);
-                    if let Some(t) = usage_loaded_at {
+                    let usage = usage.filter(|view| view.range == *range);
+                    if *range == DashboardRange::Day {
+                        muted(ui, i18n::t("今日按网关本地日期统计。"));
+                    } else {
+                        muted(ui, i18n::t("兼容窗口：网关旧汇总可能包含额外一个边界日。"));
+                    }
+                    if let Some(t) = usage_loaded_at.filter(|_| usage.is_some()) {
                         muted(ui, &i18n::tf("上次成功读取：{} 秒前", &[&t.elapsed().as_secs()]));
                     }
                     if let Some(e) = usage_err {
                         ui.colored_label(AMBER, i18n::tf("用量读取失败：{}", &[&e]));
                     }
-                    metric_grid(ui, usage, history.year.value.as_deref());
-                    muted(ui, i18n::t("近365天活跃统计"));
+                    if loading && usage.is_none() {
+                        muted(ui, i18n::t("正在读取所选范围…"));
+                    } else {
+                        metric_grid(ui, usage);
+                    }
+                    section_title(ui, i18n::t("近365天活跃统计"), "");
+                    activity_metrics(ui, history.year.value.as_deref());
                     fetch_freshness(ui, &history.year);
                     if rtk.is_some() {
                         ui.add_space(10.0);
@@ -101,10 +112,7 @@ pub fn show(
 
 // ── ③ 统计范围 ───────────────────────────────────────────────────────
 
-/// 三种统计模式：每年 / 每月 / 7天。返回是否切换了模式。
-///
-/// 切换后 `UsageView` 需要重新拉取（summary、模型分布、热力图都跟着窗口走），
-/// 所以这里只改选中值，由调用方触发 `spawn_usage()`。
+/// Four summary scopes; activity heatmap has its own selector.
 fn range_bar(ui: &mut Ui, range: &mut DashboardRange, usage: Option<&UsageView>) -> bool {
     let mut changed = false;
     crate::widgets::section_card(ui, |ui| {
@@ -117,14 +125,11 @@ fn range_bar(ui: &mut Ui, range: &mut DashboardRange, usage: Option<&UsageView>)
                 changed = true;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if let Some(u) = usage {
+                if let Some(u) = usage.filter(|view| view.range == *range) {
                     muted(
                         ui,
-                        &i18n::tf("近 {} 天 · {} 次请求 · {} Token", &[&u.range.days(), &fmt_num(u.summary.requests), &fmt_tokens(Some(u.summary.total_tokens))]),
+                        &i18n::tf("{} · {} 次请求 · {} Token", &[&u.range.label(), &fmt_num(u.summary.requests), &fmt_tokens(Some(u.summary.total_tokens))]),
                     );
-                    if u.range != *range {
-                        muted(ui, i18n::t("显示上次统计周期的数据"));
-                    }
                 }
             });
         });
@@ -303,7 +308,7 @@ fn health_snapshot(ui: &mut Ui, snap: &Snapshot) {
 
 // ── ③ 用量指标 ───────────────────────────────────────────────────────
 
-fn metric_grid(ui: &mut Ui, usage: Option<&UsageView>, long_days: Option<&[DayView]>) {
+fn metric_grid(ui: &mut Ui, usage: Option<&UsageView>) {
     let Some(u) = usage else {
         card(ui, |ui| {
             muted(
@@ -314,12 +319,6 @@ fn metric_grid(ui: &mut Ui, usage: Option<&UsageView>, long_days: Option<&[DayVi
         return;
     };
     let s = &u.summary;
-    let activity = long_days.map(|days| {
-        let active = days.iter().filter(|d| d.requests > 0).count();
-        let (cur, longest) = streak(days);
-        (active, cur, longest)
-    });
-    let display = |n: Option<usize>| n.map(|n| fmt_num(n as u64)).unwrap_or_else(|| "—".into());
     let rate = if s.requests > 0 {
         format!("{:.1}%", s.success as f64 / s.requests as f64 * 100.0)
     } else {
@@ -346,9 +345,6 @@ fn metric_grid(ui: &mut Ui, usage: Option<&UsageView>, long_days: Option<&[DayVi
             i18n::t("有调用记录").to_string(),
             TEXT,
         ),
-        (i18n::t("活跃天数"), display(activity.map(|v| v.0)), i18n::t("近365天").to_string(), TEXT),
-        (i18n::t("当前连续"), display(activity.map(|v| v.1)), i18n::t("近365天").to_string(), AMBER),
-        (i18n::t("最长连续"), display(activity.map(|v| v.2)), i18n::t("近365天").to_string(), GREEN),
     ];
     stat_grid(ui, &cards);
     ui.add_space(2.0);
@@ -358,6 +354,19 @@ fn metric_grid(ui: &mut Ui, usage: Option<&UsageView>, long_days: Option<&[DayVi
                 .map(|c| format!("{:.1}%", c * 100.0))
                 .unwrap_or_else(|| "—".to_string())]),
     );
+}
+
+fn activity_metrics(ui: &mut Ui, days: Option<&[DayView]>) {
+    let activity = days.map(|days| {
+        let (cur, longest) = streak(days);
+        (days.iter().filter(|d| d.requests > 0).count(), cur, longest)
+    });
+    let display = |n: Option<usize>| n.map(|n| fmt_num(n as u64)).unwrap_or_else(|| "—".into());
+    stat_grid(ui, &[
+        (i18n::t("活跃天数"), display(activity.map(|v| v.0)), i18n::t("近365天").to_string(), TEXT),
+        (i18n::t("当前连续"), display(activity.map(|v| v.1)), i18n::t("近365天").to_string(), AMBER),
+        (i18n::t("最长连续"), display(activity.map(|v| v.2)), i18n::t("近365天").to_string(), GREEN),
+    ]);
 }
 
 /// 返回（当前连续天数, 最长连续天数）
@@ -609,6 +618,16 @@ fn model_distribution(ui: &mut Ui, usage: Option<&UsageView>) {
 fn dist_row(ui: &mut Ui, model: &str, provider: &str, value: u64, max: f64, label: &str) {
     let w = ui.available_width();
     // 数值列定宽（按文本量，不按像素猜），其余按比例分
+    let ratio = if max > 0.0 { (value as f64 / max) as f32 } else { 0.0 };
+    if w < 360.0 {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(model).small()).on_hover_text(model);
+            muted(ui, provider);
+            muted(ui, label);
+        });
+        metric_strip(ui, w, ratio, BLUE);
+        return;
+    }
     let val_w = (w * 0.075).clamp(44.0, 96.0);
     let name_w = (w * 0.40).clamp(120.0, 420.0);
     let prov_w = (w * 0.16).clamp(72.0, 200.0);
@@ -622,23 +641,7 @@ fn dist_row(ui: &mut Ui, model: &str, provider: &str, value: u64, max: f64, labe
             [prov_w, 18.0],
             Label::new(RichText::new(provider).small().color(TEXT_MUTED)).truncate(),
         );
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 18.0), Sense::hover());
-        let p = ui.painter();
-        let track = Rect::from_min_size(
-            Pos2::new(rect.left(), rect.center().y - 3.5),
-            Vec2::new(rect.width(), 7.0),
-        );
-        p.rect_filled(track, 3.5, SECONDARY);
-        let ratio = if max > 0.0 {
-            (value as f64 / max).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        p.rect_filled(
-            Rect::from_min_size(track.min, Vec2::new(track.width() * ratio as f32, 7.0)),
-            3.5,
-            BLUE,
-        );
+        metric_strip(ui, bar_w, ratio, BLUE);
         ui.add_sized(
             [val_w, 18.0],
             Label::new(RichText::new(label).small().color(TEXT_MUTED)),

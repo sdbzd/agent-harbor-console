@@ -299,13 +299,14 @@ pub enum DashboardRange {
     Year,
     Month,
     Week,
+    Day,
 }
 
 impl DashboardRange {
-    pub const ALL: [DashboardRange; 3] = [Self::Year, Self::Month, Self::Week];
+    pub const ALL: [DashboardRange; 4] = [Self::Year, Self::Month, Self::Week, Self::Day];
     // 注意：这里是 `fn` 而不是 `const` —— `i18n::t()` 运行时查表，不能进 const。
-    pub fn labels() -> [&'static str; 3] {
-        [i18n::t("每年"), i18n::t("每月"), i18n::t("7天")]
+    pub fn labels() -> [&'static str; 4] {
+        [i18n::t("近365天"), i18n::t("近30天"), i18n::t("近7天"), i18n::t("今日")]
     }
 
     pub fn label(self) -> &'static str {
@@ -317,6 +318,7 @@ impl DashboardRange {
             Self::Year => 365,
             Self::Month => 30,
             Self::Week => 7,
+            Self::Day => 1,
         }
     }
 
@@ -325,6 +327,7 @@ impl DashboardRange {
             Self::Year => 0,
             Self::Month => 1,
             Self::Week => 2,
+            Self::Day => 3,
         }
     }
 
@@ -332,6 +335,7 @@ impl DashboardRange {
         match i {
             1 => Self::Month,
             2 => Self::Week,
+            3 => Self::Day,
             _ => Self::Year,
         }
     }

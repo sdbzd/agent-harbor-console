@@ -92,6 +92,8 @@ fn tab_usage(
     // 重启归零）配「累计 token」（`model_usage` 的**全生命周期**，365 天），
     // 于是「累计请求 29 次」和「累计 token 349,000」并排出现 —— 用户一眼就该看出不可能。
     // 现在四张全部取 `model_usage` 全生命周期（`life`），口径一致。
+    // The exact calendar-day endpoint does not contain lifetime counters.
+    let usage = usage.filter(|view| view.range != crate::gateway::DashboardRange::Day);
     let life = usage.map(|u| &u.life);
     let total = life.map(|l| l.requests).unwrap_or(0);
     let total_display = life.map(|l| fmt_num(l.requests)).unwrap_or_else(|| "—".to_string());
@@ -134,7 +136,7 @@ fn tab_usage(
 
     card(ui, |ui| {
         ui.set_width(ui.available_width());
-        section_title(ui, i18n::t("每日明细"), i18n::t("请求 / 成功 / 错误 / token"));
+        section_title(ui, i18n::t("每日明细"), i18n::t("网关本地日期 · 请求 / 成功 / 错误 / Token"));
         ui.add_space(8.0);
         let days = history.week.value.as_deref().unwrap_or(&[]);
         if days.is_empty() {
@@ -258,25 +260,29 @@ fn daily_model_usage(
             })
         }).collect::<Vec<_>>();
         let series = week.dates.iter().rev().map(|date| {
-            let tokens = filtered.iter().filter(|row| &row.date == date)
-                .fold(0u64, |n, row| n.saturating_add(row.tokens()));
-            (date, tokens)
+            let counts = filtered.iter().filter(|row| &row.date == date)
+                .fold((0u64, 0u64, 0u64), |(requests, input, output), row| (
+                    requests.saturating_add(row.total_requests),
+                    input.saturating_add(row.total_prompt_tokens),
+                    output.saturating_add(row.total_completion_tokens),
+                ));
+            (date, counts)
         }).collect::<Vec<_>>();
-        let max = series.iter().map(|(_, n)| *n).max().unwrap_or(0).max(1);
+        let max = series.iter().map(|(_, (_, input, output))| input.saturating_add(*output)).max().unwrap_or(0).max(1);
         ui.add_space(6.0);
-        for (date, tokens) in series {
+        for (date, (requests, input, output)) in series {
             let label = if date == today { format!("{} {date}", i18n::t("今天")) } else { date.clone() };
             let selected = aui.model_usage_date.as_ref().unwrap_or(today) == date;
-            ui.horizontal(|ui| {
+            let tokens = input.saturating_add(output);
+            ui.horizontal_wrapped(|ui| {
                 if ui.add_sized([124.0, 24.0], egui::Button::selectable(selected, label)).clicked() {
                     aui.model_usage_date = (date != today).then(|| date.clone());
                 }
-                let available = ui.available_width();
-                let display = format!("{} Token", fmt_num(tokens));
-                ui.add(egui::ProgressBar::new((tokens as f64 / max as f64) as f32)
-                    .desired_width((available - 125.0).max(25.0))
-                    .fill(BLUE));
-                ui.label(RichText::new(display).strong());
+                let width = (ui.available_width() * 0.23).clamp(25.0, 120.0);
+                metric_strip(ui, width,
+                    (tokens as f64 / max as f64) as f32, BLUE);
+                ui.label(RichText::new(format!("{} Token", fmt_num(tokens))).strong());
+                muted(ui, &i18n::tf("{} 次请求 · 输入 {} / 输出 {}", &[&fmt_num(requests), &fmt_num(input), &fmt_num(output)]));
             });
         }
 

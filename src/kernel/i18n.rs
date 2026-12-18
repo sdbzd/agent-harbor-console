@@ -110,6 +110,15 @@ fn table() -> &'static HashMap<&'static str, &'static str> {
 ///
 /// 按页面分组，新增文案时把对应条目加到对应分组里。
 pub static EN: &[(&str, &str)] = &[
+    ("网关本地日期 · 请求 / 成功 / 错误 / Token", "Gateway local date · requests / success / errors / tokens"),
+    ("近30天", "Last 30 days"),
+    ("近7天", "Last 7 days"),
+    ("今日", "Today"),
+    ("今日按网关本地日期统计。", "Today uses the gateway’s local calendar date."),
+    ("兼容窗口：网关旧汇总可能包含额外一个边界日。", "Compatibility window: legacy gateway summaries may include one extra boundary day."),
+    ("正在读取所选范围…", "Loading the selected range…"),
+    ("{} · {} 次请求 · {} Token", "{} · {} requests · {} tokens"),
+    ("{} 次请求 · 输入 {} / 输出 {}", "{} requests · input {} / output {}"),
     ("关联日志", "Related logs"),
     ("清除请求关联", "Clear request filter"),
     ("按结构化请求ID精确匹配；每次最多扫描网关返回的1000条近期日志，不含磁盘历史。", "Exact structured request ID match; scan at most 1,000 recent returned logs per read, excluding disk history."),

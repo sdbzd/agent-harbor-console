@@ -647,6 +647,10 @@ fn validate_usage_counts(v: &Value) -> Result<(), String> {
 
 /// Only the summary and model distribution; histories refresh independently.
 pub fn fetch_usage(base: &str, range: DashboardRange) -> Result<UsageView, String> {
+    if range == DashboardRange::Day {
+        let value = get_json(base, "/admin/metadata/usage/daily?days=1&by_model=true")?;
+        return parse_today_usage(&value);
+    }
     let window = range.days();
     let meta = get_json(base, &format!("/admin/metadata/usage?days={window}"))?;
     if !meta["lifetime"].is_object() || !meta["summary"].is_object() {
@@ -665,6 +669,46 @@ pub fn fetch_usage(base: &str, range: DashboardRange) -> Result<UsageView, Strin
     let mut models: Vec<ModelUsage> = model_rows.iter().map(parse_model_usage).collect();
     models.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
     Ok(UsageView { life, summary, models, range })
+}
+
+fn parse_today_usage(v: &Value) -> Result<UsageView, String> {
+    if v["date_basis"].as_str() != Some("gateway_local") || v["window_days"].as_u64() != Some(1) {
+        return Err("Gateway-local daily usage is unavailable".to_owned());
+    }
+    let response = parse_model_usage_week(v)?;
+    if response.dates.len() != 1 {
+        return Err("Gateway must return exactly one daily usage bucket".to_owned());
+    }
+    let rows = response.models.ok_or_else(|| "Gateway did not return daily model usage".to_owned())?;
+    let day = &v["days"][0];
+    validate_usage_counts(day)?;
+    for field in ["total_prompt_tokens", "total_completion_tokens", "reported_prompt_tokens",
+        "reported_completion_tokens", "estimated_prompt_tokens", "estimated_completion_tokens", "token_reported_requests"] {
+        if day[field].as_u64().is_none() { return Err(format!("Missing or invalid daily usage field: {field}")); }
+    }
+    let mut models: Vec<_> = rows.into_iter().map(|row| {
+        let (total_tokens, reported_tokens, estimated_tokens) = (row.tokens(), row.reported(), row.estimated());
+        ModelUsage { model_id: row.model_id, provider: row.provider, total_tokens,
+            reported_tokens, estimated_tokens, requests: row.total_requests, ..Default::default() }
+    }).collect();
+    models.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens)
+        .then_with(|| a.provider.cmp(&b.provider)).then_with(|| a.model_id.cmp(&b.model_id)));
+    let requests = u(&day["total_requests"]);
+    let reported_requests = u(&day["token_reported_requests"]);
+    if reported_requests > requests { return Err("Invalid reported request coverage".to_owned()); }
+    let sum = |a: &str, b: &str| u(&day[a]).saturating_add(u(&day[b]));
+    Ok(UsageView {
+        summary: UsageSummary {
+            requests, success: u(&day["total_success"]), errors: u(&day["total_errors"]),
+            total_tokens: sum("total_prompt_tokens", "total_completion_tokens"),
+            reported_tokens: sum("reported_prompt_tokens", "reported_completion_tokens"),
+            estimated_tokens: sum("estimated_prompt_tokens", "estimated_completion_tokens"),
+            reported_requests,
+            coverage: (requests != 0).then(|| reported_requests as f64 / requests as f64),
+            window_days: 1, ..Default::default()
+        },
+        models, range: DashboardRange::Day, ..Default::default()
+    })
 }
 
 fn fetch_usage_days(base: &str, days: u32) -> Result<Vec<DayView>, String> {
@@ -742,6 +786,23 @@ mod daily_model_usage_tests {
             "reported_completion_tokens": 8, "estimated_prompt_tokens": 5,
             "estimated_completion_tokens": 2,
         })
+    }
+
+    #[test]
+    fn today_requires_one_exact_gateway_local_bucket_and_keeps_model_totals() {
+        let mut day = bucket("a", "2026-12-16", 50);
+        day["total_success"] = json!(3);
+        day["total_errors"] = json!(1);
+        let mut payload = json!({"date_basis":"gateway_local","window_days":1,
+            "days":[day], "models":[bucket("a", "2026-12-16", 50)]});
+        let usage = parse_today_usage(&payload).unwrap();
+        assert_eq!(usage.range, DashboardRange::Day);
+        assert_eq!((usage.summary.requests, usage.summary.success, usage.summary.errors, usage.summary.total_tokens), (4, 3, 1, 60));
+        assert_eq!(usage.models[0].total_tokens, 60);
+        assert_eq!(usage.summary.coverage, Some(0.5));
+        payload["days"].as_array_mut().unwrap().push(json!({"date":"2026-12-15"}));
+        assert!(parse_today_usage(&payload).is_err());
+        assert!(parse_today_usage(&json!({"days":[],"models":[]})).is_err());
     }
 
     #[test]

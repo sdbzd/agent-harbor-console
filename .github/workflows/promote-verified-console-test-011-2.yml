@@ -1,0 +1,172 @@
+name: Promote verified Windows Console v0.1.1-test.2
+on:
+  push:
+    branches: ['release/promote-verified-console-test-011-1']
+    paths: ['.github/workflows/promote-verified-console-test-011-2.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: promote-verified-console-test-011-2
+  cancel-in-progress: false
+jobs:
+  promote:
+    if: ${{ github.repository == 'sdbzd/agent-harbor-console' }}
+    runs-on: windows-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: sdbzd/agent-harbor-console
+      REPO_ID: '1480304174'
+      STAGE: '50277559594'
+      SOURCE: 7d216d460718865b212a25bb0cf355ab4f2a6d8e
+      ARTIFACT_ID: '17217917669'
+      ARTIFACT_NAME: harbor-console-v0.1.1-test.2-windows-x64-staging
+      ZIP_SHA: 93fe1995b7b09f7739d4a34899e2f8bdb94cb7e7f509fae5aa92d537ba11fe88
+      ZIP_SIZE: '5033818'
+      PE_SHA: 7e777fa600163b58b3c684ba44b4836bc476e90b173ccb365f17a02dd66ebd50
+      PE_SIZE: '12512256'
+      TAG: v0.1.1-test.2
+    steps:
+      - name: Recheck the exact Windows stage and promote once
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $api="https://api.github.com/repos/$env:REPO"
+          $public=@{Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}
+          $auth=$public.Clone()
+          $auth.Authorization="Bearer $env:GH_TOKEN"
+          function Api([string]$resource,[string]$method='Get',$json=$null) {
+            $p=@{Uri="$api$resource";Method=$method;Headers=$auth;TimeoutSec=25}
+            if($null -ne $json){$p.Body=($json | ConvertTo-Json -Compress);$p.ContentType='application/json'}
+            Invoke-RestMethod @p
+          }
+          function Hash([string]$path){(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()}
+          $r=Api "/actions/runs/$env:STAGE"
+          $pr=@($r.pull_requests | Where-Object {$_.number -eq 36 -and $_.head.sha -ceq $env:SOURCE})
+          if($r.head_sha -cne $env:SOURCE -or $r.head_branch -cne 'test/windows-integration-20261218' -or
+             $r.path -cne '.github/workflows/ci.yml' -or $r.event -cne 'pull_request' -or $r.status -cne 'completed' -or
+             $r.conclusion -cne 'success' -or $pr.Count -ne 1 -or $r.repository.id -ne [long]$env:REPO_ID -or $r.head_repository.id -ne [long]$env:REPO_ID){
+            throw 'Exact successful stage/PR source not confirmed'
+          }
+          $jobs=@((Api "/actions/runs/$env:STAGE/jobs?per_page=100").jobs)
+          if($jobs.Count -ne 1 -or $jobs[0].conclusion -cne 'success' -or $jobs[0].labels -cnotcontains 'windows-latest'){
+            throw 'Expected one successful Windows job'
+          }
+          $a=Api "/actions/artifacts/$env:ARTIFACT_ID"
+          if($a.id -ne [long]$env:ARTIFACT_ID -or $a.workflow_run.id -ne [long]$env:STAGE -or
+             $a.workflow_run.head_sha -cne $env:SOURCE -or $a.name -cne $env:ARTIFACT_NAME -or $a.expired -or
+             $a.size_in_bytes -ne [long]$env:ZIP_SIZE -or $a.digest -cne "sha256:$env:ZIP_SHA"){
+            throw 'Wrong or expired staged ZIP'
+          }
+          $dist=Join-Path $env:RUNNER_TEMP 'console-test-2-promotion'
+          [IO.Directory]::CreateDirectory($dist) | Out-Null
+          $zip=Join-Path $dist 'staged.zip'
+          $headers=Join-Path $dist 'zip.headers'
+          # Fetch the signed redirect separately with no Actions token.
+          $code=(& curl.exe -sS --max-time 40 --proto '=https' --dump-header $headers --output $zip --write-out '%{http_code}' -H "Authorization: Bearer $env:GH_TOKEN" "$api/actions/artifacts/$env:ARTIFACT_ID/zip")
+          if($LASTEXITCODE -ne 0){throw 'ZIP request failed'}
+          if($code -eq '302'){
+            $rows=@(Get-Content -LiteralPath $headers | Where-Object {$_ -match '(?i)^location:\s+'})
+            if($rows.Count -ne 1){throw 'Artifact redirect not identified'}
+            $uri=[uri]($rows[0].Substring($rows[0].IndexOf(':')+1).Trim())
+            if($uri.Scheme -cne 'https' -or $uri.UserInfo){throw 'Artifact redirect is not a credential-free HTTPS URI'}
+            & curl.exe -fsS --max-time 70 --proto '=https' --output $zip $uri.AbsoluteUri
+            if($LASTEXITCODE -ne 0){throw 'Signed ZIP download failed'}
+          } elseif($code -ne '200'){throw "Unexpected ZIP response $code"}
+          if((Get-Item -LiteralPath $zip).Length -ne [long]$env:ZIP_SIZE -or (Hash $zip) -cne $env:ZIP_SHA){throw 'ZIP checksum mismatch'}
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive=[IO.Compression.ZipFile]::OpenRead($zip)
+          $expectedNames=@('fag-console.exe','SHA256SUMS.txt','SOURCE.txt','TAG.txt','LICENSE','README.md','CHANGELOG.md')
+          $files=@('fag-console.exe','SHA256SUMS.txt','LICENSE')
+          function ReadEntry($n){
+            $reader=[IO.StreamReader]::new($archive.GetEntry($n).Open())
+            try{$reader.ReadToEnd().Trim()}finally{$reader.Dispose()}
+          }
+          try{
+            if($archive.Entries.Count -ne $expectedNames.Count){throw 'Wrong stage archive entry count'}
+            foreach($n in $expectedNames){
+              if(@($archive.Entries | Where-Object {$_.FullName -ceq $n}).Count -ne 1){throw "Missing/duplicate entry $n"}
+            }
+            if((ReadEntry 'SOURCE.txt') -cne $env:SOURCE -or (ReadEntry 'TAG.txt') -cne $env:TAG -or
+               (ReadEntry 'SHA256SUMS.txt') -cne "$env:PE_SHA  fag-console.exe"){throw 'Stage manifest mismatch'}
+            foreach($f in $files){
+              [IO.Compression.ZipFileExtensions]::ExtractToFile($archive.GetEntry($f),(Join-Path $dist $f),$false)
+            }
+          }finally{$archive.Dispose()}
+          $exe=Join-Path $dist 'fag-console.exe'
+          if((Get-Item -LiteralPath $exe).Length -ne [long]$env:PE_SIZE -or (Hash $exe) -cne $env:PE_SHA){throw 'Candidate PE checksum mismatch'}
+          $pe=[IO.File]::ReadAllBytes($exe)
+          $off=[BitConverter]::ToUInt32($pe,60)
+          $str=[Text.Encoding]::ASCII.GetString($pe)
+          if($pe[0] -ne 77 -or $pe[1] -ne 90 -or $off -lt 64 -or $off -gt ($pe.Length-6) -or
+             [BitConverter]::ToUInt32($pe,$off) -ne 17744 -or [BitConverter]::ToUInt16($pe,$off+4) -ne 34404 -or
+             !$str.Contains($env:TAG) -or !$str.Contains($env:SOURCE)){throw 'PE is not the bound Windows x64 build'}
+          foreach($p in @("/git/ref/tags/$env:TAG","/releases/tags/$env:TAG")){
+            $resp=Invoke-WebRequest "$api$p" -Headers $auth -SkipHttpErrorCheck -TimeoutSec 25
+            if($resp.StatusCode -ne 404){throw "Existing tag/release or failed absence check ($($resp.StatusCode)); no mutation"}
+          }
+          if(@((Api '/releases?per_page=100') | Where-Object {$_.tag_name -ceq $env:TAG}).Count -ne 0){throw 'Existing release draft; no mutation'}
+          $notes=@'
+          Windows Console Test channel. This is a non-Latest prerelease.
+          
+          In Settings → Software updates → Test, check for the Console update. Core is a separate package. An already running older/external Core remains download-only: safely bootstrap the first compatible Core once, then start it from the new Console. Optional automatic Core updates default off and apply only to the local, Console-owned Test deployment for which you opted in.
+          
+          During drain, existing requests can complete; new requests can briefly receive HTTP 503. A busy drain cancels without replacing the gateway. The installer preserves config, keys and databases and rolls back the executable if the new process fails startup. Windows checks covered invalid packages, delayed stop receipts, successful replacement, failed-start rollback, and bound consent. Test before relying on this build in production.
+          '@
+          $draft=Api '/releases' Post @{tag_name=$env:TAG;target_commitish=$env:SOURCE;draft=$true;prerelease=$true;make_latest='false';name="Agent Harbor Console $env:TAG (Windows)";body=$notes}
+          if(!$draft.id -or !$draft.draft -or !$draft.prerelease -or $draft.tag_name -cne $env:TAG -or
+             $draft.target_commitish -cne $env:SOURCE){throw 'Draft release did not match locked Test identity'}
+          $id=[long]$draft.id
+          Write-Output "Verified draft ID: $id"
+          $expect=@{}
+          foreach($f in $files){
+            $p=Join-Path $dist $f
+            $expect[$f]=@{digest="sha256:$(Hash $p)";size=(Get-Item -LiteralPath $p).Length}
+            if($f -ceq 'fag-console.exe' -and $expect[$f].digest -cne "sha256:$env:PE_SHA"){throw 'PE changed before upload'}
+            $upload="https://uploads.github.com/repos/$env:REPO/releases/$id/assets?name=$([uri]::EscapeDataString($f))"
+            $receipt=Invoke-RestMethod $upload -Method Post -Headers $auth -ContentType 'application/octet-stream' -InFile $p -TimeoutSec 60
+            if($receipt.name -cne $f -or $receipt.size -ne $expect[$f].size){throw 'Upload receipt mismatch'}
+          }
+          function ExactAssets($row){
+            if(@($row.assets).Count -ne $files.Count){return $false}
+            foreach($f in $files){
+              if(@($row.assets | Where-Object {$_.name -ceq $f -and $_.state -ceq 'uploaded' -and
+                  $_.digest -ceq $expect[$f].digest -and $_.size -eq $expect[$f].size}).Count -ne 1){return $false}
+            }
+            return $true
+          }
+          $ready=$false
+          for($i=0;$i -lt 8;$i++){
+            $row=Api "/releases/$id"
+            if(!$row.draft -or !$row.prerelease -or $row.tag_name -cne $env:TAG -or $row.target_commitish -cne $env:SOURCE){
+              throw 'Draft identity changed; not publishing'
+            }
+            if(ExactAssets $row){$ready=$true;break}
+            Start-Sleep -Seconds 2
+          }
+          if(!$ready){throw "Publish refused: exact digests absent on draft $id"}
+          $live=Api "/releases/$id" Patch @{draft=$false;prerelease=$true;make_latest='false'}
+          if($live.id -ne $id -or $live.draft -or !$live.prerelease -or $live.tag_name -cne $env:TAG){throw 'Publish response not confirmed'}
+          $discovered=$false
+          for($i=0;$i -lt 8;$i++){
+            try{
+              $ref=Api "/git/ref/tags/$env:TAG"
+              $rows=@(Invoke-RestMethod "$api/releases?per_page=30" -Headers $public -TimeoutSec 25 |
+                Where-Object {$_.tag_name -ceq $env:TAG -and $_.prerelease -and !$_.draft})
+              if($ref.object.type -ceq 'commit' -and $ref.object.sha -ceq $env:SOURCE -and $rows.Count -eq 1 -and
+                 $rows[0].id -eq $id -and (ExactAssets $rows[0])){$discovered=$true;break}
+            } catch {Write-Output 'Waiting for public Test release discovery'}
+            Start-Sleep -Seconds 4
+          }
+          if(!$discovered){throw 'Public Test release/tag not yet confirmed; do not republish'}
+          $latest=Invoke-WebRequest "$api/releases/latest" -Headers $public -SkipHttpErrorCheck -TimeoutSec 25
+          if($latest.StatusCode -eq 200){
+            if(($latest.Content|ConvertFrom-Json).tag_name -ceq $env:TAG){throw 'Test release unexpectedly became Latest'}
+          } elseif($latest.StatusCode -ne 404){throw 'Could not confirm the non-Latest release status'}
+          $out=Join-Path $dist 'public-check.exe'
+          & curl.exe -fsSL --max-time 100 --proto '=https' --proto-redir '=https' --output $out "https://github.com/$env:REPO/releases/download/$env:TAG/fag-console.exe"
+          if($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $out).Length -ne [long]$env:PE_SIZE -or (Hash $out) -cne $env:PE_SHA){
+            throw 'Anonymous published PE digest did not match; do not republish'
+          }
+          Write-Output "Verified public non-Latest Test release $id, source $env:SOURCE, PE SHA $env:PE_SHA"

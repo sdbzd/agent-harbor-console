@@ -123,6 +123,154 @@ impl Page {
     }
 }
 
+// Shared with the frame test so it inspects the actual label and paint, not a duplicate.
+fn show_pending_model_save(ui: &mut egui::Ui, state: &PendingModelSave) {
+    if state.pending {
+        egui::Panel::top("pending_model_gate_save").show_inside(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(i18n::t(UNSAVED_MODEL_GATE)).color(theme::AMBER)).wrap());
+        });
+    }
+}
+
+#[cfg(test)]
+mod pending_model_save_frame_tests {
+    use super::*;
+
+    fn count_banner(shape: &egui::Shape, clip: egui::Rect, expected: &str) -> usize {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == expected => {
+                assert!(!text.galley.elided, "warning must be fully present");
+                assert!(clip.intersects(text.galley.rect.translate(text.pos.to_vec2())));
+                for section in &text.galley.job.sections {
+                    let color = text.override_text_color.unwrap_or_else(|| {
+                        let color = section.format.color;
+                        if color == Color32::PLACEHOLDER { text.fallback_color } else { color }
+                    });
+                    assert_eq!(color, theme::AMBER);
+                }
+                1
+            }
+            egui::Shape::Vec(children) => children.iter().map(|child| count_banner(child, clip, expected)).sum(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn actual_headless_warning_survives_other_toasts_and_requires_fresh_save() {
+        for width in [860.0, 1280.0] {
+            let ctx = egui::Context::default();
+            let mut pending = PendingModelSave::default();
+            let expected = i18n::t(UNSAVED_MODEL_GATE);
+            let render = |pending: &PendingModelSave, unrelated_error: Option<&str>| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 600.0))),
+                    ..Default::default()
+                };
+                let frame = ctx.run_ui(input, |ui| {
+                    show_pending_model_save(ui, pending);
+                    if let Some(error) = unrelated_error { ui.colored_label(theme::RED, error); }
+                });
+                frame.shapes.iter().map(|shape| count_banner(&shape.shape, shape.clip_rect, expected)).sum::<usize>()
+            };
+            assert_eq!(render(&pending, Some("catalog refresh failed")), 0);
+            pending.mutation_started();
+            pending.mark_unsaved();
+            assert_eq!(render(&pending, Some("analytics failed")), 1);
+            let old = pending.ticket(false);
+            pending.mutation_started();
+            pending.apply(&ManualSaveReceipt { ticket: old, result: Ok(()) });
+            assert_eq!(render(&pending, Some("config failed")), 1);
+            let ticket = pending.ticket(false);
+            pending.apply(&ManualSaveReceipt { ticket, result: Err("missing success".into()) });
+            assert_eq!(render(&pending, None), 1);
+            pending.apply(&ManualSaveReceipt { ticket, result: Ok(()) });
+            assert_eq!(render(&pending, None), 0);
+        }
+    }
+}
+
+const UNSAVED_MODEL_GATE: &str =
+    "已生效但未保存。检查写入权限后，在设置中重试保存，不要再次切换。";
+
+#[derive(Default)]
+struct PendingModelSave {
+    generation: u64,
+    pending: bool,
+}
+
+struct ManualSaveReceipt {
+    ticket: Option<u64>,
+    result: Result<(), String>,
+}
+
+impl PendingModelSave {
+    fn mutation_started(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+    fn mark_unsaved(&mut self) {
+        self.pending = true;
+    }
+    fn ticket(&self, model_op_busy: bool) -> Option<u64> {
+        (self.pending && !model_op_busy).then_some(self.generation)
+    }
+    fn apply(&mut self, receipt: &ManualSaveReceipt) {
+        if receipt.result.is_ok() && receipt.ticket == Some(self.generation) {
+            self.pending = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod pending_model_save_tests {
+    use super::*;
+
+    fn success(ticket: Option<u64>) -> ManualSaveReceipt {
+        ManualSaveReceipt { ticket, result: Ok(()) }
+    }
+
+    #[test]
+    fn older_or_inflight_save_cannot_clear_newer_or_unknown_mutation() {
+        let mut pending = PendingModelSave::default();
+        pending.mutation_started();
+        pending.mark_unsaved();
+        let older = pending.ticket(false);
+        pending.mutation_started();
+        pending.apply(&success(older));
+        assert!(pending.pending);
+        pending.apply(&success(pending.ticket(true)));
+        assert!(pending.pending);
+        pending.apply(&success(pending.ticket(false)));
+        assert!(!pending.pending);
+    }
+
+    #[test]
+    fn failed_or_unconfirmed_save_leaves_warning() {
+        let mut pending = PendingModelSave::default();
+        pending.mark_unsaved();
+        for error in ["success:false", "missing success"] {
+            pending.apply(&ManualSaveReceipt { ticket: pending.ticket(false), result: Err(error.into()) });
+            assert!(pending.pending);
+        }
+        pending.apply(&success(None));
+        assert!(pending.pending);
+    }
+
+    #[test]
+    fn changing_endpoint_disconnects_old_save_receipts() {
+        let (old_tx, old_rx) = std::sync::mpsc::channel::<ManualSaveReceipt>();
+        let (new_tx, new_rx) = std::sync::mpsc::channel::<ManualSaveReceipt>();
+        drop(old_rx);
+        let mut pending = PendingModelSave::default();
+        pending.mark_unsaved();
+        assert!(old_tx.send(success(pending.ticket(false))).is_err());
+        assert!(new_rx.try_recv().is_err());
+        assert!(pending.pending);
+        new_tx.send(success(pending.ticket(false))).unwrap_or_else(|_| panic!("new endpoint receiver dropped"));
+        pending.apply(&new_rx.try_recv().unwrap());
+        assert!(!pending.pending);
+    }
+}
+
 struct App {
     #[cfg(windows)]
     update_paint: Option<update_paint::PaintReceipt>,
@@ -145,9 +293,12 @@ struct App {
     picker_rx: Receiver<keys_page::PickerMsg>,
     models_tx: Sender<Result<Vec<ModelView>, String>>,
     models_rx: Receiver<Result<Vec<ModelView>, String>>,
-    model_op_tx: Sender<Result<String, String>>,
-    model_op_rx: Receiver<Result<String, String>>,
+    model_op_tx: Sender<Result<(String, gateway::GatePersistence), String>>,
+    model_op_rx: Receiver<Result<(String, gateway::GatePersistence), String>>,
     model_op_busy: bool,
+    pending_model_save: PendingModelSave,
+    manual_save_tx: Sender<ManualSaveReceipt>,
+    manual_save_rx: Receiver<ManualSaveReceipt>,
     analytics_tx: Sender<Result<AnalyticsView, String>>,
     analytics_rx: Receiver<Result<AnalyticsView, String>>,
     config_tx: Sender<Result<ConfigView, String>>,
@@ -309,6 +460,7 @@ impl App {
         let (picker_tx, picker_rx) = std::sync::mpsc::channel();
         let (models_tx, models_rx) = std::sync::mpsc::channel();
         let (model_op_tx, model_op_rx) = std::sync::mpsc::channel();
+        let (manual_save_tx, manual_save_rx) = std::sync::mpsc::channel();
         let (analytics_tx, analytics_rx) = std::sync::mpsc::channel();
         let (config_tx, config_rx) = std::sync::mpsc::channel();
         let (strategy_tx, strategy_rx) = std::sync::mpsc::channel();
@@ -350,6 +502,9 @@ impl App {
             model_op_tx,
             model_op_rx,
             model_op_busy: false,
+            pending_model_save: PendingModelSave::default(),
+            manual_save_tx,
+            manual_save_rx,
             analytics_tx,
             analytics_rx,
             config_tx,
@@ -709,6 +864,8 @@ impl App {
         (self.models_tx, self.models_rx) = std::sync::mpsc::channel();
         (self.model_op_tx, self.model_op_rx) = std::sync::mpsc::channel();
         self.model_op_busy = false;
+        (self.manual_save_tx, self.manual_save_rx) = std::sync::mpsc::channel();
+        self.pending_model_save = PendingModelSave::default();
         (self.analytics_tx, self.analytics_rx) = std::sync::mpsc::channel();
         (self.config_tx, self.config_rx) = std::sync::mpsc::channel();
         (self.strategy_tx, self.strategy_rx) = std::sync::mpsc::channel();
@@ -934,6 +1091,16 @@ impl eframe::App for App {
                 Err(e) => self.toast = Some((e, theme::RED, Instant::now())),
             }
         }
+        while let Ok(receipt) = self.manual_save_rx.try_recv() {
+            self.pending_model_save.apply(&receipt);
+            match receipt.result {
+                Ok(()) => {
+                    self.toast = Some((i18n::t("配置已保存到磁盘").into(), theme::GREEN, Instant::now()));
+                    self.en_dirty = true;
+                }
+                Err(e) => self.toast = Some((e, theme::RED, Instant::now())),
+            }
+        }
         // R49 规则库拉取结果落地
         while let Ok(r) = self.rules_rx.try_recv() {
             match r {
@@ -1035,7 +1202,11 @@ impl eframe::App for App {
         while let Ok(r) = self.model_op_rx.try_recv() {
             self.model_op_busy = false;
             self.toast = Some(match r {
-                Ok(msg) => (msg, theme::GREEN, Instant::now()),
+                Ok((msg, gateway::GatePersistence::AppliedNotSaved)) => {
+                    self.pending_model_save.mark_unsaved();
+                    (format!("{} · {}", msg, i18n::t(UNSAVED_MODEL_GATE)), theme::AMBER, Instant::now())
+                }
+                Ok((msg, _)) => (msg, theme::GREEN, Instant::now()),
                 Err(e) => (e, theme::RED, Instant::now()),
             });
             // A pre-mutation request cannot be used to confirm the new state.
@@ -1358,6 +1529,7 @@ impl eframe::App for App {
                 });
             });
 
+        show_pending_model_save(ui, &self.pending_model_save);
         // ── 状态栏（底部）──
         // 类似 Windows 窗口状态栏：左侧连接状态，中间操作提示，右侧页面 / 版本 / 轮询间隔。
         egui::Panel::bottom("statusbar")
@@ -1581,12 +1753,13 @@ impl eframe::App for App {
                     models_page::ModelsAction::Toggle(p, m, desired) => {
                         if !self.model_op_busy && !self.kui.picker_applying && !self.models_loading {
                             self.model_op_busy = true;
+                            self.pending_model_save.mutation_started();
                             let tx = self.model_op_tx.clone();
                             let base = self.base_url.clone();
                             let repaint = ctx.clone();
                             std::thread::spawn(move || {
                                 let r = gateway::set_model_enabled(&base, &p, &m, desired)
-                                    .map(|_| i18n::tf("已确认模型放行状态：{} / {} · {}", &[&p, &m, &if desired { i18n::t("已启用") } else { i18n::t("已停用") }]));
+                                    .map(|persistence| (i18n::tf("已确认模型放行状态：{} / {} · {}", &[&p, &m, &if desired { i18n::t("已启用") } else { i18n::t("已停用") }]), persistence));
                                 let _ = tx.send(r);
                                 repaint.request_repaint();
                             });
@@ -1906,12 +2079,14 @@ impl eframe::App for App {
                         });
                     }
                     settings_page::Action::Save => {
-                        let tx = self.act_tx.clone();
+                        let tx = self.manual_save_tx.clone();
                         let base = self.base_url.clone();
+                        let ticket = self.pending_model_save.ticket(self.model_op_busy);
+                        let repaint = ctx.clone();
                         std::thread::spawn(move || {
-                            let r = crate::gateway::save_state(&base)
-                                .map(|_| i18n::t("配置已保存到磁盘").to_string());
-                            let _ = tx.send(r);
+                            let result = crate::gateway::save_state(&base).map(|_| ());
+                            let _ = tx.send(ManualSaveReceipt { ticket, result });
+                            repaint.request_repaint();
                         });
                     }
                     settings_page::Action::FetchRules => self.spawn_rules(),

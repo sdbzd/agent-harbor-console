@@ -187,7 +187,7 @@ fn matches(tr: &RequestTrace, filter: usize, provider: Option<&str>, key: Option
     tr.attempts.iter().any(|a| {
         provider.is_none_or(|p| a.provider == p)
             && key.is_none_or(|k| a.key_id == k)
-            && (!failed_only || !a.success)
+            && (!failed_only || (dispatched(a) && !a.success))
             && (group_match
                 || [&a.provider, &a.model, &a.key_id].iter().any(|s| s.to_lowercase().contains(query))
                 || a.error_category.as_ref().is_some_and(|s| s.to_lowercase().contains(query))
@@ -492,11 +492,12 @@ fn detail(ui: &mut Ui, tr: &RequestTrace, diag_loading: bool) -> TraceAction {
 }
 
 #[derive(Default)]
-struct TrafficCount { success: usize, failed: usize, fallback: usize, fallback_unknown: usize }
+struct TrafficCount { success: usize, failed: usize, fallback: usize, fallback_unknown: usize, skipped: usize }
 
 impl TrafficCount {
     fn total(&self) -> usize { self.success + self.failed }
     fn add(&mut self, n: &AttemptNode) {
+        if !dispatched(n) { self.skipped += 1; return; }
         if n.success { self.success += 1; } else { self.failed += 1; }
         match n.fallback {
             Some(true) => self.fallback += 1,
@@ -520,12 +521,14 @@ fn traffic(ui: &mut Ui, traces: &[RequestTrace]) -> Option<TrafficScope> {
     let mut scope = None;
     let groups = aggregate(traces);
     let total = groups.values().map(|(n, _)| n.total()).sum::<usize>();
+    let skipped = groups.values().map(|(n, _)| n.skipped).sum::<usize>();
     widgets::section_card(ui, |ui| {
-        widgets::section_title(ui, i18n::t("流量拓扑"), i18n::t("请求 → Harbor → 渠道 → Key；按已记录尝试聚合，非瞬时在途流量"));
+        widgets::section_title(ui, i18n::t("流量拓扑"), i18n::t("请求 → Harbor → 渠道 → Key；区分上游派发与未派发，非瞬时在途流量"));
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(i18n::tf("{} 条样本请求", &[&traces.len()])).strong());
             ui.label("→ Harbor →");
-            ui.label(RichText::new(i18n::tf("{} 次尝试", &[&total])).color(theme::BLUE).strong());
+            ui.label(RichText::new(i18n::tf("{} 次上游派发", &[&total])).color(theme::BLUE).strong());
+            ui.label(i18n::tf("{} 条未派发", &[&skipped]));
         });
         widgets::divider(ui);
         let mut sorted: Vec<_> = groups.iter().collect();
@@ -543,6 +546,7 @@ fn traffic(ui: &mut Ui, traces: &[RequestTrace]) -> Option<TrafficScope> {
                         }
                     } else { widgets::muted(ui, &i18n::tf("{} 失败", &[&count.failed])); }
                     ui.label(i18n::tf("{} 次兜底", &[&count.fallback]));
+                    if count.skipped > 0 { widgets::muted(ui, &i18n::tf("{} 条未派发", &[&count.skipped])); }
                     if count.fallback_unknown > 0 {
                         widgets::muted(ui, &i18n::tf("{} 次兜底状态未知", &[&count.fallback_unknown]));
                     }
@@ -557,7 +561,8 @@ fn traffic(ui: &mut Ui, traces: &[RequestTrace]) -> Option<TrafficScope> {
                             } else if ui.link(RichText::new(key).monospace()).on_hover_text(i18n::t("查看此 Key 的请求")).clicked() {
                                 scope = Some(TrafficScope { provider: provider.clone(), key: Some(key.clone()), failed_only: false });
                             }
-                            ui.label(i18n::tf("{} 次尝试", &[&k.total()]));
+                            ui.label(i18n::tf("{} 次上游派发", &[&k.total()]));
+                            if k.skipped > 0 { widgets::muted(ui, &i18n::tf("{} 条未派发", &[&k.skipped])); }
                             if k.failed > 0 && !key.is_empty() {
                                 if ui.link(RichText::new(i18n::tf("{} 失败", &[&k.failed])).color(theme::RED)).clicked() {
                                     scope = Some(TrafficScope { provider: provider.clone(), key: Some(key.clone()), failed_only: true });
@@ -647,6 +652,21 @@ mod trace_tests {
         assert_eq!(outcome(&tr), Outcome::Unknown);
     }
 
+    #[test]
+    fn traffic_counts_skips_separately_and_filters_only_dispatched_failures() {
+        let trace: RequestTrace = serde_json::from_str(r#"{"request_id":"fixture","success":true,"attempts":[
+            {"attempt_index":-1,"provider":"a","key_id":"k","model":"m","success":false,"fallback":true},
+            {"attempt_index":0,"provider":"b","model":"m","success":false},
+            {"attempt_index":1,"provider":"a","key_id":"k","model":"m","success":true},
+            {"attempt_index":2,"provider":"c","model":"m","success":false,"dispatched":true,"fallback":true}
+        ]}"#).unwrap();
+        assert!(!matches(&trace, 0, Some("a"), Some("k"), true, ""));
+        assert!(matches(&trace, 0, Some("c"), None, true, ""));
+        let groups = aggregate(&[trace]);
+        assert_eq!((groups["a"].0.total(), groups["a"].0.failed, groups["a"].0.fallback, groups["a"].1["k"].skipped), (1,0,0,1));
+        assert_eq!((groups["b"].0.total(), groups["b"].0.skipped), (0,1));
+        assert_eq!((groups["c"].0.failed, groups["c"].0.fallback), (1,1));
+    }
     #[test]
     fn explicit_fallback_and_observed_outcome() {
         let mut tr = RequestTrace { success: true, attempts: vec![AttemptNode { attempt_index: 1, model: "same".into(), fallback: Some(true), success: true, ..Default::default() }], ..Default::default() };

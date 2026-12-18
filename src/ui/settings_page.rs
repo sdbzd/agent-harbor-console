@@ -119,7 +119,7 @@ pub fn show(
 
                     card(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        sui.updater.show(ui, core_version);
+                        sui.updater.show(ui, core_version, Some(svc));
                     });
                     ui.add_space(14.0);
                     // ── 连接 ──

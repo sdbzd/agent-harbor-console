@@ -118,8 +118,8 @@ impl UpdateUi {
             }
         }
     }
-    pub fn show(&mut self, ui: &mut Ui, core_version: Option<&str>) {
-        let busy = self.checks.is_some() || self.staging.is_some();
+    pub fn show(&mut self, ui: &mut Ui, core_version: Option<&str>, mut svc: Option<&mut crate::gwsrv::Svc>) {
+        let busy = self.checks.is_some() || self.staging.is_some() || svc.as_ref().is_some_and(|s| s.busy());
         ui.label("软件更新 · GitHub Release");
         let mut channel = self.prefs.selected_channel();
         ui.small("仅手动检查；切换通道不会自动联网。");
@@ -155,6 +155,10 @@ impl UpdateUi {
             ui.small(format!("Console 构建提交：{sha}"));
         }
         ui.label(format!("Harbor 当前版本：{}", core_version.unwrap_or("未确认")));
+        if svc.as_ref().is_some_and(|s| s.core_install_busy()) {
+            ui.spinner();
+            ui.label("正在验证内核更新包并等待现有请求结束。请勿退出 Console。");
+        }
         let mut stage = None;
         for (component, result) in &self.results {
             ui.separator();
@@ -164,7 +168,7 @@ impl UpdateUi {
                 Ok(Some(candidate)) => {
                     if *component == Component::Core {
                         ui.label(if current.is_some() {
-                            "检测到同通道较新版本（仅下载）"
+                            "检测到同通道较新版本"
                         } else {
                             "可下载；当前版本未确认或与所选通道不同，不能比较新旧"
                         });
@@ -221,7 +225,29 @@ impl UpdateUi {
                         }
                     }
                 } else {
-                    ui.label("内核自动安装尚未启用；请保留配置和数据库，待安全停机后更新。");
+                    let eligible = updater::core_install_eligible(candidate, core_version);
+                    let can_install = eligible && svc.as_ref().is_some_and(|s| s.can_install_core());
+                    if can_install {
+                        ui.checkbox(&mut self.confirm_install, "确认更新本机 Core（先等待现有请求结束，保留配置和数据库）");
+                        if ui.add_enabled(!busy && self.confirm_install, egui::Button::new("安装并重启 Core")).clicked() {
+                            if let (Some(s), Some(current)) = (svc.as_deref_mut(), core_version) {
+                                match s.begin_core_install(candidate.clone(), path.clone(), current.to_owned()) {
+                                    Ok(()) => {
+                                        self.confirm_install = false;
+                                        self.message = Some("内核安装已开始。结果将在服务状态栏显示。".into());
+                                    }
+                                    Err(e) => self.message = Some(e),
+                                }
+                            }
+                        }
+                    } else if !svc.as_ref().is_some_and(|s| s.core_install_busy()) {
+                        self.confirm_install = false;
+                        ui.label(if !eligible {
+                            "仅下载：须确认当前运行版本，且更新包必须是同通道较新版本。"
+                        } else {
+                            "仅下载：外部启动或不支持排空协议的 Core 不会被 Console 停止。"
+                        });
+                    }
                 }
             }
         }
@@ -328,7 +354,7 @@ mod tests {
             let frame = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 600.0))),
                 ..Default::default()
-            }, |root| { egui::CentralPanel::default().show_inside(root, |root| ui.show(root, None)); });
+            }, |root| { egui::CentralPanel::default().show_inside(root, |root| ui.show(root, None, None)); });
             fn has_text(shape: &egui::Shape, text: &str) -> bool {
                 match shape {
                     egui::Shape::Text(t) => t.galley.text().contains(text),

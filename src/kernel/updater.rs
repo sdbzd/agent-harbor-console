@@ -149,7 +149,7 @@ pub fn select_newer(component: Component, releases: &[Release], channel: Channel
 }
 
 #[cfg(windows)]
-fn windows_powershell(script: &str) -> Result<Command, String> {
+pub(super) fn windows_powershell(script: &str) -> Result<Command, String> {
     use std::os::windows::process::CommandExt;
     let root = std::env::var_os("SystemRoot").filter(|v| !v.is_empty())
         .ok_or("Windows SystemRoot unavailable")?;
@@ -193,6 +193,21 @@ pub fn current_for_channel(component: Component, channel: Channel, core_version:
         Component::Core => core_version,
     };
     version.filter(|v| version_key(v).is_some_and(|(lane, _)| lane == channel))
+}
+
+/// Direct replacement, unlike downloads, requires a fresh same-channel version
+/// to avoid an implicit downgrade when the selected release channel changes.
+pub fn core_install_eligible(candidate: &Candidate, current: Option<&str>) -> bool {
+    let Some((channel, current)) = current.and_then(version_key) else { return false; };
+    candidate.component == Component::Core &&
+        channel.key(&candidate.release).is_some_and(|key| key > current) &&
+        Component::Core.asset_matches(&candidate.asset.name) &&
+        valid_segment(&candidate.asset.name) &&
+        verified_digest(&candidate.asset).as_deref() == Some(candidate.sha256.as_str()) &&
+        (1..=256 * 1024 * 1024).contains(&candidate.asset.size) &&
+        candidate.asset.browser_download_url == format!(
+            "https://github.com/sdbzd/agent-harbor/releases/download/{}/{}",
+            candidate.release.tag_name, candidate.asset.name)
 }
 
 pub fn discover(component: Component) -> Result<Vec<Release>, String> {
@@ -527,6 +542,19 @@ mod core_discovery_tests {
             }],
             body: None,
         }
+    }
+
+    #[test]
+    fn direct_core_install_needs_a_newer_same_channel_identity_and_digest() {
+        let candidate = select_newer(Component::Core, &[release("v2.0.0-test.11")], Channel::Test, None).unwrap();
+        assert!(core_install_eligible(&candidate, Some("2.0.0-test.10")));
+        assert!(!core_install_eligible(&candidate, None));
+        assert!(!core_install_eligible(&candidate, Some("2.0.0-test.11")));
+        assert!(!core_install_eligible(&candidate, Some("2.0.0-test.12")));
+        assert!(!core_install_eligible(&candidate, Some("1.9.9-preview.8")));
+        let mut altered = candidate;
+        altered.sha256 = "0".repeat(64);
+        assert!(!core_install_eligible(&altered, Some("2.0.0-test.10")));
     }
 
     #[test]

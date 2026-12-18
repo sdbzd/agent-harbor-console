@@ -955,6 +955,9 @@ impl eframe::App for App {
     }
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.svc.core_install_busy() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         playground_page::tick(&ctx, &mut self.pui);
         self.sui.updater.tick(&ctx);
 
@@ -2217,7 +2220,7 @@ impl App {
     fn apply_svc(&mut self, a: gwsrv::SvcAction, ctx: &egui::Context) {
         use gwsrv::SvcAction as A;
         let out = match a {
-            A::None => None,
+            A::None | A::InstallCore => None,
             A::Rescan => {
                 self.svc.rescan();
                 let _ = self.cmd_tx.send(Cmd::Refresh);

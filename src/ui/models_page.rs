@@ -287,7 +287,7 @@ fn catalog_status_text(status: CatalogHealth) -> &'static str {
 }
 
 fn show_catalog(ui: &mut Ui, models: &[ModelView], loading: bool, err: Option<&str>, mui: &mut ModelsUi) -> ModelsAction {
-    use crate::theme::graphite as g;
+    let palette = crate::theme::graphite::palette(ui.ctx());
     let mut action = ModelsAction::None;
     page_v(ui, egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible, |ui| {
         control_heading(ui, ctl_text("模型管理", "Model management"), "", |ui| {

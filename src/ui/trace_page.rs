@@ -924,7 +924,7 @@ pub(super) mod observation_skin {
             legacy_theme::SECONDARY => g::RAISED,
             legacy_theme::BORDER => g::BORDER,
             legacy_theme::TEXT => g::TEXT,
-            _ => g::semantic_color(original),
+            _ => g::semantic_color(ui.ctx(), original),
         }
     }
 

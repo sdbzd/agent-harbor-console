@@ -3,8 +3,8 @@
 
 use crate::kernel::i18n;
 use crate::gateway::{CircuitView, DashboardRange, DayView, HeatRange, RtkView, Snapshot, UsageView};
-use crate::theme::*;
-use crate::widgets::*;
+use crate::theme::{self, graphite as g, *};
+use crate::widgets::{self, fmt_num, fmt_tokens, fmt_uptime, status_dot};
 use egui::{
     Align, Color32, CornerRadius, Frame, Label, Layout, Margin, Pos2, Rect, RichText, Sense,
     Stroke, Ui, Vec2,
@@ -12,6 +12,150 @@ use egui::{
 
 /// 空日格（无数据）
 const EMPTY: Color32 = Color32::from_rgb(0xEE, 0xF0, 0xF2);
+const GRAPHITE_ALERT: Color32 = Color32::from_rgb(0x26, 0x17, 0x1D);
+const GRAPHITE_ALERT_BORDER: Color32 = Color32::from_rgb(0x5E, 0x31, 0x3E);
+const GRAPHITE_BAR: Color32 = Color32::from_rgb(0x39, 0x69, 0x82);
+
+// Keep the shared light widgets unchanged. These dashboard surfaces follow
+// the real Settings preference instead of introducing a second dashboard.
+fn graphite(ui: &Ui) -> bool {
+    theme::prefers_graphite(ui.ctx())
+}
+
+fn ink(ui: &Ui, light: Color32) -> Color32 {
+    if !graphite(ui) { return light; }
+    match light {
+        TEXT => g::TEXT,
+        TEXT_MUTED | GRAY => g::TEXT_MUTED,
+        BORDER => g::BORDER,
+        PRIMARY | BLUE => g::PRIMARY,
+        GREEN => g::GREEN,
+        AMBER => g::AMBER,
+        RED => g::RED,
+        other => other,
+    }
+}
+
+fn page(ui: &mut Ui, render: impl FnOnce(&mut Ui)) {
+    if !graphite(ui) { return widgets::page(ui, render); }
+    Frame::new().fill(g::BG).show(ui, |ui| {
+        g::scope(ui, |ui| widgets::page(ui, render));
+    });
+}
+
+fn card(ui: &mut Ui, render: impl FnOnce(&mut Ui)) {
+    if !graphite(ui) { return widgets::card(ui, render); }
+    Frame::new()
+        .fill(g::CARD)
+        .stroke(Stroke::new(1.0, g::BORDER))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(16, 12))
+        .show(ui, render);
+}
+
+fn section_card(ui: &mut Ui, render: impl FnOnce(&mut Ui)) {
+    card(ui, |ui| { ui.set_width(ui.available_width()); render(ui); });
+}
+
+fn muted(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).small().color(ink(ui, TEXT_MUTED)));
+}
+
+fn section_title(ui: &mut Ui, title: &str, hint: &str) {
+    if !graphite(ui) { return widgets::section_title(ui, title, hint); }
+    ui.label(RichText::new(title).size(15.0).strong().color(g::TEXT));
+    if !hint.is_empty() { muted(ui, hint); }
+}
+
+fn page_header(ui: &mut Ui, title: &str, render: impl FnOnce(&mut Ui)) {
+    if !graphite(ui) { return widgets::page_header(ui, title, "", render); }
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).size(23.0).strong().color(g::TEXT));
+        ui.with_layout(Layout::right_to_left(Align::Center), render);
+    });
+    ui.add_space(4.0);
+}
+
+fn refresh_button(ui: &mut Ui, label: &str) -> egui::Response {
+    if !graphite(ui) { return widgets::primary_button(ui, label); }
+    ui.add(egui::Button::new(RichText::new(label).color(g::TEXT))
+        .fill(g::SECONDARY)
+        .stroke(Stroke::new(1.0, g::BORDER))
+        .corner_radius(CornerRadius::same(7)))
+}
+
+fn segmented(ui: &mut Ui, labels: &[&str], active: usize) -> usize {
+    if !graphite(ui) { return widgets::segmented(ui, labels, active); }
+    let mut selected = active;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for (index, label) in labels.iter().enumerate() {
+            let current = index == active;
+            let control = egui::Button::new(RichText::new(*label).size(12.0)
+                    .color(if current { g::ON_ACCENT } else { g::TEXT_MUTED }))
+                .fill(if current { g::PRIMARY } else { g::CARD })
+                .stroke(Stroke::new(1.0, if current { g::PRIMARY } else { g::BORDER }))
+                .min_size(Vec2::new(44.0, 28.0))
+                .corner_radius(CornerRadius::same(7));
+            if ui.add(control).clicked() { selected = index; }
+        }
+    });
+    selected
+}
+
+fn stat_card(ui: &mut Ui, width: f32, label: &str, value: &str, sub: &str, color: Color32) {
+    if !graphite(ui) { return widgets::stat_card(ui, width, label, value, sub, color); }
+    card(ui, |ui| {
+        ui.set_width((width - 34.0).max(40.0));
+        ui.label(RichText::new(label).size(12.5).color(g::TEXT_MUTED));
+        ui.add_space(3.0);
+        ui.add(Label::new(RichText::new(value).monospace().size(28.0).strong()
+            .color(ink(ui, color))).truncate()).on_hover_text(value);
+        if sub.is_empty() { ui.add_space(13.0); } else { muted(ui, sub); }
+    });
+}
+
+fn stat_grid(ui: &mut Ui, stats: &[(&str, String, String, Color32)]) {
+    if !graphite(ui) { return widgets::stat_grid(ui, stats); }
+    let columns = if ui.available_width() >= 850.0 { 4 }
+        else if ui.available_width() >= 360.0 { 2 } else { 1 };
+    for row in stats.chunks(columns) {
+        ui.columns(columns, |panels| {
+            for (index, (label, value, sub, color)) in row.iter().enumerate() {
+                let width = panels[index].available_width();
+                stat_card(&mut panels[index], width, label, value, sub, *color);
+            }
+        });
+        ui.add_space(9.0);
+    }
+}
+
+fn metric_strip(ui: &mut Ui, width: f32, ratio: f32, color: Color32) {
+    if !graphite(ui) {
+        widgets::metric_strip(ui, width, ratio, color);
+        return;
+    }
+    let (box_rect, _) = ui.allocate_exact_size(Vec2::new(width.max(1.0), 10.0), Sense::hover());
+    let track = Rect::from_center_size(box_rect.center(), Vec2::new(box_rect.width(), 4.0));
+    ui.painter().rect_filled(track, 2.0, g::RAISED);
+    let value_width = track.width() * ratio.clamp(0.0, 1.0);
+    if value_width > 0.0 {
+        ui.painter().rect_filled(Rect::from_min_size(track.min, Vec2::new(value_width, 4.0)), 2.0, ink(ui, color));
+    }
+}
+
+fn fetch_freshness<T>(ui: &mut Ui, data: &crate::gateway::Fetcher<T>) {
+    if !graphite(ui) { return widgets::fetch_freshness(ui, data); }
+    ui.horizontal_wrapped(|ui| {
+        if data.loading { ui.spinner(); }
+        if let Some(at) = data.loaded_at {
+            muted(ui, &i18n::tf("上次成功读取：{} 秒前", &[&at.elapsed().as_secs()]));
+        }
+        if let Some(error) = data.err.as_deref() {
+            ui.colored_label(g::AMBER, i18n::t("读取失败")).on_hover_text(error);
+        }
+    });
+}
 
 pub fn show(
     ui: &mut Ui,
@@ -30,106 +174,218 @@ pub fn show(
     let mut refresh = false;
     let mut range_changed = false;
     let mut heat_changed = false;
-    // 全站统一页面骨架（`page()` = 页边距 + 浮动滚动条 + 自动撑满）。
-    // 旧实现这里手写了一份 `Frame + ScrollArea`，漏了
-    // `ScrollStyle::floating()`，仪表盘滚动条会按默认（休眠透明度 0）画不出来，
-    // 长页面看上去像「滚不动」。不要退回手写。
+    // Preserve the shared page's floating scrollbar; keep only the selected
+    // usage scope and actionable gateway state above the fold.
     page(ui, |ui| {
-        page_header(
-                        ui,
-                        i18n::t("仪表盘"),
-                        i18n::t("网关运行概览 · 用量指标 · 活跃度 · 模型分布（数据源 /admin/status、/admin/metadata/usage）"),
-                        |ui| {
-                            if primary_button(ui, i18n::t("刷新")).clicked() {
-                                refresh = true;
-                            }
-                            if loading {
-                                ui.label(RichText::new(i18n::t("加载中…")).small().color(TEXT_MUTED));
-                            }
-                        },
-                    );
-                    ui.add_space(12.0);
-
-                    if let Some(e) = err {
-                        err_banner(ui, e);
-                        ui.add_space(10.0);
-                    }
-
-                    // 模型级熔断警示：open/half_open 存在时顶到首页
-                    // （键名原样、不翻译；2026-11-20 nvidia glm 端点死亡日教训）
-                    if let Some(alert) = breaker_alert(circuits) {
-                        breaker_alert_card(ui, &alert);
-                        ui.add_space(10.0);
-                    }
-
-                    section_title(ui, i18n::t("资源与服务状态"), "");
-                    ui.add_space(5.0);
-                    gateway_summary(ui, snap);
-                    ui.add_space(4.0);
-                    health_snapshot(ui, snap);
-                    ui.add_space(16.0);
-                    section_title(ui, i18n::t("用量与任务效率"), "");
-                    ui.add_space(5.0);
-                    // 统计范围（每年 / 每月 / 7天）—— 切换后需要重新取数
-                    if range_bar(ui, range, usage) {
-                        range_changed = true;
-                    }
-                    ui.add_space(12.0);
-                    if let Some(t) = usage_loaded_at {
-                        muted(ui, &i18n::tf("上次成功读取：{} 秒前", &[&t.elapsed().as_secs()]));
-                    }
-                    if let Some(e) = usage_err {
-                        ui.colored_label(AMBER, i18n::tf("用量读取失败：{}", &[&e]));
-                    }
-                    metric_grid(ui, usage, history.year.value.as_deref());
-                    muted(ui, i18n::t("近365天活跃统计"));
-                    fetch_freshness(ui, &history.year);
-                    if rtk.is_some() {
-                        ui.add_space(10.0);
-                        rtk_card(ui, rtk);
-                    }
-                    ui.add_space(12.0);
-                    if activity_card(ui, history, heat) {
-                        heat_changed = true;
-                    }
-                    ui.add_space(12.0);
-                    model_distribution(ui, usage);
-                    ui.add_space(8.0);
+        page_header(ui, i18n::t("仪表盘"), |ui| {
+            if refresh_button(ui, i18n::t("刷新")).clicked() { refresh = true; }
+            if loading { muted(ui, i18n::t("加载中…")); }
+        });
+        if let Some(e) = err {
+            err_banner(ui, e);
+            ui.add_space(8.0);
+        }
+        if let Some(alert) = breaker_alert(circuits) {
+            breaker_alert_card(ui, &alert);
+            ui.add_space(8.0);
+        }
+        range_changed = range_bar(ui, range);
+        ui.add_space(8.0);
+        let usage = usage.filter(|view| view.range == *range);
+        if let Some(e) = usage_err {
+            ui.colored_label(ink(ui, AMBER), i18n::t("读取失败")).on_hover_text(i18n::tf("用量读取失败：{}", &[&e]));
+        }
+        if loading && usage.is_none() {
+            muted(ui, i18n::t("正在读取所选范围…"));
+        } else {
+            metric_grid(ui, usage);
+        }
+        if ui.available_width() >= 930.0 {
+            let width = ui.available_width() - ui.spacing().item_spacing.x;
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(Vec2::new(width * 0.58, 0.0), Layout::top_down(Align::Min), |ui| {
+                    usage_overview(ui, *range, usage, history, usage_loaded_at);
+                });
+                ui.allocate_ui_with_layout(Vec2::new(width * 0.42, 0.0), Layout::top_down(Align::Min), |ui| {
+                    channel_overview(ui, snap);
+                });
+            });
+        } else {
+            usage_overview(ui, *range, usage, history, usage_loaded_at);
+            ui.add_space(8.0);
+            channel_overview(ui, snap);
+        }
+        ui.add_space(8.0);
+        model_distribution(ui, usage);
+        ui.add_space(10.0);
+        ui.collapsing(i18n::t("资源与服务状态"), |ui| {
+            gateway_summary(ui, snap);
+            health_snapshot(ui, snap);
+            if rtk.is_some() {
+                ui.add_space(8.0);
+                rtk_card(ui, rtk);
+            }
+        });
+        ui.collapsing(i18n::t("活跃度"), |ui| {
+            section_title(ui, i18n::t("近365天活跃统计"), "");
+            activity_metrics(ui, history.year.value.as_deref());
+            fetch_freshness(ui, &history.year);
+            heat_changed = activity_card(ui, history, heat);
+        });
     });
     (refresh, range_changed, heat_changed)
 }
 
 // ── ③ 统计范围 ───────────────────────────────────────────────────────
 
-/// 三种统计模式：每年 / 每月 / 7天。返回是否切换了模式。
-///
-/// 切换后 `UsageView` 需要重新拉取（summary、模型分布、热力图都跟着窗口走），
-/// 所以这里只改选中值，由调用方触发 `spawn_usage()`。
-fn range_bar(ui: &mut Ui, range: &mut DashboardRange, usage: Option<&UsageView>) -> bool {
-    let mut changed = false;
-    crate::widgets::section_card(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(i18n::t("统计范围")).size(14.0).strong());
-            ui.add_space(8.0);
-            let idx = segmented(ui, &DashboardRange::labels(), range.index());
-            if idx != range.index() {
-                *range = DashboardRange::from_index(idx);
-                changed = true;
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if let Some(u) = usage {
-                    muted(
-                        ui,
-                        &i18n::tf("近 {} 天 · {} 次请求 · {} Token", &[&u.range.days(), &fmt_num(u.summary.requests), &fmt_tokens(Some(u.summary.total_tokens))]),
-                    );
-                    if u.range != *range {
-                        muted(ui, i18n::t("显示上次统计周期的数据"));
-                    }
+/// Four summary scopes; activity heatmap has its own selector.
+fn range_bar(ui: &mut Ui, range: &mut DashboardRange) -> bool {
+    const ORDER: [DashboardRange; 4] = [
+        DashboardRange::Day, DashboardRange::Week, DashboardRange::Month, DashboardRange::Year,
+    ];
+    let current = ORDER.iter().position(|item| *item == *range).unwrap_or_default();
+    let labels = ORDER.map(DashboardRange::label);
+    let next = segmented(ui, &labels, current);
+    if next != current {
+        *range = ORDER[next];
+        true
+    } else {
+        false
+    }
+}
+
+fn usage_overview(
+    ui: &mut Ui,
+    range: DashboardRange,
+    usage: Option<&UsageView>,
+    history: &crate::gateway::UsageHistory,
+    usage_loaded_at: Option<std::time::Instant>,
+) {
+    section_card(ui, |ui| {
+        ui.set_min_height(190.0);
+        if range == DashboardRange::Day {
+            section_title(ui, i18n::t("今日 Token 构成"), i18n::t("今日按网关本地日期统计。"));
+            if let Some(view) = usage {
+                // The hourly endpoint provides requests and errors, not Tokens.
+                // Show the actual current-day composition instead of a fake hourly chart.
+                let s = &view.summary;
+                let entries = [
+                    (i18n::t("上游实报"), s.reported_tokens, BLUE),
+                    (i18n::t("本地估算"), s.estimated_tokens, GRAY),
+                ];
+                for (label, n, color) in entries {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(label);
+                        ui.label(RichText::new(fmt_num(n)).monospace().strong());
+                    });
+                    let width = ui.available_width();
+                    metric_strip(ui, width, n as f32 / s.total_tokens.max(1) as f32, color);
                 }
-            });
-        });
+                if let Some(at) = usage_loaded_at {
+                    muted(ui, &i18n::tf("上次成功读取：{} 秒前", &[&at.elapsed().as_secs()]));
+                }
+            } else {
+                muted(ui, i18n::t("暂无用量记录"));
+            }
+        } else {
+            let days = match range {
+                DashboardRange::Week => 7,
+                DashboardRange::Month => 30,
+                DashboardRange::Year => 365,
+                DashboardRange::Day => 1,
+            };
+            section_title(ui, i18n::t("逐日 Token"), range.label());
+            fetch_freshness(ui, &history.year);
+            let buckets = history.year.value.as_deref().unwrap_or(&[]);
+            if buckets.is_empty() {
+                muted(ui, i18n::t("暂无用量记录"));
+            } else {
+                draw_daily_tokens(ui, crate::gateway::last_days(buckets, days));
+            }
+            ui.label(RichText::new("?").color(ink(ui, TEXT_MUTED)))
+                .on_hover_text(i18n::t("兼容窗口：网关旧汇总可能包含额外一个边界日。"));
+        }
     });
-    changed
+}
+
+fn draw_daily_tokens(ui: &mut Ui, days: &[DayView]) {
+    let count = days.len();
+    let tokens = |row: &DayView| row.prompt_tokens.saturating_add(row.completion_tokens);
+    let peak = days.iter().map(tokens).max().unwrap_or(0).max(1);
+    let width = ui.available_width();
+    if width < 52.0 { return; }
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 124.0), Sense::hover());
+    let p = ui.painter_at(rect);
+    let area = Rect::from_min_max(rect.left_top() + Vec2::new(0.0, 8.0), rect.right_bottom() - Vec2::new(0.0, 20.0));
+    let unit = area.width() / count.max(1) as f32;
+    p.hline(area.left()..=area.right(), area.bottom(), Stroke::new(1.0, ink(ui, BORDER)));
+    for (index, day) in days.iter().enumerate() {
+        let left = area.left() + index as f32 * unit;
+        let hit = Rect::from_min_size(Pos2::new(left, area.top()), Vec2::new(unit, area.height()));
+        let t = tokens(day);
+        let response = ui.interact(hit, ui.id().with(("dashboard_token_day", index)), Sense::hover());
+        let bar_height = (t as f64 / peak as f64 * (area.height() - 3.0) as f64) as f32;
+        let w = (unit * 0.78).max(0.4);
+        if bar_height > 0.0 {
+            p.rect_filled(
+                Rect::from_min_size(Pos2::new(left, area.bottom() - bar_height), Vec2::new(w, bar_height)),
+                1.0, if response.hovered() { ink(ui, PRIMARY) }
+                    else if graphite(ui) { GRAPHITE_BAR } else { BLUE.gamma_multiply(0.66) },
+            );
+        }
+        response.on_hover_text(format!("{} · {} Token", day.date, fmt_num(t)));
+    }
+    let font = egui::FontId::monospace(10.0);
+    if let Some(first) = days.first() {
+        p.text(Pos2::new(rect.left(), rect.bottom() - 3.0), egui::Align2::LEFT_BOTTOM,
+            first.date.get(5..).unwrap_or(&first.date), font.clone(), ink(ui, TEXT_MUTED));
+    }
+    if count > 1 {
+        let last = &days[count - 1];
+        p.text(Pos2::new(rect.right(), rect.bottom() - 3.0), egui::Align2::RIGHT_BOTTOM,
+            last.date.get(5..).unwrap_or(&last.date), font, ink(ui, TEXT_MUTED));
+    }
+}
+
+fn channel_overview(ui: &mut Ui, snap: &Snapshot) {
+    section_card(ui, |ui| {
+        ui.set_min_height(190.0);
+        section_title(ui, i18n::t("渠道健康"), "");
+        if !snap.ok {
+            muted(ui, i18n::t("当前网关状态未确认"));
+            return;
+        }
+        if snap.providers.is_empty() {
+            muted(ui, i18n::t("暂无渠道"));
+            return;
+        }
+        let rank = |status: &str| match status {
+            "unhealthy" => 0,
+            "exhausted" => 1,
+            "degraded" => 2,
+            "unknown" => 3,
+            "disabled" => 4,
+            "healthy" => 5,
+            _ => 3,
+        };
+        let mut providers: Vec<_> = snap.providers.iter().collect();
+        providers.sort_by(|a, b| rank(&a.computed_status).cmp(&rank(&b.computed_status))
+            .then_with(|| a.name.cmp(&b.name)));
+        for provider in providers.iter().take(5) {
+            let (status, color) = provider_status_meta(&provider.computed_status);
+            let color = ink(ui, color);
+            ui.horizontal_wrapped(|ui| {
+                status_dot(ui, color);
+                ui.add(Label::new(RichText::new(&provider.name).strong()).truncate()).on_hover_text(&provider.name);
+                ui.colored_label(color, status);
+            });
+            ui.add_space(2.0);
+        }
+        if providers.len() > 5 {
+            muted(ui, &i18n::tf("显示 {} / {} 条", &[&5, &providers.len()]));
+        }
+    });
 }
 
 // ── RTK 压缩累计统计（harbor 0.3.0 起 /admin/keys → rtk_totals）────────
@@ -178,7 +434,7 @@ fn rtk_card(ui: &mut Ui, rtk: Option<&RtkView>) {
             ui.label(
                 RichText::new(st)
                     .small()
-                    .color(if r.enabled { GREEN } else { TEXT_MUTED }),
+                    .color(ink(ui, if r.enabled { GREEN } else { TEXT_MUTED })),
             );
         });
         ui.add_space(8.0);
@@ -267,8 +523,9 @@ fn health_snapshot(ui: &mut Ui, snap: &Snapshot) {
         ui.add_space(8.0);
 
         // 状态条：按供应商数比例分配
+        let height = if graphite(ui) { 4.0 } else { 8.0 };
         let (rect, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::hover());
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
         if total > 0 {
             let mut x = rect.left();
             for (_, c, color) in items {
@@ -279,12 +536,12 @@ fn health_snapshot(ui: &mut Ui, snap: &Snapshot) {
                 ui.painter().rect_filled(
                     Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(w, rect.height())),
                     0.0,
-                    color,
+                    ink(ui, color),
                 );
                 x += w;
             }
         } else {
-            ui.painter().rect_filled(rect, 0.0, BORDER);
+            ui.painter().rect_filled(rect, 0.0, ink(ui, BORDER));
         }
 
         ui.add_space(9.0);
@@ -293,8 +550,8 @@ fn health_snapshot(ui: &mut Ui, snap: &Snapshot) {
             for (label, c, color) in items {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
-                    status_dot(ui, color);
-                    ui.label(RichText::new(format!("{label} {c}")).small().color(TEXT));
+                    status_dot(ui, ink(ui, color));
+                    ui.label(RichText::new(format!("{label} {c}")).small().color(ink(ui, TEXT)));
                 });
             }
         });
@@ -303,7 +560,7 @@ fn health_snapshot(ui: &mut Ui, snap: &Snapshot) {
 
 // ── ③ 用量指标 ───────────────────────────────────────────────────────
 
-fn metric_grid(ui: &mut Ui, usage: Option<&UsageView>, long_days: Option<&[DayView]>) {
+fn metric_grid(ui: &mut Ui, usage: Option<&UsageView>) {
     let Some(u) = usage else {
         card(ui, |ui| {
             muted(
@@ -314,50 +571,32 @@ fn metric_grid(ui: &mut Ui, usage: Option<&UsageView>, long_days: Option<&[DayVi
         return;
     };
     let s = &u.summary;
-    let activity = long_days.map(|days| {
-        let active = days.iter().filter(|d| d.requests > 0).count();
-        let (cur, longest) = streak(days);
-        (active, cur, longest)
-    });
-    let display = |n: Option<usize>| n.map(|n| fmt_num(n as u64)).unwrap_or_else(|| "—".into());
     let rate = if s.requests > 0 {
         format!("{:.1}%", s.success as f64 / s.requests as f64 * 100.0)
     } else {
         "—".to_string()
     };
     let cards = [
-        (i18n::t("请求数"), fmt_num(s.requests), i18n::t("次").to_string(), BLUE),
-        (
-            i18n::t("总 Token"),
-            fmt_tokens(Some(s.total_tokens)),
-            i18n::t("上报+估算").to_string(),
-            TEXT,
-        ),
-        (
-            i18n::t("成功率"),
-            rate,
-            i18n::tf("{} 次成功", &[&fmt_num(s.success)]),
-            GREEN,
-        ),
-        (i18n::t("错误"), fmt_num(s.errors), i18n::t("次").to_string(), RED),
-        (
-            i18n::t("活跃模型"),
-            fmt_num(u.models.len() as u64),
-            i18n::t("有调用记录").to_string(),
-            TEXT,
-        ),
+        (i18n::t("总 Token"), fmt_tokens(Some(s.total_tokens)), i18n::t("上报+估算").into(), TEXT),
+        (i18n::t("请求数"), fmt_num(s.requests), i18n::tf("{} 次成功", &[&fmt_num(s.success)]), BLUE),
+        (i18n::t("错误"), fmt_num(s.errors), i18n::t("次").into(), if s.errors > 0 { RED } else { TEXT }),
+        (i18n::t("成功率"), rate, String::new(), TEXT),
+    ];
+    stat_grid(ui, &cards);
+
+}
+
+fn activity_metrics(ui: &mut Ui, days: Option<&[DayView]>) {
+    let activity = days.map(|days| {
+        let (cur, longest) = streak(days);
+        (days.iter().filter(|d| d.requests > 0).count(), cur, longest)
+    });
+    let display = |n: Option<usize>| n.map(|n| fmt_num(n as u64)).unwrap_or_else(|| "—".into());
+    stat_grid(ui, &[
         (i18n::t("活跃天数"), display(activity.map(|v| v.0)), i18n::t("近365天").to_string(), TEXT),
         (i18n::t("当前连续"), display(activity.map(|v| v.1)), i18n::t("近365天").to_string(), AMBER),
         (i18n::t("最长连续"), display(activity.map(|v| v.2)), i18n::t("近365天").to_string(), GREEN),
-    ];
-    stat_grid(ui, &cards);
-    ui.add_space(2.0);
-    muted(
-        ui,
-        &i18n::tf("Token 口径：上报 {} · 估算 {} · 覆盖率 {}", &[&fmt_tokens(Some(s.reported_tokens)), &fmt_tokens(Some(s.estimated_tokens)), &s.coverage
-                .map(|c| format!("{:.1}%", c * 100.0))
-                .unwrap_or_else(|| "—".to_string())]),
-    );
+    ]);
 }
 
 /// 返回（当前连续天数, 最长连续天数）
@@ -479,19 +718,17 @@ fn heatmap(ui: &mut Ui, cells: &[(String, u64)]) {
             ),
             Vec2::splat(cell),
         );
-        p.rect_filled(cr, 2.0, level_color(*v, max));
+        p.rect_filled(cr, 2.0, level_color(*v, max, graphite(ui)));
         ui.interact(cr, ui.id().with(("heat", i)), Sense::hover())
             .on_hover_text(i18n::tf("{} · {} 次请求", &[&label, &v]));
     }
 }
 
 /// 4 档绿色（0 为浅灰）
-fn level_color(v: u64, max: u64) -> Color32 {
-    if v == 0 {
-        return EMPTY;
-    }
+fn level_color(v: u64, max: u64, dark: bool) -> Color32 {
+    if v == 0 { return if dark { g::RAISED } else { EMPTY }; }
     let t = v as f64 / max as f64;
-    match if t < 0.25 {
+    let band = if t < 0.25 {
         0
     } else if t < 0.5 {
         1
@@ -499,7 +736,16 @@ fn level_color(v: u64, max: u64) -> Color32 {
         2
     } else {
         3
-    } {
+    };
+    if dark {
+        return [
+            Color32::from_rgb(0x20, 0x49, 0x3E),
+            Color32::from_rgb(0x26, 0x73, 0x58),
+            Color32::from_rgb(0x2B, 0x9B, 0x74),
+            g::GREEN,
+        ][band];
+    }
+    match band {
         0 => Color32::from_rgb(0xBB, 0xF7, 0xD0),
         1 => Color32::from_rgb(0x86, 0xEF, 0xAC),
         2 => Color32::from_rgb(0x4A, 0xDE, 0x80),
@@ -513,7 +759,7 @@ fn heat_legend(ui: &mut Ui) {
         muted(ui, i18n::t("少"));
         for v in 0u64..=4 {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
-            ui.painter().rect_filled(rect, 2.0, level_color(v, 4));
+            ui.painter().rect_filled(rect, 2.0, level_color(v, 4, graphite(ui)));
         }
         muted(ui, i18n::t("多"));
     });
@@ -609,6 +855,16 @@ fn model_distribution(ui: &mut Ui, usage: Option<&UsageView>) {
 fn dist_row(ui: &mut Ui, model: &str, provider: &str, value: u64, max: f64, label: &str) {
     let w = ui.available_width();
     // 数值列定宽（按文本量，不按像素猜），其余按比例分
+    let ratio = if max > 0.0 { (value as f64 / max) as f32 } else { 0.0 };
+    if w < 360.0 {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(model).small()).on_hover_text(model);
+            muted(ui, provider);
+            muted(ui, label);
+        });
+        metric_strip(ui, w, ratio, BLUE);
+        return;
+    }
     let val_w = (w * 0.075).clamp(44.0, 96.0);
     let name_w = (w * 0.40).clamp(120.0, 420.0);
     let prov_w = (w * 0.16).clamp(72.0, 200.0);
@@ -616,32 +872,16 @@ fn dist_row(ui: &mut Ui, model: &str, provider: &str, value: u64, max: f64, labe
     ui.horizontal(|ui| {
         ui.add_sized(
             [name_w, 18.0],
-            Label::new(RichText::new(model).small().color(TEXT)).truncate(),
+            Label::new(RichText::new(model).small().color(ink(ui, TEXT))).truncate(),
         );
         ui.add_sized(
             [prov_w, 18.0],
-            Label::new(RichText::new(provider).small().color(TEXT_MUTED)).truncate(),
+            Label::new(RichText::new(provider).small().color(ink(ui, TEXT_MUTED))).truncate(),
         );
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 18.0), Sense::hover());
-        let p = ui.painter();
-        let track = Rect::from_min_size(
-            Pos2::new(rect.left(), rect.center().y - 3.5),
-            Vec2::new(rect.width(), 7.0),
-        );
-        p.rect_filled(track, 3.5, SECONDARY);
-        let ratio = if max > 0.0 {
-            (value as f64 / max).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        p.rect_filled(
-            Rect::from_min_size(track.min, Vec2::new(track.width() * ratio as f32, 7.0)),
-            3.5,
-            BLUE,
-        );
+        metric_strip(ui, bar_w, ratio, BLUE);
         ui.add_sized(
             [val_w, 18.0],
-            Label::new(RichText::new(label).small().color(TEXT_MUTED)),
+            Label::new(RichText::new(label).small().color(ink(ui, TEXT_MUTED))),
         );
     });
 }
@@ -650,14 +890,14 @@ fn dist_row(ui: &mut Ui, model: &str, provider: &str, value: u64, max: f64, labe
 
 fn err_banner(ui: &mut Ui, e: &str) {
     Frame::new()
-        .fill(Color32::from_rgb(0xFE, 0xF2, 0xF2))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0xFE, 0xCA, 0xCA)))
+        .fill(if graphite(ui) { GRAPHITE_ALERT } else { Color32::from_rgb(0xFE, 0xF2, 0xF2) })
+        .stroke(Stroke::new(1.0, if graphite(ui) { GRAPHITE_ALERT_BORDER } else { Color32::from_rgb(0xFE, 0xCA, 0xCA) }))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.collapsing(i18n::t("网关请求失败"), |ui| {
-                ui.label(RichText::new(e).small().color(RED));
+                ui.label(RichText::new(e).small().color(ink(ui, RED)));
             });
         });
 }
@@ -694,53 +934,53 @@ pub fn breaker_alert(circuits: Option<&Vec<CircuitView>>) -> Option<BreakerAlert
     }
 }
 
-/// 警示卡：红=已打开（流量走兜底）、琥珀=半开探测中。只读展示，
+/// 警示卡：红=已打开，琥珀=半开探测中；不推测是否已切到兜底。只读展示，
 /// 重置/强制操作留在「可靠性」页（单一控制点，不在首页重复）。
 fn breaker_alert_card(ui: &mut Ui, alert: &BreakerAlert) {
     Frame::new()
-        .fill(Color32::from_rgb(0xFF, 0xF2, 0xF2))
-        .stroke(Stroke::new(1.0, Color32::from_rgb(0xFE, 0xCA, 0xCA)))
+        .fill(if graphite(ui) { GRAPHITE_ALERT } else { Color32::from_rgb(0xFF, 0xF2, 0xF2) })
+        .stroke(Stroke::new(1.0, if graphite(ui) { GRAPHITE_ALERT_BORDER } else { Color32::from_rgb(0xFE, 0xCA, 0xCA) }))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::same(14))
         .show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.label(RichText::new("⚠").color(RED).heading());
+            status_dot(ui, ink(ui, RED));
             ui.label(
                 RichText::new(i18n::t("模型级熔断开启中"))
                     .strong()
-                    .color(RED),
+                    .color(ink(ui, RED)),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
                     RichText::new(i18n::t(
-                        "流量正由兜底规则接管 · 详情与重置见「可靠性」页",
+                        "详情与重置见「可靠性」页",
                     ))
                     .small()
-                    .color(TEXT_MUTED),
+                    .color(ink(ui, TEXT_MUTED)),
                 );
             });
         });
         ui.add_space(6.0);
         for (key, n) in &alert.open {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(i18n::t("已打开")).small().color(RED));
+                ui.label(RichText::new(i18n::t("已打开")).small().color(ink(ui, RED)));
                 ui.label(RichText::new(key).small().strong());
                 ui.label(
                     RichText::new(format!("{}{}", i18n::t("连败"), n))
                         .small()
-                        .color(RED),
+                        .color(ink(ui, RED)),
                 );
             });
         }
         for (key, n) in &alert.half_open {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(i18n::t("半开探测中")).small().color(AMBER));
+                ui.label(RichText::new(i18n::t("半开探测中")).small().color(ink(ui, AMBER)));
                 ui.label(RichText::new(key).small().strong());
                 ui.label(
                     RichText::new(format!("{}{}", i18n::t("连败"), n))
                         .small()
-                        .color(AMBER),
+                        .color(ink(ui, AMBER)),
                 );
             });
         }

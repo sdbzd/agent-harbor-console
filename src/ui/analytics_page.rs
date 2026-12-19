@@ -4,7 +4,11 @@
 use crate::kernel::i18n;
 use crate::gateway::{AnalyticsView, ModelUsageDay, Snapshot, TaskView, UsageView};
 use crate::theme::*;
-use crate::widgets::*;
+use crate::widgets::{ago, data_table, fmt_latency, fmt_num, fmt_uptime, short};
+use super::trace_page::observation_skin::{
+    self as skin, badge, bar_chart, card, divider, fetch_freshness, hbar, kv,
+    muted, page_header, primary_button, section_title, segmented, stat_grid,
+};
 use egui::{Align, Frame, Label, Layout, Margin, RichText, Ui, Vec2};
 use egui_extras::Column;
 
@@ -47,7 +51,7 @@ pub fn show(
                         refresh = true;
                     }
                     if loading {
-                        ui.label(RichText::new(i18n::t("加载中…")).small().color(TEXT_MUTED));
+                        ui.label(RichText::new(i18n::t("加载中…")).small().color(skin::color(ui, TEXT_MUTED)));
                     }
                 },
             );
@@ -59,7 +63,7 @@ pub fn show(
                     muted(ui, &i18n::tf("上次成功读取：{} 秒前", &[&t.elapsed().as_secs()]));
                 }
                 if let Some(e) = usage_err {
-                    ui.colored_label(AMBER, i18n::tf("用量读取失败：{}", &[&e]));
+                    ui.colored_label(skin::color(ui, AMBER), i18n::tf("用量读取失败：{}", &[&e]));
                 }
             }
             egui::ScrollArea::vertical()
@@ -92,6 +96,8 @@ fn tab_usage(
     // 重启归零）配「累计 token」（`model_usage` 的**全生命周期**，365 天），
     // 于是「累计请求 29 次」和「累计 token 349,000」并排出现 —— 用户一眼就该看出不可能。
     // 现在四张全部取 `model_usage` 全生命周期（`life`），口径一致。
+    // The exact calendar-day endpoint does not contain lifetime counters.
+    let usage = usage.filter(|view| view.range != crate::gateway::DashboardRange::Day);
     let life = usage.map(|u| &u.life);
     let total = life.map(|l| l.requests).unwrap_or(0);
     let total_display = life.map(|l| fmt_num(l.requests)).unwrap_or_else(|| "—".to_string());
@@ -134,7 +140,7 @@ fn tab_usage(
 
     card(ui, |ui| {
         ui.set_width(ui.available_width());
-        section_title(ui, i18n::t("每日明细"), i18n::t("请求 / 成功 / 错误 / token"));
+        section_title(ui, i18n::t("每日明细"), i18n::t("网关本地日期 · 请求 / 成功 / 错误 / Token"));
         ui.add_space(8.0);
         let days = history.week.value.as_deref().unwrap_or(&[]);
         if days.is_empty() {
@@ -147,7 +153,7 @@ fn tab_usage(
             .header(30.0, |mut h| {
                 for t in [i18n::t("日期"), i18n::t("请求"), i18n::t("成功"), i18n::t("错误"), "token"] {
                     h.col(|ui| {
-                        ui.label(RichText::new(t).size(12.0).strong().color(TEXT));
+                        ui.label(RichText::new(t).size(12.0).strong().color(skin::color(ui, TEXT)));
                     });
                 }
             })
@@ -163,7 +169,7 @@ fn tab_usage(
                         ui.label(
                             RichText::new(fmt_num(d.errors))
                                 .size(11.5)
-                                .color(if d.errors > 0 { RED } else { TEXT_MUTED }),
+                                .color(skin::color(ui, if d.errors > 0 { RED } else { TEXT_MUTED })),
                         );
                     });
                     row.col(|ui| muted(ui, &fmt_num(d.tokens())));
@@ -258,26 +264,46 @@ fn daily_model_usage(
             })
         }).collect::<Vec<_>>();
         let series = week.dates.iter().rev().map(|date| {
-            let tokens = filtered.iter().filter(|row| &row.date == date)
-                .fold(0u64, |n, row| n.saturating_add(row.tokens()));
-            (date, tokens)
+            let counts = filtered.iter().filter(|row| &row.date == date)
+                .fold((0u64, 0u64, 0u64), |(requests, input, output), row| (
+                    requests.saturating_add(row.total_requests),
+                    input.saturating_add(row.total_prompt_tokens),
+                    output.saturating_add(row.total_completion_tokens),
+                ));
+            (date, counts)
         }).collect::<Vec<_>>();
-        let max = series.iter().map(|(_, n)| *n).max().unwrap_or(0).max(1);
         ui.add_space(6.0);
-        for (date, tokens) in series {
-            let label = if date == today { format!("{} {date}", i18n::t("今天")) } else { date.clone() };
-            let selected = aui.model_usage_date.as_ref().unwrap_or(today) == date;
-            ui.horizontal(|ui| {
-                if ui.add_sized([124.0, 24.0], egui::Button::selectable(selected, label)).clicked() {
-                    aui.model_usage_date = (date != today).then(|| date.clone());
+        if ui.available_width() >= 530.0 {
+            let w = ui.available_width();
+            data_table(ui, "model-usage-calendar", &[
+                Column::initial(w * 0.24), Column::initial(w * 0.15),
+                Column::initial(w * 0.17), Column::initial(w * 0.17), Column::remainder(),
+            ], 218.0)
+            .header(26.0, |mut head| {
+                head.col(|ui| { ui.strong(i18n::t("日期")); });
+                for title in ["请求数", "输入 Token", "输出 Token", "总 Token"] {
+                    head.col(|ui| usage_number(ui, i18n::t(title).into(), false));
                 }
-                let available = ui.available_width();
-                let display = format!("{} Token", fmt_num(tokens));
-                ui.add(egui::ProgressBar::new((tokens as f64 / max as f64) as f32)
-                    .desired_width((available - 125.0).max(25.0))
-                    .fill(BLUE));
-                ui.label(RichText::new(display).strong());
+            })
+            .body(|body| {
+                body.rows(26.0, series.len(), |mut line| {
+                    let (date, (requests, input, output)) = series[line.index()];
+                    line.col(|ui| select_usage_date(ui, aui, date, today));
+                    line.col(|ui| usage_number(ui, fmt_num(requests), false));
+                    line.col(|ui| usage_number(ui, fmt_num(input), false));
+                    line.col(|ui| usage_number(ui, fmt_num(output), false));
+                    line.col(|ui| usage_number(ui, format!("{} Token", fmt_num(input.saturating_add(output))), true));
+                });
             });
+        } else {
+            // Keep the exact values readable without squeezing them into tiny columns.
+            for (date, (requests, input, output)) in &series {
+                ui.horizontal_wrapped(|ui| {
+                    select_usage_date(ui, aui, date, today);
+                    ui.label(RichText::new(format!("{} Token", fmt_num(input.saturating_add(*output)))).monospace().strong());
+                });
+                muted(ui, &i18n::tf("{} 次请求 · 输入 {} / 输出 {}", &[&fmt_num(*requests), &fmt_num(*input), &fmt_num(*output)]));
+            }
         }
 
         let date = aui.model_usage_date.as_ref().unwrap_or(today);
@@ -292,31 +318,76 @@ fn daily_model_usage(
             return;
         }
         let w = ui.available_width();
-        data_table(ui, "daily-model-usage", &[
-            Column::initial(w * 0.34), Column::initial(w * 0.15),
-            Column::initial(w * 0.15), Column::initial(w * 0.16), Column::remainder(),
-        ], 240.0)
-            .header(28.0, |mut h| {
-                for title in ["模型 / 供应商", "已记录合计", "输入 / 输出", "上游实报", "本地估算"] {
-                    h.col(|ui| { ui.label(RichText::new(i18n::t(title)).strong()); });
-                }
-            })
-            .body(|body| {
-                body.rows(42.0, rows.len(), |mut line| {
-                    let row = rows[line.index()];
-                    line.col(|ui| {
-                        ui.label(RichText::new(&row.model_id).strong()).on_hover_text(&row.model_id);
-                        muted(ui, &row.provider);
-                    });
-                    line.col(|ui| { ui.label(RichText::new(fmt_num(row.tokens())).strong()); });
-                    line.col(|ui| { muted(ui, &format!("{} / {}", fmt_num(row.total_prompt_tokens), fmt_num(row.total_completion_tokens))); });
-                    let unknown = row.tokens() > row.reported().saturating_add(row.estimated());
-                    let count = |n| if n == 0 && unknown { "—".to_owned() } else { fmt_num(n) };
-                    line.col(|ui| { muted(ui, &count(row.reported())); });
-                    line.col(|ui| { muted(ui, &count(row.estimated())); });
+        if w < 720.0 {
+            for row in &rows {
+                divider(ui);
+                ui.add(Label::new(RichText::new(&row.model_id).strong()).truncate()).on_hover_text(&row.model_id);
+                muted(ui, &row.provider);
+                ui.label(RichText::new(format!("{} Token", fmt_num(row.tokens()))).monospace());
+                muted(ui, &i18n::tf("{} 次请求 · 输入 {} / 输出 {}", &[
+                    &fmt_num(row.total_requests), &fmt_num(row.total_prompt_tokens), &fmt_num(row.total_completion_tokens),
+                ]));
+                ui.horizontal_wrapped(|ui| {
+                    muted(ui, &format!("{} {}", i18n::t("上游实报"), known_usage(row, row.reported())));
+                    muted(ui, &format!("{} {}", i18n::t("本地估算"), known_usage(row, row.estimated())));
                 });
-            });
+            }
+        } else {
+            // Do not draw empty column tracks below a short model result in graphite.
+            let body_height = if skin::dark(ui) { (rows.len() as f32 * 42.0 + 12.0).min(240.0) } else { 240.0 };
+            data_table(ui, "daily-model-usage", &[
+                Column::initial(w * 0.28), Column::initial(w * 0.10),
+                Column::initial(w * 0.11), Column::initial(w * 0.11),
+                Column::initial(w * 0.12), Column::initial(w * 0.11), Column::remainder(),
+            ], body_height)
+                .header(28.0, |mut h| {
+                    h.col(|ui| { ui.strong(i18n::t("模型 / 供应商")); });
+                    for title in ["请求数", "输入 Token", "输出 Token", "已记录合计", "上游实报", "本地估算"] {
+                        h.col(|ui| usage_number(ui, i18n::t(title).into(), false));
+                    }
+                })
+                .body(|body| {
+                    body.rows(42.0, rows.len(), |mut line| {
+                        let row = rows[line.index()];
+                        line.col(|ui| {
+                            ui.add(Label::new(RichText::new(&row.model_id).strong()).truncate()).on_hover_text(&row.model_id);
+                            muted(ui, &row.provider);
+                        });
+                        line.col(|ui| usage_number(ui, fmt_num(row.total_requests), false));
+                        line.col(|ui| usage_number(ui, fmt_num(row.total_prompt_tokens), false));
+                        line.col(|ui| usage_number(ui, fmt_num(row.total_completion_tokens), false));
+                        line.col(|ui| usage_number(ui, fmt_num(row.tokens()), true));
+                        line.col(|ui| usage_number(ui, known_usage(row, row.reported()), false));
+                        line.col(|ui| usage_number(ui, known_usage(row, row.estimated()), false));
+                    });
+                });
+        }
     });
+}
+
+fn select_usage_date(ui: &mut Ui, aui: &mut AnalyticsUi, date: &str, today: &str) {
+    let label = if date == today { format!("{} {date}", i18n::t("今天")) } else { date.into() };
+    if skin::selection_label(ui, aui.model_usage_date.as_deref().unwrap_or(today) == date, label).clicked() {
+        aui.model_usage_date = (date != today).then(|| date.to_owned());
+    }
+}
+
+fn usage_number(ui: &mut Ui, text: String, emphasized: bool) {
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let value = RichText::new(&text).monospace();
+        let value = if emphasized { value.strong() } else { value };
+        ui.add(Label::new(value).truncate()).on_hover_text(text);
+    });
+}
+
+fn known_usage(row: &ModelUsageDay, n: u64) -> String {
+    // Older ledgers may report a total with no source breakdown. Do not
+    // present unknown provenance as a measured zero.
+    if n == 0 && row.tokens() > row.reported().saturating_add(row.estimated()) {
+        "—".into()
+    } else {
+        fmt_num(n)
+    }
 }
 
 // ── 任务分布 ─────────────────────────────────────────────────────────
@@ -387,7 +458,7 @@ fn tab_tasks(ui: &mut Ui, tasks: Option<&Vec<TaskView>>, aui: &mut AnalyticsUi) 
                 i18n::t("最近"),
             ] {
                 h.col(|ui| {
-                    ui.label(RichText::new(t).size(12.0).strong().color(TEXT));
+                    ui.label(RichText::new(t).size(12.0).strong().color(skin::color(ui, TEXT)));
                 });
             }
         })
@@ -415,7 +486,7 @@ fn tab_tasks(ui: &mut Ui, tasks: Option<&Vec<TaskView>>, aui: &mut AnalyticsUi) 
                     ui.label(
                         RichText::new(fmt_num(t.error_count))
                             .size(11.5)
-                            .color(if t.error_count > 0 { RED } else { TEXT_MUTED }),
+                            .color(skin::color(ui, if t.error_count > 0 { RED } else { TEXT_MUTED })),
                     );
                 });
                 row.col(|ui| muted(ui, &fmt_latency(Some(t.avg_latency_ms))));
@@ -514,7 +585,7 @@ fn tab_models(ui: &mut Ui, analytics: Option<&AnalyticsView>) {
             .header(28.0, |mut h| {
                 for t in [i18n::t("模型"), i18n::t("错误次数")] {
                     h.col(|ui| {
-                        ui.label(RichText::new(t).size(12.0).strong().color(TEXT));
+                        ui.label(RichText::new(t).size(12.0).strong().color(skin::color(ui, TEXT)));
                     });
                 }
             })
@@ -525,7 +596,7 @@ fn tab_models(ui: &mut Ui, analytics: Option<&AnalyticsView>) {
                         ui.add(Label::new(RichText::new(m.as_str()).size(12.0)).truncate());
                     });
                     row.col(|ui| {
-                        ui.label(RichText::new(fmt_num(*n)).size(11.5).color(RED));
+                        ui.label(RichText::new(fmt_num(*n)).size(11.5).color(skin::color(ui, RED)));
                     });
                 });
             });

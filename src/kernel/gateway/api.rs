@@ -27,6 +27,7 @@ pub fn fetch(base: &str) -> Snapshot {
 pub fn fetch_admin_snapshot(base: &str) -> Snapshot {
     let started = std::time::Instant::now();
     let mut snapshot = fetch_status(base);
+    snapshot.sample_started = Some(started);
     snapshot.status_ms = started.elapsed().as_millis() as u64;
     if snapshot.ok { snapshot.live = Some(true); }
     snapshot
@@ -135,8 +136,12 @@ pub fn post_json(base: &str, path: &str, body: Value) -> Result<String, String> 
 
 /// PUT JSON（编辑密钥：替换 key 值，{"key": "..."}）
 pub fn put_json(base: &str, path: &str, body: Value) -> Result<String, String> {
+    put_json_with_timeout(base, path, body, Duration::from_secs(30))
+}
+
+fn put_json_with_timeout(base: &str, path: &str, body: Value, timeout: Duration) -> Result<String, String> {
     match super::auth::request("PUT", &url_of(base, path))
-        .timeout(Duration::from_secs(30))
+        .timeout(timeout)
         .send_json(body)
     {
         Ok(resp) => resp.into_string().map_err(|e| e.to_string()).and_then(checked_action_body),
@@ -226,6 +231,62 @@ pub fn fetch_rtk(base: &str) -> Result<Option<super::RtkView>, String> {
     }))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KeyOperatorState {
+    pub(crate) disabled: bool,
+    pub(crate) disabled_by_config: Option<bool>,
+    pub(crate) in_flight: Option<u64>,
+}
+
+pub(crate) struct KeyToggleUpdate {
+    pub(crate) live_completed_at: std::time::Instant,
+    pub(crate) write: Result<GatePersistence, String>,
+    pub(crate) live: Result<KeyOperatorState, String>,
+}
+
+fn key_operator_state(v: &Value, provider: &str, fingerprint: &str) -> Result<KeyOperatorState, String> {
+    if v["provider"].as_str() != Some(provider) {
+        return Err("Unexpected provider in key state response".into());
+    }
+    let mut rows = v["keys"].as_array().ok_or("Missing key status list")?
+        .iter().filter(|k| k["fingerprint"].as_str() == Some(fingerprint));
+    let row = rows.next().ok_or("Key was not present in Gateway status")?;
+    if rows.next().is_some() { return Err("Duplicate key fingerprint in Gateway status".into()); }
+    let disabled = row["operator_disabled"].as_bool().ok_or("Missing operator-disabled status")?;
+    Ok(KeyOperatorState {
+        disabled,
+        disabled_by_config: row["disabled_by_config"].as_bool(),
+        in_flight: row["in_flight"].as_u64(),
+    })
+}
+
+/// A desired-state write and an independent authoritative read, even on rejection or timeout.
+/// No retry: the transport may have lost a response after the Gateway applied the change.
+pub(crate) fn set_key_disabled(base: &str, provider: &str, fingerprint: &str, disabled: bool) -> KeyToggleUpdate {
+    set_key_disabled_with_timeout(base, provider, fingerprint, disabled, Duration::from_secs(5))
+}
+
+fn set_key_disabled_with_timeout(base: &str, provider: &str, fingerprint: &str, disabled: bool, timeout: Duration) -> KeyToggleUpdate {
+    let path = format!("/admin/providers/{}/keys", enc_segment(provider));
+    let write = put_json_with_timeout(base, &format!("{path}/{}/disabled", enc_segment(fingerprint)),
+        serde_json::json!({"disabled": disabled}), timeout).and_then(|raw| {
+        let v: Value = serde_json::from_str(&raw).map_err(|_| "Invalid key switch response")?;
+        if v.get("error").is_some() || v["ok"].as_bool() != Some(true)
+            || v["fingerprint"].as_str() != Some(fingerprint)
+            || v["disabled"].as_bool() != Some(disabled)
+        {
+            return Err("Gateway did not acknowledge the requested key switch".into());
+        }
+        if v.get("persisted").is_some_and(|value| !value.is_boolean()) {
+            return Err("Invalid key switch persistence status".into());
+        }
+        Ok(gate_persistence(&v))
+    });
+    let live = get_json(base, &format!("{path}/status"))
+        .and_then(|value| key_operator_state(&value, provider, fingerprint));
+    KeyToggleUpdate { write, live, live_completed_at: std::time::Instant::now() }
+}
+
 /// 模型启用/停用（唯一控制点）：POST /admin/providers/{provider}/models/{model}/toggle
 pub fn toggle_model(base: &str, provider: &str, model: &str) -> Result<String, String> {
     post_url(
@@ -248,26 +309,58 @@ fn gate_enabled(v: &Value, model: &str) -> Result<bool, String> {
     Ok(models.iter().any(|v| v.as_str() == Some(model) || v.as_str() == Some("*")))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GatePersistence {
+    Saved,
+    AppliedNotSaved,
+    Unknown,
+}
+
+fn gate_persistence(v: &Value) -> GatePersistence {
+    match v.get("persisted").and_then(Value::as_bool) {
+        Some(true) => GatePersistence::Saved,
+        Some(false) => GatePersistence::AppliedNotSaved,
+        None => GatePersistence::Unknown,
+    }
+}
+
 /// The existing endpoint flips a bit, so check intent before issuing the mutation.
 /// Never automatically retry a possibly committed toggle after a transport error.
-pub fn set_model_enabled(base: &str, provider: &str, model: &str, desired: bool) -> Result<(), String> {
+pub fn set_model_enabled(base: &str, provider: &str, model: &str, desired: bool) -> Result<GatePersistence, String> {
     let path = format!("/admin/providers/{}/gates", enc_segment(provider));
     let before = gate_enabled(&get_json(base, &path)?, model)?;
+    let mut persistence = GatePersistence::Unknown;
     if before != desired {
         let raw = toggle_model(base, provider, model)?;
         let v: Value = serde_json::from_str(&raw).map_err(|_| "Toggle response could not be verified; refresh before retrying".to_string())?;
         if v.get("enabled").and_then(Value::as_bool) != Some(desired) {
             return Err("Gateway returned a different model state; refresh before retrying".into());
         }
+        persistence = gate_persistence(&v);
     }
     let after = gate_enabled(&get_json(base, &path)?, model)?;
     if after != desired { return Err("Model state read-back differs from requested state".into()); }
-    Ok(())
+    Ok(persistence)
 }
 
 #[cfg(test)]
 mod gate_confirmation_tests {
     use super::*;
+
+    #[test]
+    fn gate_persistence_distinguishes_saved_unsaved_and_legacy() {
+        assert_eq!(gate_persistence(&serde_json::json!({"persisted":true})), GatePersistence::Saved);
+        assert_eq!(gate_persistence(&serde_json::json!({"persisted":false})), GatePersistence::AppliedNotSaved);
+        assert_eq!(gate_persistence(&serde_json::json!({"enabled":false})), GatePersistence::Unknown);
+    }
+
+    #[test]
+    fn save_requires_affirmative_application_receipt() {
+        assert!(check_save_receipt(r#"{"success":true}"#).is_ok());
+        assert_eq!(check_save_receipt(r#"{"success":false,"message":"disk unavailable"}"#), Err("disk unavailable".into()));
+        assert!(check_save_receipt(r#"{"message":"ok"}"#).is_err());
+        assert!(check_save_receipt("<html>ok</html>").is_err());
+    }
     #[test]
     fn gate_readback_is_channel_specific_and_handles_wildcard() {
         assert_eq!(gate_enabled(&serde_json::json!({"models":["*"]}), "x"), Ok(true));
@@ -325,8 +418,18 @@ pub fn cb_force_open(base: &str, key: &str) -> Result<String, String> {
 }
 
 /// 保存当前配置到磁盘：POST /admin/save（无 body）
-pub fn save_state(base: &str) -> Result<String, String> {
-    post_url(base, "/admin/save")
+pub fn save_state(base: &str) -> Result<(), String> {
+    let body = post_url(base, "/admin/save")?;
+    check_save_receipt(&body)
+}
+
+fn check_save_receipt(body: &str) -> Result<(), String> {
+    let v: Value = serde_json::from_str(body).map_err(|_| "Gateway save response could not be verified".to_string())?;
+    let v = checked_json(v)?;
+    if v.get("success").and_then(Value::as_bool) != Some(true) {
+        return Err("Gateway did not confirm saving to disk".into());
+    }
+    Ok(())
 }
 
 /// 放行清单状态：GET /admin/models/allowlist
@@ -544,6 +647,10 @@ fn validate_usage_counts(v: &Value) -> Result<(), String> {
 
 /// Only the summary and model distribution; histories refresh independently.
 pub fn fetch_usage(base: &str, range: DashboardRange) -> Result<UsageView, String> {
+    if range == DashboardRange::Day {
+        let value = get_json(base, "/admin/metadata/usage/daily?days=1&by_model=true")?;
+        return parse_today_usage(&value);
+    }
     let window = range.days();
     let meta = get_json(base, &format!("/admin/metadata/usage?days={window}"))?;
     if !meta["lifetime"].is_object() || !meta["summary"].is_object() {
@@ -562,6 +669,46 @@ pub fn fetch_usage(base: &str, range: DashboardRange) -> Result<UsageView, Strin
     let mut models: Vec<ModelUsage> = model_rows.iter().map(parse_model_usage).collect();
     models.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
     Ok(UsageView { life, summary, models, range })
+}
+
+fn parse_today_usage(v: &Value) -> Result<UsageView, String> {
+    if v["date_basis"].as_str() != Some("gateway_local") || v["window_days"].as_u64() != Some(1) {
+        return Err("Gateway-local daily usage is unavailable".to_owned());
+    }
+    let response = parse_model_usage_week(v)?;
+    if response.dates.len() != 1 {
+        return Err("Gateway must return exactly one daily usage bucket".to_owned());
+    }
+    let rows = response.models.ok_or_else(|| "Gateway did not return daily model usage".to_owned())?;
+    let day = &v["days"][0];
+    validate_usage_counts(day)?;
+    for field in ["total_prompt_tokens", "total_completion_tokens", "reported_prompt_tokens",
+        "reported_completion_tokens", "estimated_prompt_tokens", "estimated_completion_tokens", "token_reported_requests"] {
+        if day[field].as_u64().is_none() { return Err(format!("Missing or invalid daily usage field: {field}")); }
+    }
+    let mut models: Vec<_> = rows.into_iter().map(|row| {
+        let (total_tokens, reported_tokens, estimated_tokens) = (row.tokens(), row.reported(), row.estimated());
+        ModelUsage { model_id: row.model_id, provider: row.provider, total_tokens,
+            reported_tokens, estimated_tokens, requests: row.total_requests, ..Default::default() }
+    }).collect();
+    models.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens)
+        .then_with(|| a.provider.cmp(&b.provider)).then_with(|| a.model_id.cmp(&b.model_id)));
+    let requests = u(&day["total_requests"]);
+    let reported_requests = u(&day["token_reported_requests"]);
+    if reported_requests > requests { return Err("Invalid reported request coverage".to_owned()); }
+    let sum = |a: &str, b: &str| u(&day[a]).saturating_add(u(&day[b]));
+    Ok(UsageView {
+        summary: UsageSummary {
+            requests, success: u(&day["total_success"]), errors: u(&day["total_errors"]),
+            total_tokens: sum("total_prompt_tokens", "total_completion_tokens"),
+            reported_tokens: sum("reported_prompt_tokens", "reported_completion_tokens"),
+            estimated_tokens: sum("estimated_prompt_tokens", "estimated_completion_tokens"),
+            reported_requests,
+            coverage: (requests != 0).then(|| reported_requests as f64 / requests as f64),
+            window_days: 1, ..Default::default()
+        },
+        models, range: DashboardRange::Day, ..Default::default()
+    })
 }
 
 fn fetch_usage_days(base: &str, days: u32) -> Result<Vec<DayView>, String> {
@@ -639,6 +786,23 @@ mod daily_model_usage_tests {
             "reported_completion_tokens": 8, "estimated_prompt_tokens": 5,
             "estimated_completion_tokens": 2,
         })
+    }
+
+    #[test]
+    fn today_requires_one_exact_gateway_local_bucket_and_keeps_model_totals() {
+        let mut day = bucket("a", "2026-12-16", 50);
+        day["total_success"] = json!(3);
+        day["total_errors"] = json!(1);
+        let mut payload = json!({"date_basis":"gateway_local","window_days":1,
+            "days":[day], "models":[bucket("a", "2026-12-16", 50)]});
+        let usage = parse_today_usage(&payload).unwrap();
+        assert_eq!(usage.range, DashboardRange::Day);
+        assert_eq!((usage.summary.requests, usage.summary.success, usage.summary.errors, usage.summary.total_tokens), (4, 3, 1, 60));
+        assert_eq!(usage.models[0].total_tokens, 60);
+        assert_eq!(usage.summary.coverage, Some(0.5));
+        payload["days"].as_array_mut().unwrap().push(json!({"date":"2026-12-15"}));
+        assert!(parse_today_usage(&payload).is_err());
+        assert!(parse_today_usage(&json!({"days":[],"models":[]})).is_err());
     }
 
     #[test]
@@ -1335,38 +1499,97 @@ mod connection_http_tests {
     // A bounded, private loopback fixture. No real Gateway, keys, files or
     // external network; ephemeral ports allow concurrent CI tests.
     fn serve_once(status: &str, body: &str, delay: Duration) -> (String, thread::JoinHandle<()>) {
+        serve_sequence(vec![(None, status, body, delay)])
+    }
+
+    fn serve_sequence(cases: Vec<(Option<&str>, &str, &str, Duration)>) -> (String, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
-        let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        let cases: Vec<_> = cases.into_iter().map(|(expected, status, body, delay)| {
+            let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            (expected.map(str::to_owned), response, delay)
+        }).collect();
         let worker = thread::spawn(move || {
-            let until = Instant::now() + Duration::from_secs(3);
-            let mut socket = loop {
-                match listener.accept() {
-                    Ok((socket, _)) => break socket,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until => {
-                        thread::sleep(Duration::from_millis(5));
+            for (expected, response, delay) in cases {
+                let until = Instant::now() + Duration::from_secs(3);
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(e) => panic!("loopback fixture accept: {e}"),
                     }
-                    Err(e) => panic!("loopback fixture accept: {e}"),
+                };
+                // On Winsock, accept can inherit the listener's nonblocking mode.
+                // Use a blocking stream with the existing bounded read/write timeouts.
+                socket.set_nonblocking(false).unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                socket.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0; 1024];
+                while !request.windows(4).any(|s| s == b"\r\n\r\n") && request.len() < 16384 {
+                    let n = socket.read(&mut buf).unwrap();
+                    if n == 0 { break; }
+                    request.extend_from_slice(&buf[..n]);
                 }
-            };
-            // On Winsock, accept can inherit the listener's nonblocking mode.
-            // Use a blocking stream with the existing bounded read/write timeouts.
-            socket.set_nonblocking(false).unwrap();
-            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            socket.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
-            let mut request = Vec::new();
-            let mut buf = [0; 1024];
-            while !request.windows(4).any(|s| s == b"\r\n\r\n") && request.len() < 16384 {
-                let n = socket.read(&mut buf).unwrap();
-                if n == 0 { break; }
-                request.extend_from_slice(&buf[..n]);
+                if let Some(expected) = expected {
+                    let actual = request.split(|b| *b == b'\r').next().unwrap();
+                    assert_eq!(actual, expected.as_bytes());
+                }
+                thread::sleep(delay);
+                // A timed-out client is expected to close before the delayed response.
+                let _ = socket.write_all(response.as_bytes());
             }
-            thread::sleep(delay);
-            // A timed-out client is expected to close before the delayed response.
-            let _ = socket.write_all(response.as_bytes());
         });
         (base, worker)
+    }
+
+
+    #[test]
+    fn model_gate_durability_is_confirmed_over_http_without_replaying_toggle() {
+        let get = Some("GET /admin/providers/demo/gates HTTP/1.1");
+        let toggle = Some("POST /admin/providers/demo/models/m/toggle HTTP/1.1");
+        let ok = "200 OK";
+        let no_delay = Duration::ZERO;
+        let enabled = r#"{"models":["m"]}"#;
+        let disabled = r#"{"models":[]}"#;
+        for (reply, expected) in [
+            (r#"{"success":true,"enabled":false,"persisted":true}"#, GatePersistence::Saved),
+            (r#"{"success":true,"enabled":false,"persisted":false}"#, GatePersistence::AppliedNotSaved),
+            (r#"{"success":true,"enabled":false}"#, GatePersistence::Unknown),
+        ] {
+            let (base, worker) = serve_sequence(vec![
+                (get, ok, enabled, no_delay), (toggle, ok, reply, no_delay), (get, ok, disabled, no_delay),
+            ]);
+            assert_eq!(set_model_enabled(&base, "demo", "m", false), Ok(expected));
+            worker.join().unwrap();
+        }
+        let (base, worker) = serve_sequence(vec![(get, ok, disabled, no_delay), (get, ok, disabled, no_delay)]);
+        assert_eq!(set_model_enabled(&base, "demo", "m", false), Ok(GatePersistence::Unknown));
+        worker.join().unwrap();
+        let (base, worker) = serve_sequence(vec![
+            (get, ok, enabled, no_delay),
+            (toggle, ok, r#"{"success":false,"message":"write rejected"}"#, no_delay),
+        ]);
+        assert_eq!(set_model_enabled(&base, "demo", "m", false), Err("write rejected".into()));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn manual_save_uses_application_receipt_over_http() {
+        for (body, expected) in [
+            (r#"{"success":true}"#, Ok(())),
+            (r#"{"success":false,"message":"disk unavailable"}"#, Err("disk unavailable".to_owned())),
+            (r#"{"message":"ok"}"#, Err("Gateway did not confirm saving to disk".to_owned())),
+        ] {
+            let (base, worker) = serve_sequence(vec![
+                (Some("POST /admin/save HTTP/1.1"), "200 OK", body, Duration::ZERO),
+            ]);
+            assert_eq!(save_state(&base), expected);
+            worker.join().unwrap();
+        }
     }
 
     #[test]
@@ -1441,4 +1664,125 @@ pub fn fetch_live_flow(base: &str) -> Result<crate::ui::live_flow_page::Snapshot
     let url = url_of(base, "/admin/live-flow");
     let response = super::auth::request("GET", &url).timeout(Duration::from_secs(3)).call().map_err(|e| e.to_string())?;
     response.into_json().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod key_switch_http_tests {
+    use super::*;
+    use std::{io::{BufRead, BufReader, Read, Write}, net::TcpListener, time::Instant};
+
+    const PUT: &str = "PUT /admin/providers/mock%2Fprovider/keys/test-fingerprint/disabled HTTP/1.1";
+    const GET: &str = "GET /admin/providers/mock%2Fprovider/keys/status HTTP/1.1";
+    const GREEN: &str = r#"{"provider":"mock/provider","keys":[{"fingerprint":"other","operator_disabled":true},{"fingerprint":"test-fingerprint","operator_disabled":false,"in_flight":0}]}"#;
+    const DRAIN: &str = r#"{"provider":"mock/provider","keys":[{"fingerprint":"test-fingerprint","operator_disabled":true,"disabled_by_config":false,"in_flight":1}]}"#;
+
+    fn turn(disabled: bool, write_status: &str, write_body: &str, live: &str) -> KeyToggleUpdate {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let terminal = [(PUT, write_status.to_string(), write_body.to_string()), (GET, "200 OK".into(), live.to_string())];
+        let server = std::thread::spawn(move || {
+            for (expected, status, body) in terminal {
+                let until = Instant::now() + Duration::from_secs(3);
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((sock, _)) => break sock,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until =>
+                            std::thread::sleep(Duration::from_millis(5)),
+                        Err(e) => panic!("key-switch stub: {e}"),
+                    }
+                };
+                // A Windows accepted socket can inherit the listener's nonblocking mode.
+                socket.set_nonblocking(false).unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim(), expected);
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" { break; }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") { length = v.trim().parse().unwrap(); }
+                    }
+                }
+                let mut data = vec![0; length];
+                if length > 0 { reader.read_exact(&mut data).unwrap(); }
+                if expected == PUT {
+                    let body: Value = serde_json::from_slice(&data).unwrap();
+                    assert_eq!(body, serde_json::json!({"disabled":disabled}));
+                } else {
+                    assert!(data.is_empty());
+                }
+                if status == "simulate-timeout" {
+                    std::thread::sleep(Duration::from_millis(400));
+                    continue;
+                }
+                assert!(!body.is_empty());
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+            assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        });
+        let timeout = if write_status == "simulate-timeout" { Duration::from_millis(200) } else { Duration::from_secs(5) };
+        let result = set_key_disabled_with_timeout(&base, "mock/provider", "test-fingerprint", disabled, timeout);
+        server.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn disable_write_round_trips_then_confirms_runtime_drain() {
+        let result = turn(true, "200 OK", r#"{"ok":true,"disabled":true,"fingerprint":"test-fingerprint","persisted":true}"#, DRAIN);
+        assert_eq!(result.write, Ok(GatePersistence::Saved));
+        assert_eq!(result.live, Ok(KeyOperatorState { disabled:true, disabled_by_config:Some(false), in_flight:Some(1) }));
+    }
+
+    #[test]
+    fn persistence_warning_keeps_confirmed_runtime_state() {
+        let result = turn(true, "200 OK", r#"{"ok":true,"disabled":true,"fingerprint":"test-fingerprint","persisted":false}"#, DRAIN);
+        assert_eq!(result.write, Ok(GatePersistence::AppliedNotSaved));
+        assert_eq!(result.live.unwrap().in_flight, Some(1));
+    }
+
+    #[test]
+    fn rejections_still_read_real_state_without_resending_put() {
+        for (status, body) in [("503 Service Unavailable", r#"{"error":"busy"}"#),
+            ("200 OK", r#"{"error":"write refused"}"#),
+            ("200 OK", r#"{"ok":true,"disabled":true,"fingerprint":"wrong"}"#)] {
+            let result = turn(true, status, body, GREEN);
+            assert!(result.write.is_err());
+            assert!(!result.live.unwrap().disabled);
+        }
+        let result = turn(false, "200 OK", r#"{"error":"disabled by file"}"#,
+            r#"{"provider":"mock/provider","keys":[{"fingerprint":"test-fingerprint","operator_disabled":true,"disabled_by_config":true}]}"#);
+        assert!(result.write.is_err());
+        assert_eq!(result.live.unwrap().disabled_by_config, Some(true));
+    }
+
+    #[test]
+    fn timed_out_write_is_not_replayed_and_readback_confirms_only_runtime() {
+        let result = turn(true, "simulate-timeout", "", DRAIN);
+        assert!(result.write.is_err());
+        assert_eq!(result.live.unwrap().in_flight, Some(1));
+    }
+
+    #[test]
+    fn rejects_empty_cross_provider_and_duplicate_status() {
+        for body in [
+            r#"{"provider":"mock/provider","keys":[]}"#,
+            r#"{"provider":"other","keys":[{"fingerprint":"test-fingerprint","operator_disabled":false}]}"#,
+            r#"{"provider":"mock/provider","keys":[{"fingerprint":"test-fingerprint","operator_disabled":false},{"fingerprint":"test-fingerprint","operator_disabled":true}]}"#,
+        ] {
+            assert!(key_operator_state(&serde_json::from_str(body).unwrap(), "mock/provider", "test-fingerprint").is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_acknowledgement_has_no_fabricated_lease_or_persistence() {
+        let result = turn(false, "200 OK", r#"{"ok":true,"disabled":false,"fingerprint":"test-fingerprint"}"#,
+            r#"{"provider":"mock/provider","keys":[{"fingerprint":"test-fingerprint","operator_disabled":false}]}"#);
+        assert_eq!(result.write, Ok(GatePersistence::Unknown));
+        assert_eq!(result.live, Ok(KeyOperatorState { disabled:false, disabled_by_config:None, in_flight:None }));
+    }
 }

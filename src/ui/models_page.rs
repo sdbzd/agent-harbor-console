@@ -1,4 +1,4 @@
-//! 模型页：/admin/models/available 全量 + 评分策略摘要 + 评分列 + 表头排序 + 提供方下拉
+//! 模型概览按网关目录中的精确模型 ID 归组；渠道明细保留现有逐部署放行和诊断。
 //!
 //! 数据源：
 //! - `/admin/models/available` —— 模型清单（真实数据）
@@ -9,6 +9,7 @@
 
 use crate::kernel::i18n;
 use crate::gateway::{ModelView, StrategyEntryView, StrategyView};
+use crate::keys_page::{control_card, control_heading, ctl_text, graphite_page};
 use crate::strategy_page::strategy_label;
 use crate::theme::*;
 use crate::widgets::*;
@@ -64,6 +65,8 @@ pub struct ModelsUi {
     pub sort_asc: bool,
     /// 详情弹窗：模型 + 该行的评分（评分可能缺）
     pub detail: Option<(ModelView, Option<StrategyEntryView>)>,
+    deployments_view: bool,
+    inspected_id: Option<String>,
 }
 
 impl ModelsUi {
@@ -206,8 +209,229 @@ fn score_color(s: f64) -> Color32 {
     }
 }
 
-/// 返回动作：Refresh 表示重新拉取；Toggle 表示启用/停用
+/// A catalog group is not a routing alias, and has no global enable switch.
+/// Keep the existing per-provider editor reachable from this read-only summary.
+#[allow(clippy::too_many_arguments)]
 pub fn show(
+    ui: &mut Ui,
+    models: &[ModelView],
+    enabled: Option<&[String]>,
+    exclude: &[String],
+    strategy: Option<&StrategyView>,
+    loading: bool,
+    toggle_busy: bool,
+    err: Option<&str>,
+    cfg_dir: &str,
+    mui: &mut ModelsUi,
+) -> ModelsAction {
+    if mui.deployments_view {
+        if ui.button(ctl_text("← 模型概览", "← Model overview")).clicked() {
+            mui.deployments_view = false;
+            mui.detail = None;
+        } else {
+            return show_deployments(ui, models, enabled, exclude, strategy, loading, toggle_busy, err, cfg_dir, mui);
+        }
+    }
+    graphite_page(ui, |ui| show_catalog(ui, models, loading, err, mui))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CatalogHealth {
+    Ready,
+    NotReady,
+    Unknown,
+}
+
+fn catalog_health(row: &ModelView) -> CatalogHealth {
+    if !row.enabled || matches!(row.provider_status.as_str(),
+        "disabled" | "cooldown" | "exhausted" | "unavailable" | "unhealthy") {
+        return CatalogHealth::NotReady;
+    }
+    match row.overall_status.as_str() {
+        "available" | "partial" if row.available_keys > 0 => CatalogHealth::Ready,
+        "disabled" | "unavailable" | "cooldown" => CatalogHealth::NotReady,
+        _ => CatalogHealth::Unknown,
+    }
+}
+
+type ModelCatalog<'a> =
+    std::collections::BTreeMap<&'a str, std::collections::BTreeMap<&'a str, CatalogHealth>>;
+
+fn model_catalog<'a>(models: &'a [ModelView], query: &str, stale: bool) -> ModelCatalog<'a> {
+    let mut groups = ModelCatalog::new();
+    for m in models {
+        if m.model.is_empty() || m.provider.is_empty() || (!query.is_empty()
+            && !m.model.to_lowercase().contains(query) && !m.provider.to_lowercase().contains(query)) {
+            continue;
+        }
+        let health = if stale { CatalogHealth::Unknown } else { catalog_health(m) };
+        groups.entry(m.model.as_str()).or_default().entry(m.provider.as_str())
+            .and_modify(|known| { if *known != health { *known = CatalogHealth::Unknown; } })
+            .or_insert(health);
+    }
+    groups
+}
+
+fn catalog_summary(providers: &std::collections::BTreeMap<&str, CatalogHealth>) -> (usize, usize) {
+    let available = providers.values().filter(|&&s| s == CatalogHealth::Ready).count();
+    let unknown = providers.values().filter(|&&s| s == CatalogHealth::Unknown).count();
+    (available, unknown)
+}
+
+fn catalog_status_text(status: CatalogHealth) -> &'static str {
+    match status {
+        CatalogHealth::Ready => ctl_text("目录可用", "Catalog available"),
+        CatalogHealth::NotReady => ctl_text("目录不可用", "Catalog unavailable"),
+        CatalogHealth::Unknown => i18n::t("未知"),
+    }
+}
+
+fn show_catalog(ui: &mut Ui, models: &[ModelView], loading: bool, err: Option<&str>, mui: &mut ModelsUi) -> ModelsAction {
+    let palette = crate::theme::graphite::palette(ui.ctx());
+    let mut action = ModelsAction::None;
+    page_v(ui, egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible, |ui| {
+        control_heading(ui, ctl_text("模型管理", "Model management"), "", |ui| {
+            if ui.add_enabled(!loading, egui::Button::new(i18n::t("刷新"))).clicked() { action = ModelsAction::Refresh; }
+            if ui.button(ctl_text("渠道明细与放行", "Deployments & allowlist")).clicked() { mui.deployments_view = true; }
+            if loading { ui.spinner(); }
+        });
+        if let Some(e) = err {
+            ui.colored_label(palette.amber, ctl_text("数据未刷新，目录可用性未知", "Refresh failed; current catalog availability is unknown."))
+                .on_hover_text(e);
+        }
+        control_card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_sized([ui.available_width().min(260.0), 29.0],
+                    egui::TextEdit::singleline(&mut mui.search).hint_text(i18n::t("筛选模型名或提供方…")));
+                ui.label(RichText::new(ctl_text("按精确模型 ID 归组，不代表路由顺序", "Exact model ID groups, not dispatch order."))
+                    .small().color(palette.text_muted));
+            });
+        });
+        ui.add_space(8.0);
+        let groups = model_catalog(models, &mui.search.trim().to_lowercase(), err.is_some());
+        if groups.is_empty() {
+            let label = if loading { i18n::t("加载中…") }
+                else if err.is_some() { ctl_text("没有可核实的模型目录", "No verified model catalog.") }
+                else { i18n::t("没有匹配的模型") };
+            ui.label(RichText::new(label).color(palette.text_muted));
+            return;
+        }
+        let rows = groups.iter().collect::<Vec<_>>();
+        let wide = ui.available_width() >= 580.0;
+        let cols = if wide {
+            vec![Column::remainder(), Column::initial(108.0), Column::initial(180.0)]
+        } else {
+            vec![Column::remainder(), Column::initial(110.0)]
+        };
+        let table_height = if mui.inspected_id.is_some() { 390.0 } else { 540.0 };
+        control_card(ui, |ui| {
+            let max_h = ui.available_height().clamp(140.0, table_height);
+            let table = crate::widgets::data_table(ui, "model_catalog_groups", &cols, max_h).sense(Sense::click());
+            let table = table.header(28.0, |mut header| {
+                header.col(|ui| { ui.label(RichText::new(ctl_text("模型 ID", "Model ID")).small().color(palette.text_muted)); });
+                if wide {
+                    header.col(|ui| { ui.label(RichText::new(ctl_text("目录渠道", "Catalog providers")).small().color(palette.text_muted)); });
+                }
+                header.col(|ui| { ui.label(RichText::new(ctl_text("目录可用", "Catalog available")).small().color(palette.text_muted)); });
+            });
+            table.body(|body| {
+                body.rows(33.0, rows.len(), |mut row| {
+                    let (id, providers) = rows[row.index()];
+                    let selected = mui.inspected_id.as_deref() == Some(*id);
+                    let (ready, unknown) = catalog_summary(providers);
+                    row.col(|ui| {
+                        ui.add(Label::new(RichText::new(*id).monospace()
+                            .color(if selected { palette.primary } else { palette.text })).truncate()).on_hover_text(*id);
+                    });
+                    if wide {
+                        row.col(|ui| { ui.label(RichText::new(providers.len().to_string()).monospace().color(palette.text)); });
+                    }
+                    row.col(|ui| {
+                        let value = if unknown == providers.len() { "—".into() } else { format!("{ready}/{}", providers.len()) };
+                        let help = if unknown > 0 {
+                            if i18n::is_zh() { format!("{unknown} 个渠道未知") } else { format!("{unknown} unknown providers") }
+                        } else {
+                            ctl_text("表示目录状态，不保证实际派发", "Catalog status does not guarantee dispatch.").into()
+                        };
+                        ui.label(RichText::new(value).monospace().color(if ready > 0 { palette.green } else { palette.text_muted }))
+                            .on_hover_text(help);
+                    });
+                    if row.response().clicked() {
+                        mui.inspected_id = if selected { None } else { Some((*id).to_string()) };
+                    }
+                });
+            });
+        });
+        if let Some(id) = mui.inspected_id.clone() {
+            if let Some(routes) = groups.get(id.as_str()) {
+                ui.add_space(8.0);
+                control_card(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(&id).monospace().strong().color(palette.text));
+                        if ui.button(ctl_text("管理这些渠道", "Manage matching deployments")).clicked() {
+                            mui.search = id.clone();
+                            mui.provider = None;
+                            mui.filter = 0;
+                            mui.deployments_view = true;
+                        }
+                    });
+                    ui.label(RichText::new(ctl_text("回退顺序看策略，实际命中看请求轨迹", "See Strategy for fallback order and Trace for actual dispatches."))
+                        .small().color(palette.text_muted));
+                    egui::ScrollArea::vertical().id_salt("catalog-providers").max_height(118.0).show(ui, |ui| {
+                        for (&p, &status) in routes {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(p);
+                                let color = if status == CatalogHealth::Ready { palette.green } else { palette.text_muted };
+                                ui.label(RichText::new(catalog_status_text(status)).small().color(color));
+                            });
+                        }
+                    });
+                });
+            }
+        }
+    });
+    action
+}
+
+#[cfg(test)]
+mod model_catalog_tests {
+    use super::*;
+
+    #[test]
+    fn keeps_exact_ids_and_separates_cooldown_from_a_ready_catalog_provider() {
+        let id = "vendor/model:free";
+        let records = [
+            ModelView { model: id.into(), provider: "a".into(), enabled: true,
+                overall_status: "available".into(), available_keys: 1, ..Default::default() },
+            ModelView { model: id.into(), provider: "b".into(), enabled: true,
+                overall_status: "available".into(), provider_status: "cooldown".into(),
+                available_keys: 1, ..Default::default() },
+            ModelView { model: "vendor/model".into(), provider: "a".into(), enabled: true,
+                overall_status: "available".into(), ..Default::default() },
+        ];
+        let groups = model_catalog(&records, "", false);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(catalog_summary(&groups[id]), (1, 0));
+        assert_eq!(groups[id]["b"], CatalogHealth::NotReady);
+        assert_eq!(catalog_summary(&groups["vendor/model"]), (0, 1));
+        assert_eq!(catalog_summary(&model_catalog(&records, "", true)[id]), (0, 2));
+    }
+
+    #[test]
+    fn duplicate_conflicting_provider_rows_stay_unknown_without_double_counting() {
+        let known = ModelView { model: "m".into(), provider: "p".into(), enabled: true,
+            overall_status: "available".into(), available_keys: 1, ..Default::default() };
+        let other = ModelView { overall_status: "unavailable".into(), ..known.clone() };
+        let records = [known, other];
+        let groups = model_catalog(&records, "m", false);
+        assert_eq!(groups["m"].len(), 1);
+        assert_eq!(catalog_summary(&groups["m"]), (0, 1));
+    }
+}
+
+/// Existing per-provider deployment editor; action signatures are unchanged.
+#[allow(clippy::too_many_arguments)]
+fn show_deployments(
     ui: &mut Ui,
     models: &[ModelView],
     enabled: Option<&[String]>,

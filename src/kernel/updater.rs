@@ -85,15 +85,34 @@ impl Channel {
     pub fn accepts(self, release: &Release) -> bool { self.key(release).is_some() }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoCoreTarget {
+    pub dir: PathBuf,
+    pub port: u16,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AutoCoreAttempt {
+    pub target: AutoCoreTarget,
+    pub tag: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub automatic: bool,
     pub experimental: bool,
     pub channel: Option<Channel>,
+    /// Deliberate opt-in scoped to one local Test deployment. Never inferred
+    /// from the legacy general-purpose automatic flag.
+    pub auto_core_test: Option<AutoCoreTarget>,
+    pub last_auto_core_attempt: Option<AutoCoreAttempt>,
 }
 impl Default for Preferences {
-    fn default() -> Self { Self { automatic: false, experimental: false, channel: None } }
+    fn default() -> Self {
+        Self { automatic: false, experimental: false, channel: None,
+            auto_core_test: None, last_auto_core_attempt: None }
+    }
 }
 impl Preferences {
     pub fn selected_channel(&self) -> Channel {
@@ -149,7 +168,7 @@ pub fn select_newer(component: Component, releases: &[Release], channel: Channel
 }
 
 #[cfg(windows)]
-fn windows_powershell(script: &str) -> Result<Command, String> {
+pub(super) fn windows_powershell(script: &str) -> Result<Command, String> {
     use std::os::windows::process::CommandExt;
     let root = std::env::var_os("SystemRoot").filter(|v| !v.is_empty())
         .ok_or("Windows SystemRoot unavailable")?;
@@ -193,6 +212,35 @@ pub fn current_for_channel(component: Component, channel: Channel, core_version:
         Component::Core => core_version,
     };
     version.filter(|v| version_key(v).is_some_and(|(lane, _)| lane == channel))
+}
+
+/// Direct replacement, unlike downloads, requires a fresh same-channel version
+/// to avoid an implicit downgrade when the selected release channel changes.
+pub fn core_install_eligible(candidate: &Candidate, current: Option<&str>) -> bool {
+    let Some((channel, current)) = current.and_then(version_key) else { return false; };
+    candidate.component == Component::Core &&
+        channel.key(&candidate.release).is_some_and(|key| key > current) &&
+        Component::Core.asset_matches(&candidate.asset.name) &&
+        valid_segment(&candidate.asset.name) &&
+        verified_digest(&candidate.asset).as_deref() == Some(candidate.sha256.as_str()) &&
+        (1..=256 * 1024 * 1024).contains(&candidate.asset.size) &&
+        candidate.asset.browser_download_url == format!(
+            "https://github.com/sdbzd/agent-harbor/releases/download/{}/{}",
+            candidate.release.tag_name, candidate.asset.name)
+}
+
+pub fn auto_core_test_eligible(
+    prefs: &Preferences, target: &AutoCoreTarget, candidate: &Candidate, current: Option<&str>,
+) -> bool {
+    if prefs.selected_channel() != Channel::Test || prefs.auto_core_test.as_ref() != Some(target)
+        || current.and_then(version_key).is_none_or(|(channel, _)| channel != Channel::Test) ||
+        !core_install_eligible(candidate, current)
+    { return false; }
+    let key = Channel::Test.key(&candidate.release).unwrap();
+    prefs.last_auto_core_attempt.as_ref()
+        .filter(|a| &a.target == target)
+        .and_then(|a| version_key(&a.tag))
+        .is_none_or(|(lane, last)| lane != Channel::Test || key > last)
 }
 
 pub fn discover(component: Component) -> Result<Vec<Release>, String> {
@@ -527,6 +575,37 @@ mod core_discovery_tests {
             }],
             body: None,
         }
+    }
+
+    #[test]
+    fn direct_core_install_needs_a_newer_same_channel_identity_and_digest() {
+        let candidate = select_newer(Component::Core, &[release("v2.0.0-test.11")], Channel::Test, None).unwrap();
+        assert!(core_install_eligible(&candidate, Some("2.0.0-test.10")));
+        assert!(!core_install_eligible(&candidate, None));
+        assert!(!core_install_eligible(&candidate, Some("2.0.0-test.11")));
+        assert!(!core_install_eligible(&candidate, Some("2.0.0-test.12")));
+        assert!(!core_install_eligible(&candidate, Some("1.9.9-preview.8")));
+        let mut altered = candidate;
+        altered.sha256 = "0".repeat(64);
+        assert!(!core_install_eligible(&altered, Some("2.0.0-test.10")));
+    }
+
+    #[test]
+    fn automatic_test_install_requires_explicit_bound_consent_and_remembers_attempts() {
+        let mut prefs: Preferences = serde_json::from_str(r#"{"automatic":true,"channel":"test"}"#).unwrap();
+        let target = AutoCoreTarget { dir: PathBuf::from("fixture"), port: 4321 };
+        let other = AutoCoreTarget { dir: PathBuf::from("other"), port: 4321 };
+        let candidate = select_newer(Component::Core, &[release("v2.0.0-test.11")], Channel::Test, None).unwrap();
+        let newer = select_newer(Component::Core, &[release("v2.0.0-test.12")], Channel::Test, None).unwrap();
+        assert!(!auto_core_test_eligible(&prefs, &target, &candidate, Some("2.0.0-test.10")));
+        prefs.auto_core_test = Some(target.clone());
+        assert!(auto_core_test_eligible(&prefs, &target, &candidate, Some("2.0.0-test.10")));
+        assert!(!auto_core_test_eligible(&prefs, &other, &candidate, Some("2.0.0-test.10")));
+        assert!(!auto_core_test_eligible(&prefs, &target, &candidate, Some("2.0.0-preview.1")));
+        prefs.last_auto_core_attempt = Some(AutoCoreAttempt { target: target.clone(), tag: candidate.release.tag_name.clone() });
+        let restored = serde_json::from_str::<Preferences>(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert!(!auto_core_test_eligible(&restored, &target, &candidate, Some("2.0.0-test.10")));
+        assert!(auto_core_test_eligible(&restored, &target, &newer, Some("2.0.0-test.10")));
     }
 
     #[test]

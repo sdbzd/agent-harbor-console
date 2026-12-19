@@ -2,7 +2,13 @@
 //! TCP is a listener signal, not proof that the Gateway admin API is healthy.
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
+#[cfg(windows)]
+mod owned_core;
+#[cfg(windows)]
+use owned_core::OwnedChild as ManagedChild;
+#[cfg(not(windows))]
+type ManagedChild = std::process::Child;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -12,7 +18,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum SvcAction {
-    None, Start, Stop, Restart, Rescan, SetDir(String),
+    None, Start, Stop, Restart, Rescan, SetDir(String), InstallCore,
 }
 
 pub fn candidates(dir: &Path) -> Vec<PathBuf> {
@@ -59,7 +65,7 @@ pub fn port_of(base_url: &str, dir: &Path) -> u16 {
     host_port_of(base_url).1.unwrap_or_else(|| port_from_config(dir))
 }
 
-fn start(exe: &Path, dir: &Path, port: u16) -> Result<Child, String> {
+fn start(exe: &Path, dir: &Path, port: u16) -> Result<ManagedChild, String> {
     if port_from_config(dir) != port {
         return Err(format!("Selected port {port} differs from config.yaml server.port; check settings"));
     }
@@ -68,19 +74,25 @@ fn start(exe: &Path, dir: &Path, port: u16) -> Result<Child, String> {
     }
     if port_open(port) { return Err(format!("Port {port} is already occupied; start cancelled")); }
     let exe = exe.canonicalize().map_err(|e| format!("Gateway executable: {e}"))?;
-    let mut c = Command::new(exe);
+    let mut c = Command::new(&exe);
     // Capture startup stderr instead of discarding the reason for an early exit.
     // Truncate on each launch; the gateway's own logging remains authoritative.
     let log = std::fs::File::create(dir.join("console-gateway-startup.log"))
         .map_err(|e| format!("Cannot open gateway launch log: {e}"))?;
-    let stderr = log.try_clone().map_err(|e| e.to_string())?;
-    c.current_dir(dir).stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(stderr));
+    let out = log.try_clone().map_err(|e| e.to_string())?;
+    let dir = dir.canonicalize().map_err(|e| format!("Gateway directory: {e}"))?;
+    c.current_dir(&dir).stdout(Stdio::from(out));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0000_0008 | 0x0000_0200);
+        owned_core::spawn(c, exe, dir, log)
     }
-    c.spawn().map_err(|e| format!("Gateway launch failed: {e}"))
+    #[cfg(not(windows))]
+    {
+        c.stdin(Stdio::null()).stderr(Stdio::from(log));
+        c.spawn().map_err(|e| format!("Gateway launch failed: {e}"))
+    }
 }
 
 /// Stop an externally started gateway only when the selected executable owns
@@ -130,7 +142,7 @@ fn stop_external(_: &Path, _: u16) -> Result<(), String> {
     Err("External process management is supported on Windows only".into())
 }
 
-fn stop_target(child: &mut Option<Child>, exe: &Path, port: u16) -> Result<(), String> {
+fn stop_target(child: &mut Option<ManagedChild>, exe: &Path, port: u16) -> Result<(), String> {
     if let Some(c) = child.as_mut() {
         if c.try_wait().map_err(|e| e.to_string())?.is_none() {
             c.kill().map_err(|e| format!("Gateway stop failed: {e}"))?;
@@ -150,7 +162,7 @@ fn stop_target(child: &mut Option<Child>, exe: &Path, port: u16) -> Result<(), S
 }
 
 struct Operation {
-    child: Option<Child>,
+    child: Option<ManagedChild>,
     result: Result<String, String>,
     launched: bool,
 }
@@ -170,7 +182,7 @@ pub struct Svc {
     scanned: Option<Instant>,
     probe_rx: Option<mpsc::Receiver<bool>>,
     op_rx: Option<mpsc::Receiver<Operation>>,
-    child: Option<Child>,
+    child: Option<ManagedChild>,
     pub operation: Option<SvcAction>,
     pub last_exit: Option<String>,
 }
@@ -188,6 +200,66 @@ impl Svc {
 
     pub fn busy(&self) -> bool { self.operation.is_some() }
     pub fn has_child(&self) -> bool { self.child.is_some() }
+
+    pub fn core_install_busy(&self) -> bool { self.operation == Some(SvcAction::InstallCore) }
+    pub fn core_recovery_pending(&self) -> bool {
+        #[cfg(windows)]
+        { self.child.as_ref().is_some_and(|c| c.pending_recovery.is_some()) }
+        #[cfg(not(windows))]
+        { false }
+    }
+
+    pub fn can_install_core(&self) -> bool {
+        #[cfg(windows)]
+        { self.local && self.api_ok && !self.busy() && self.child.as_ref().is_some_and(ManagedChild::can_drain) }
+        #[cfg(not(windows))]
+        { false }
+    }
+
+    pub fn owned_core_target(&self) -> Option<crate::kernel::updater::AutoCoreTarget> {
+        #[cfg(windows)]
+        {
+            self.child.as_ref().filter(|_| self.can_install_core()).map(|c| crate::kernel::updater::AutoCoreTarget {
+                dir: c.dir.clone(), port: self.port,
+            })
+        }
+        #[cfg(not(windows))]
+        { None }
+    }
+
+    #[cfg(windows)]
+    pub fn begin_core_install(
+        &mut self, candidate: crate::kernel::updater::Candidate, archive: PathBuf, current: String,
+    ) -> Result<(), String> {
+        if !self.can_install_core() || !crate::kernel::updater::core_install_eligible(&candidate, Some(&current)) {
+            return Err("内核需由本 Console 启动、支持排空协议，而且候选包必须是同通道较新版本。".into());
+        }
+        let port = self.port;
+        let (tx, rx) = mpsc::channel();
+        // Transfer the handle only after the worker has been created successfully.
+        let (take, own) = mpsc::sync_channel::<Option<ManagedChild>>(1);
+        std::thread::Builder::new().name("harbor-owned-core-install".into()).spawn(move || {
+            let Ok(mut child) = own.recv() else { return; };
+            let before = child.as_ref().map(|c| c.id());
+            let result = owned_core::install(&mut child, &candidate, &archive, &current, port);
+            let launched = child.as_ref().is_some_and(|c| Some(c.id()) != before);
+            let _ = tx.send(Operation { child, result, launched });
+        }).map_err(|e| e.to_string())?;
+        if let Err(e) = take.send(self.child.take()) {
+            self.child = e.0;
+            return Err("内核升级任务未启动，服务未更改。".into());
+        }
+        self.op_rx = Some(rx);
+        self.operation = Some(SvcAction::InstallCore);
+        self.msg = None;
+        self.last_exit = None;
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    pub fn begin_core_install(
+        &mut self, _: crate::kernel::updater::Candidate, _: PathBuf, _: String,
+    ) -> Result<(), String> { Err("Windows only".into()) }
 
     pub fn set_target(&mut self, base_url: &str) {
         let local = is_local(base_url);
@@ -236,7 +308,7 @@ impl Svc {
     }
 
     pub fn begin(&mut self, action: SvcAction) -> Result<(), String> {
-        if !self.local || self.busy() { return Err("Local service operation unavailable or already running".into()); }
+        if !self.local || self.busy() || self.core_recovery_pending() { return Err("Local service operation unavailable while update/recovery is pending".into()); }
         if !matches!(action, SvcAction::Start | SvcAction::Stop | SvcAction::Restart) { return Err("Invalid service operation".into()); }
         if action == SvcAction::Start && (self.child.is_some() || self.running || self.starting.is_some()) {
             return Err("Gateway already running or starting".into());
@@ -292,8 +364,24 @@ impl Svc {
             }
         }
         if let Some(child) = self.child.as_mut() {
+            #[cfg(windows)]
+            child.observe_ready();
             match child.try_wait() {
                 Ok(Some(status)) => {
+                    #[cfg(windows)]
+                    if let Some(restore) = child.pending_recovery.take() {
+                        let (tx, rx) = mpsc::channel();
+                        self.child = None;
+                        self.op_rx = Some(rx);
+                        self.operation = Some(SvcAction::InstallCore);
+                        self.msg = Some(Err("内核迟到退出，正在重启已校验的原版本。".into()));
+                        std::thread::spawn(move || {
+                            let (child, message) = restore.recover();
+                            let launched = child.is_some();
+                            let _ = tx.send(Operation { child, launched, result: Err(message) });
+                        });
+                        return;
+                    }
                     self.child = None;
                     self.starting = None;
                     self.api_ok = false;

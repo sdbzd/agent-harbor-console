@@ -156,3 +156,189 @@ pub fn dot(ui: &mut egui::Ui, color: Color32, r: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(r * 2.0), egui::Sense::hover());
     ui.painter().circle_filled(rect.center(), r, color);
 }
+
+// Graphite is scoped to the redesigned chrome and migrated content. Keep the
+// legacy palette above until the remaining pages' explicit light surfaces
+// and shared widgets are migrated; a global dark-mode toggle would not fix them.
+pub fn prefers_graphite(ctx: &egui::Context) -> bool {
+    ctx.data(|data| data.get_temp::<bool>(egui::Id::new("harbor_console_graphite"))).unwrap_or(false)
+}
+
+pub(crate) fn set_graphite(ctx: &egui::Context, enabled: bool) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new("harbor_console_graphite"), enabled));
+    ctx.request_repaint();
+}
+
+pub mod graphite {
+    use egui::{Color32, CornerRadius, Stroke, TextStyle, Vec2};
+
+    pub const BG: Color32 = Color32::from_rgb(0x07, 0x09, 0x0D);
+    pub const CARD: Color32 = Color32::from_rgb(0x0D, 0x11, 0x17);
+    pub const SECONDARY: Color32 = Color32::from_rgb(0x13, 0x19, 0x22);
+    pub const RAISED: Color32 = Color32::from_rgb(0x19, 0x22, 0x30);
+    pub const BORDER: Color32 = Color32::from_rgb(0x26, 0x32, 0x43);
+    pub const TEXT: Color32 = Color32::from_rgb(0xE8, 0xEE, 0xF5);
+    pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x94, 0xA3, 0xB8);
+    pub const PRIMARY: Color32 = Color32::from_rgb(0x38, 0xBD, 0xF8);
+    pub const GREEN: Color32 = Color32::from_rgb(0x34, 0xD3, 0x99);
+    pub const AMBER: Color32 = Color32::from_rgb(0xFB, 0xBF, 0x24);
+    pub const RED: Color32 = Color32::from_rgb(0xFB, 0x71, 0x85);
+    pub const BLUE: Color32 = PRIMARY;
+    pub const GRAY: Color32 = TEXT_MUTED;
+    pub const ON_ACCENT: Color32 = BG;
+    pub const SELECTED: Color32 = Color32::from_rgb(0x12, 0x2A, 0x38);
+
+
+    #[derive(Clone, Copy)]
+    pub struct Palette {
+        pub bg: Color32,
+        pub card: Color32,
+        pub secondary: Color32,
+        pub raised: Color32,
+        pub border: Color32,
+        pub text: Color32,
+        pub text_muted: Color32,
+        pub primary: Color32,
+        pub green: Color32,
+        pub amber: Color32,
+        pub red: Color32,
+        pub blue: Color32,
+        pub gray: Color32,
+        pub on_accent: Color32,
+        pub selected: Color32,
+    }
+
+    pub fn palette(ctx: &egui::Context) -> Palette {
+        if super::prefers_graphite(ctx) { Palette {
+            bg: BG,
+            card: CARD,
+            secondary: SECONDARY,
+            raised: RAISED,
+            border: BORDER,
+            text: TEXT,
+            text_muted: TEXT_MUTED,
+            primary: PRIMARY,
+            green: GREEN,
+            amber: AMBER,
+            red: RED,
+            blue: BLUE,
+            gray: GRAY,
+            on_accent: ON_ACCENT,
+            selected: SELECTED,
+        } } else { Palette {
+            bg: super::BG,
+            card: super::CARD,
+            secondary: super::SECONDARY,
+            raised: super::SIDEBAR,
+            border: super::BORDER,
+            text: super::TEXT,
+            text_muted: super::TEXT_MUTED,
+            primary: super::PRIMARY,
+            green: Color32::from_rgb(0x0F, 0x71, 0x3A),
+            amber: Color32::from_rgb(0x95, 0x57, 0x08),
+            red: Color32::from_rgb(0xB8, 0x1F, 0x37),
+            blue: super::PRIMARY,
+            gray: super::GRAY,
+            on_accent: Color32::WHITE,
+            selected: super::SECONDARY,
+        } }
+    }
+
+    pub fn page<R>(ui: &mut egui::Ui, render: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        scope(ui, |ui| {
+            let background = ui.visuals().panel_fill;
+            egui::Frame::new().fill(background).show(ui, |ui| {
+                let available = ui.available_size();
+                if available.x.is_finite() { ui.set_min_width(available.x); }
+                if available.y.is_finite() { ui.set_min_height(available.y); }
+                render(ui)
+            }).inner
+        })
+    }
+
+    pub fn scope<R>(ui: &mut egui::Ui, render: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        if !super::prefers_graphite(ui.ctx()) { return render(ui); }
+        ui.scope(|ui| {
+            let style = ui.style_mut();
+            style.text_styles.insert(TextStyle::Heading, egui::FontId::proportional(22.0));
+            style.text_styles.insert(TextStyle::Body, egui::FontId::proportional(13.0));
+            let v = &mut style.visuals;
+            *v = egui::Visuals::dark();
+            v.panel_fill = BG;
+            v.window_fill = CARD;
+            v.extreme_bg_color = BG;
+            v.faint_bg_color = SECONDARY;
+            v.hyperlink_color = PRIMARY;
+            v.weak_text_color = Some(TEXT_MUTED);
+            v.warn_fg_color = AMBER;
+            v.error_fg_color = RED;
+            v.selection.bg_fill = SELECTED;
+            v.selection.stroke = Stroke::new(1.0, TEXT);
+            v.window_corner_radius = CornerRadius::same(12);
+            v.menu_corner_radius = CornerRadius::same(8);
+            v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+            v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+            for (w, fill, border) in [
+                (&mut v.widgets.inactive, CARD, BORDER),
+                (&mut v.widgets.hovered, SECONDARY, PRIMARY),
+                (&mut v.widgets.active, SELECTED, PRIMARY),
+                (&mut v.widgets.open, RAISED, PRIMARY),
+            ] {
+                w.corner_radius = CornerRadius::same(7);
+                w.bg_fill = fill;
+                w.weak_bg_fill = fill;
+                w.bg_stroke = Stroke::new(1.0, border);
+                w.fg_stroke = Stroke::new(1.0, TEXT);
+            }
+            style.spacing.item_spacing = Vec2::new(7.0, 5.0);
+            style.spacing.button_padding = Vec2::new(9.0, 4.0);
+            style.spacing.interact_size.y = 28.0;
+            render(ui)
+        }).inner
+    }
+
+    pub fn semantic_color(ctx: &egui::Context, color: Color32) -> Color32 {
+        let p = palette(ctx);
+        match color {
+            super::RED | RED => p.red,
+            super::AMBER | AMBER => p.amber,
+            super::GREEN | GREEN => p.green,
+            super::BLUE | super::PRIMARY | BLUE => p.blue,
+            _ => p.text_muted,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn selecting_a_style_changes_palette_without_changing_other_contexts() {
+            let ctx = egui::Context::default();
+            let other = egui::Context::default();
+            assert_eq!(palette(&ctx).card, crate::theme::CARD);
+            crate::theme::set_graphite(&ctx, true);
+            assert_eq!(palette(&ctx).card, CARD);
+            assert_eq!(palette(&other).card, crate::theme::CARD);
+            crate::theme::set_graphite(&ctx, false);
+            assert_eq!(palette(&ctx).card, crate::theme::CARD);
+        }
+
+        fn luminance(color: Color32) -> f64 {
+            fn linear(channel: u8) -> f64 {
+                let c = f64::from(channel) / 255.0;
+                if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+            }
+            0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+        }
+
+        #[test]
+        fn meaningful_muted_and_status_text_keeps_small_text_contrast() {
+            for panel in [BG, CARD, SECONDARY, RAISED, SELECTED] {
+                for ink in [TEXT, TEXT_MUTED, PRIMARY, GREEN, AMBER, RED] {
+                    assert!((luminance(ink) + 0.05) / (luminance(panel) + 0.05) >= 4.5);
+                }
+            }
+        }
+    }
+}

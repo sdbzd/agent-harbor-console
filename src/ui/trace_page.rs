@@ -275,38 +275,40 @@ pub fn show(ui: &mut Ui, st: &mut TraceState) -> TraceAction {
                         st.filter = widgets::segmented(ui, &[i18n::t("全部"), i18n::t("单次成功"), i18n::t("多次尝试有成功"), i18n::t("尚无成功记录"), i18n::t("兜底"), i18n::t("未知")], st.filter);
                     });
                 });
-                widgets::muted(ui, i18n::t("点选请求，在详情中查看请求链路图"));
+
                 let query = st.search.trim().to_lowercase();
                 let rows: Vec<_> = st.traces.iter().filter(|r| matches(r, st.filter, st.provider.as_deref(), st.key.as_deref(), st.failed_attempts_only, &query)).collect();
                 let mut selected = st.expanded.clone();
                 // Keep the user's selection even when the recent sample or filter excludes it.
                 widgets::muted(ui, &i18n::tf("显示 {} / {} 条", &[&rows.len(), &st.traces.len()]));
                 let h = (ui.available_height() - 12.0).max(160.0);
-                let wide = ui.available_width() >= 760.0;
+                let width = ui.available_width();
                 let mut detail_action = TraceAction::None;
-                if wide {
+                if width >= 1160.0 {
+                    ui.columns(3, |cols| {
+                        request_table(&mut cols[0], &rows, &mut selected, h);
+                        egui::ScrollArea::vertical().id_salt("trace_sequence").max_height(h).show(&mut cols[1], |ui| {
+                            if let Some(tr) = st.selected_detail(selected.as_deref()) {
+                                widgets::section_card(ui, |ui| draw_attempt_graph(ui, &ordered(tr)));
+                            } else {
+                                widgets::muted(ui, i18n::t("当前请求不在筛选结果中，请选择请求查看详情"));
+                            }
+                        });
+                        egui::ScrollArea::vertical().id_salt("trace_evidence").max_height(h).show(&mut cols[2], |ui| {
+                            detail_action = selected_evidence(ui, st, selected.as_deref(), &rows, false);
+                        });
+                    });
+                } else if width >= 760.0 {
                     ui.columns(2, |cols| {
                         request_table(&mut cols[0], &rows, &mut selected, h);
                         egui::ScrollArea::vertical().id_salt("trace_detail").max_height(h).show(&mut cols[1], |ui| {
-                            if let Some(tr) = st.selected_detail(selected.as_deref()) {
-                                if !rows.iter().any(|r| r.request_id == tr.request_id) {
-                                    widgets::muted(ui, i18n::t("固定请求：不在当前筛选或最新样本中"));
-                                }
-                                detail_action = detail(ui, tr, st.diag_loading);
-                            } else { widgets::muted(ui, i18n::t("当前请求不在筛选结果中，请选择请求查看详情")); }
+                            detail_action = selected_evidence(ui, st, selected.as_deref(), &rows, true);
                         });
                     });
                 } else {
                     request_table(ui, &rows, &mut selected, (h * 0.44).max(120.0));
                     egui::ScrollArea::vertical().id_salt("trace_detail_narrow").max_height((h * 0.52).max(120.0)).show(ui, |ui| {
-                        if let Some(tr) = st.selected_detail(selected.as_deref()) {
-                                if !rows.iter().any(|r| r.request_id == tr.request_id) {
-                                    widgets::muted(ui, i18n::t("固定请求：不在当前筛选或最新样本中"));
-                                }
-                            detail_action = detail(ui, tr, st.diag_loading);
-                        } else {
-                            widgets::muted(ui, i18n::t("当前请求不在筛选结果中，请选择请求查看详情"));
-                        }
+                        detail_action = selected_evidence(ui, st, selected.as_deref(), &rows, true);
                     });
                 }
                 if st.expanded != selected {
@@ -385,7 +387,7 @@ fn dispatch_path<'a>(nodes: &[&'a AttemptNode]) -> Vec<&'a AttemptNode> {
 }
 
 fn draw_attempt_graph(ui: &mut Ui, nodes: &[&AttemptNode]) {
-    widgets::section_title(ui, i18n::t("请求链路图"),
+    widgets::section_title(ui, i18n::t("尝试顺序"),
         i18n::t("仅显示实际派发，按尝试序号连接，不代表耗时"));
     let path = dispatch_path(nodes);
     if path.is_empty() {
@@ -418,7 +420,24 @@ fn draw_attempt_graph(ui: &mut Ui, nodes: &[&AttemptNode]) {
     }
 }
 
-fn detail(ui: &mut Ui, tr: &RequestTrace, diag_loading: bool) -> TraceAction {
+fn selected_evidence(
+    ui: &mut Ui,
+    st: &TraceState,
+    id: Option<&str>,
+    rows: &[&RequestTrace],
+    show_sequence: bool,
+) -> TraceAction {
+    let Some(tr) = st.selected_detail(id) else {
+        widgets::muted(ui, i18n::t("当前请求不在筛选结果中，请选择请求查看详情"));
+        return TraceAction::None;
+    };
+    if !rows.iter().any(|r| r.request_id == tr.request_id) {
+        widgets::muted(ui, i18n::t("固定请求：不在当前筛选或最新样本中"));
+    }
+    detail(ui, tr, st.diag_loading, show_sequence)
+}
+
+fn detail(ui: &mut Ui, tr: &RequestTrace, diag_loading: bool, show_sequence: bool) -> TraceAction {
     let mut action = TraceAction::None;
     let nodes = ordered(tr);
     let (label, color) = outcome_label(outcome(tr));
@@ -454,13 +473,15 @@ fn detail(ui: &mut Ui, tr: &RequestTrace, diag_loading: bool) -> TraceAction {
         if let Some(first) = nodes.first() {
             widgets::kv(ui, i18n::t("首次观测模型"), &first.model);
         }
-        if let Some(last) = nodes.iter().rev().find(|n| n.success) {
+        if let Some(last) = nodes.iter().rev().find(|n| dispatched(n) && n.success) {
             widgets::kv(ui, i18n::t("最近成功尝试的模型"), &last.model);
         }
     });
     ui.add_space(6.0);
-    widgets::section_card(ui, |ui| draw_attempt_graph(ui, &nodes));
-    ui.add_space(6.0);
+    if show_sequence {
+        widgets::section_card(ui, |ui| draw_attempt_graph(ui, &nodes));
+        ui.add_space(6.0);
+    }
     widgets::section_card(ui, |ui| {
         widgets::section_title(ui, i18n::t("尝试记录"), "");
         for (index, n) in nodes.iter().enumerate() {
@@ -569,7 +590,9 @@ fn traffic(ui: &mut Ui, traces: &[RequestTrace]) -> Option<TrafficScope> {
                     }
                 });
                 let fraction = count.total() as f32 / total.max(1) as f32;
-                ui.add(egui::ProgressBar::new(fraction).fill(theme::BLUE).text(format!("{}/{} · {:.1}%", count.total(), total, fraction * 100.0)));
+                let strip_width = ui.available_width();
+                widgets::metric_strip(ui, strip_width, fraction, theme::BLUE)
+                    .on_hover_text(format!("{}/{} · {:.1}%", count.total(), total, fraction * 100.0));
                 ui.collapsing(i18n::t("Key 分布"), |ui| {
                     for (key, k) in keys {
                         ui.horizontal_wrapped(|ui| {
@@ -593,7 +616,7 @@ fn traffic(ui: &mut Ui, traces: &[RequestTrace]) -> Option<TrafficScope> {
                 ui.add_space(6.0);
             });
         }
-        if total == 0 { widgets::muted(ui, i18n::t("暂无请求记录")); }
+        if total == 0 && skipped == 0 { widgets::muted(ui, i18n::t("暂无请求记录")); }
     });
     scope
 }

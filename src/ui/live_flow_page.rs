@@ -26,7 +26,7 @@ pub struct Request {
     #[serde(default)]
     pub last_upstream_ms: Option<u64>,
     #[serde(default)]
-    pub upstream_bytes: u64,
+    pub upstream_bytes: Option<u64>,
     pub chunks: u64,
     pub bytes: u64,
     pub status: String,
@@ -38,8 +38,33 @@ fn event_age_at_display(event_age_ms: Option<u64>, since_snapshot_ms: u64) -> Op
     event_age_ms.map(|ms| ms.saturating_add(since_snapshot_ms))
 }
 
+impl Attempt {
+    fn in_progress(&self) -> bool {
+        self.index > 0
+            && !self.provider.is_empty()
+            && matches!(self.status.as_str(), "waiting" | "quality_buffer" | "upstream_ready")
+    }
+
+    fn failed_dispatch(&self) -> bool {
+        // Core publishes a category, not an HTTP status or an upstream response
+        // stage. Only a positive dispatch ID with known failure evidence counts.
+        self.index > 0 && !self.provider.is_empty() && matches!(
+            self.status.as_str(),
+            "failed" | "upstream_error" | "upstream_http_error" | "provider_unreachable"
+            | "rate_limited" | "quota_exhausted" | "auth_failed" | "provider_forbidden"
+            | "waf_blocked" | "region_forbidden" | "model_forbidden" | "model_not_found"
+            | "empty_response" | "malformed_stream" | "quality_rejected" | "timeout"
+            | "gateway_deadline" | "invalid_request" | "io_error" | "serialization_error"
+        )
+    }
+}
+
 impl Request {
     fn active(&self) -> bool { matches!(self.status.as_str(), "waiting" | "responding") }
+    fn active_attempt(&self) -> Option<&Attempt> {
+        if !self.active() { return None; }
+        self.attempts.last().filter(|attempt| attempt.in_progress())
+    }
     fn returning(&self, since_snapshot_ms: u64) -> bool {
         self.active() && event_age_at_display(self.last_response_ms, since_snapshot_ms).is_some_and(|ms| ms < RECENT_MS)
     }
@@ -92,7 +117,7 @@ fn show_useful_output(ui: &mut Ui, request: &Request) {
 // Request counters span the whole request. Attribute their delta to a provider
 // only when both samples cover the same attempt; status changes are expected.
 fn same_attempt_rate(old: &Request, new: &Request, seconds: f64) -> Option<f64> {
-    if !old.active() || !new.active() || old.attempts.is_empty()
+    if old.active_attempt().is_none() || new.active_attempt().is_none()
         || old.attempts.len() != new.attempts.len()
         || !old.attempts.iter().zip(&new.attempts).all(|(a, b)| {
             a.index == b.index && a.provider == b.provider && a.model == b.model
@@ -101,7 +126,7 @@ fn same_attempt_rate(old: &Request, new: &Request, seconds: f64) -> Option<f64> 
     {
         return None;
     }
-    Some(new.upstream_bytes.checked_sub(old.upstream_bytes)? as f64 / seconds)
+    Some(new.upstream_bytes?.checked_sub(old.upstream_bytes?)? as f64 / seconds)
 }
 
 // The vertical scroll area can inherit a wide minimum from earlier widgets;
@@ -169,6 +194,7 @@ pub struct LiveUi {
     provider: Option<String>,
     paused: bool,
     graph_only: bool,
+    motion: bool,
     rates: BTreeMap<String, f64>,
     previous_at: Option<Instant>,
     interval: Option<Interval>,
@@ -176,8 +202,10 @@ pub struct LiveUi {
 impl LiveUi {
     fn sync_base(&mut self, base: &str) {
         if self.base != base {
+            let motion = self.motion;
             *self = Self::default();
             self.base = base.to_owned();
+            self.motion = motion;
         }
     }
     fn poll(&mut self, ctx: &egui::Context, base: &str) {
@@ -235,11 +263,15 @@ impl LiveUi {
     pub fn show(&mut self, ui: &mut Ui, base: &str) {
         self.sync_base(base);
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.heading("实时数据流");
+        ui.heading("实时双向流");
+        ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.paused, "暂停");
-            if ui.button("全部渠道").clicked() { self.provider = None; }
             ui.checkbox(&mut self.graph_only, "拓扑专注");
+            ui.checkbox(&mut self.motion, "流动效果")
+                .on_hover_text("关闭后仍显示方向、活动和异常；只在新鲜的有效流上动。");
+            if self.provider.is_some() && ui.button("全部渠道").clicked() {
+                self.provider = None;
+            }
         });
         self.poll(ui.ctx(), base);
         let received_age_ms = self.received.map(|t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX));
@@ -255,121 +287,105 @@ impl LiveUi {
         }
         if let Some(e) = &self.error { ui.label(e); }
         let Some(s) = &self.snapshot else { ui.label("等待支持 /admin/live-flow 的 Harbor 内核"); return; };
-        let active: Vec<_> = s.requests.iter().filter(|r| r.active()).collect();
-        let returning = active.iter().filter(|r| r.returning(since_snapshot_ms)).count();
-        let upstream = active.iter().filter(|r| r.upstream_returning(since_snapshot_ms)).count();
+        let active = s.requests.iter().filter(|r| r.active()).count();
+        let returning = s.requests.iter().filter(|r| r.returning(since_snapshot_ms)).count();
+        let upstream = s.requests.iter().filter(|r| r.upstream_returning(since_snapshot_ms)).count();
         let failed = s.requests.iter().filter(|r| r.status == "failed").count();
-        let blue = Color32::from_rgb(55,130,220);
-        let green = Color32::from_rgb(20,145,85);
-        let red = Color32::from_rgb(195,60,60);
-        let orange = Color32::from_rgb(185,125,25);
-        ui.horizontal_wrapped(|ui| {
-            for (label,value,color) in [("采集并发",active.len(),blue),("上游返回",upstream,green),("下游入队",returning,green),("无近期下游响应",active.len()-returning,orange),("保留失败请求",failed,red)] {
-                egui::Frame::group(ui.style()).inner_margin(10.0).show(ui, |ui| {
-                    ui.set_min_width(100.0);
-                    ui.small(label);
-                    ui.label(egui::RichText::new(value.to_string()).size(24.0).strong().color(color));
-                });
-            }
-        });
-        let p95 = p95_ms(s.requests.iter().filter_map(|r| r.first_data_ms).collect())
-            .map(|ms| format!("{:.2}s", ms as f64 / 1000.0)).unwrap_or_else(|| "—".into());
-        let useful_p95 = p95_ms(s.requests.iter().filter_map(Request::useful_first_ms).collect());
-        let useful_gap = s.requests.iter().filter_map(Request::useful_gap_ms).max();
-        let sample = self.interval.as_ref().filter(|_|fresh);
-        let rate = |f: fn(&Interval)->f64| sample.map(|v|format!("{:.1}",f(v))).unwrap_or_else(||"—".into());
-        let success = sample.and_then(|v| {
-            let total = v.finished.saturating_add(v.failed);
-            (total > 0).then(||format!("{:.1}%",100.0*v.finished as f64/total as f64))
-        }).unwrap_or_else(||"—".into());
-        ui.horizontal_wrapped(|ui| {
-            for (label,value) in [
-                ("上游接收 B/s", rate(|v|v.upstream_bps)),
-                ("下游入队 B/s", rate(|v|v.downstream_bps)),
-                ("保留样本首数据 P95",p95),
-                ("请求速率 / min",rate(|v|60.0*v.started as f64/v.seconds)),("完成 / s",rate(|v|v.finished as f64/v.seconds)),("区间成功率",success),("区间取消",rate(|v|v.cancelled as f64)),("Token/s","—".into()),("TPM","—".into()),
-                ("保留样本网关首条有效输出 P95", output_ms(useful_p95)),
-                ("保留样本最长有效输出间隔", output_ms(useful_gap))
-            ] {
-                egui::Frame::group(ui.style()).inner_margin(8.0).show(ui,|ui|{ui.set_min_width(100.0);ui.small(label);ui.label(egui::RichText::new(value).size(19.0).strong());});
-            }
-        });
-        ui.small(format!("采集丢弃 {} · 全局速率来自内核累积计数差值；请求速率为短区间折算值，非完整60秒RPM；成功率排除取消；渠道速率为共同样本估算；— 表示暂不可测",s.dropped));
-        ui.small("有效输出仅指网关观测到的文本或工具增量，不是客户端收包时间。间隔只计两条有效输出之间，不含最后一条之后的等待。");
-        // Active traffic and retained failure evidence are distinct counters.
-        let mut channel_rates: BTreeMap<String,Option<f64>> = BTreeMap::new();
-        let mut groups: BTreeMap<String,(usize,usize,usize)> = BTreeMap::new();
-        for r in &s.requests {
-            if r.active() {
-                let name = r.attempts.last().map(|a| a.provider.as_str()).unwrap_or("未派发");
-                let v = groups.entry(name.into()).or_default();
-                v.0 += 1;
-                v.1 += usize::from(r.upstream_returning(since_snapshot_ms));
-                let total = channel_rates.entry(name.into()).or_insert(Some(0.0));
-                *total = total.zip(self.rates.get(&r.id).copied().filter(|_| fresh)).map(|(a, b)| a + b);
-            }
-            if r.status=="failed" {
-                let names: std::collections::BTreeSet<_> = r.attempts.iter().map(|a|a.provider.as_str()).collect();
-                for name in names { groups.entry(name.into()).or_default().2 += 1; }
-            }
-        }
-        let animate = fresh && !active.is_empty();
-        if animate { ui.ctx().request_repaint_after(Duration::from_millis(50)); }
-        let phase = ui.input(|i| i.time) as f32;
-        egui::ScrollArea::vertical().id_salt("live_workspace").show(ui, |ui| {
+        let sample = self.interval.as_ref().filter(|_| fresh);
+        let palette = RailPalette::new(ui.visuals().dark_mode);
+        let groups = channel_rows(&s.requests, &self.rates, since_snapshot_ms, fresh);
+        egui::ScrollArea::vertical().id_salt("live_workspace").auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(8.0);
             egui::Frame::group(ui.style()).inner_margin(12.0).show(ui, |ui| {
-                ui.horizontal(|ui| { ui.strong("全局动态热力流向"); ui.small(if fresh {"实时"} else {"快照"}); });
-                ui.horizontal_wrapped(|ui| { ui.colored_label(blue,"→ 活跃请求（粗细=并发）"); ui.colored_label(green,"← 返回（热度=实测字节速率）"); ui.colored_label(red,"● 保留失败"); });
-                if active.is_empty() { ui.small("当前无活跃请求；红色节点表示保留的失败记录，不代表正在运行。"); }
-                let w=visible_width(ui);
-                if w>=380.0 {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, (groups.len().min(24).max(1) as f32)*58.0+24.0), egui::Sense::hover());
-                    let p = ui.painter_at(rect);
-                    let mid = rect.center().y;
-                    let entry = Pos2::new(rect.left()+w*0.13,mid);
-                    let hub = Pos2::new(rect.left()+w*0.43,mid);
-                    let tc=ui.visuals().text_color();
-                    node(&p,entry,&format!("请求入口 {}",active.len()),tc);
-                    node(&p,hub,"Harbor",tc);
-                    arrow(&p,entry+Vec2::new(43.0,-6.0),hub+Vec2::new(-43.0,-6.0),blue,active.len(),animate,phase,0.0);
-                    arrow(&p,hub+Vec2::new(-43.0,6.0),entry+Vec2::new(43.0,6.0),green,returning,animate,phase,sample.map_or(0.0, |v| v.downstream_bps));
-                    for (i,(name,(n,ret,err))) in groups.iter().take(24).enumerate() {
-                        let end = Pos2::new(rect.left()+w*0.81,rect.top()+40.0+i as f32*58.0);
-                        let color=if *n==0 && *err>0 {red} else {tc};
-                        node(&p,end,&name.chars().take(13).collect::<String>(),color);
-                        let channel_rate = channel_rates.get(name).copied().flatten();
-                        let rate_label = channel_rate.map_or_else(|| "—".to_owned(), |v| format!("{v:.0} B/s"));
-                        p.text(end+Vec2::new(0.0,23.0),egui::Align2::CENTER_CENTER,format!("运行 {n} · 失败 {err} · {rate_label}"),egui::FontId::proportional(11.0),color);
-                        arrow(&p,hub+Vec2::new(43.0,-6.0),end+Vec2::new(-43.0,-6.0),blue,*n,animate,phase,0.0);
-                        arrow(&p,end+Vec2::new(-43.0,6.0),hub+Vec2::new(43.0,6.0),green,*ret,animate,phase,channel_rate.unwrap_or(0.0));
-                        if ui.interact(Rect::from_center_size(end,Vec2::new(90.0,35.0)),ui.id().with(("live_provider",name)),egui::Sense::click()).clicked() { self.provider=Some(name.clone()); }
+                ui.strong("流向总览");
+                ui.horizontal_wrapped(|ui| {
+                    ui.small(if fresh { "实时采样" } else { "最后快照" });
+                    ui.small(format!("活跃 {active} · 保留失败请求 {failed}"));
+                    if s.dropped > 0 { ui.colored_label(palette.amber, format!("采集丢弃 {}", s.dropped)); }
+                });
+                ui.add_space(4.0);
+                let up_rate = sample.map(|v| v.upstream_bps);
+                let down_rate = sample.map(|v| v.downstream_bps);
+                if visible_width(ui) >= 640.0 {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(palette.request, "实线 → 派发");
+                        ui.colored_label(palette.response, "虚线 ← 返回 / 入队");
+                        ui.colored_label(palette.failure, "× 派发失败（发生段未记录）");
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("上游接收 · {}", rate_label(up_rate, fresh)));
+                        ui.label(format!("下游入队 · {}", rate_label(down_rate, fresh)));
+                    });
+                    if let Some(provider) = paint_rails(
+                        ui, &groups, self.provider.as_deref(), active, returning, fresh, self.motion, palette,
+                    ) {
+                        self.provider = Some(provider);
+                        self.graph_only = false;
                     }
                 } else {
-                    ui.label(format!("请求入口 → Harbor → 渠道 · {} 活跃", active.len()));
-                    let compact_rate = |value: Option<f64>| {
-                        if !fresh { "快照 · 速率已过期".to_owned() }
-                        else if let Some(value) = value { format!("{value:.0} B/s") }
-                        else { "速率暂不可测".to_owned() }
-                    };
+                    ui.label(format!("请求入口 → Harbor → 渠道 · {active} 活跃"));
                     ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(green, "渠道 → Harbor · 上游返回");
-                        ui.label(format!("{} 条 · {}", upstream, compact_rate(sample.map(|v| v.upstream_bps))));
+                        ui.colored_label(palette.response, "渠道 → Harbor · 上游返回");
+                        ui.label(format!("{upstream} 条 · {}", rate_label(up_rate, fresh)));
                     });
                     ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(blue, "Harbor → 请求入口 · 下游入队");
-                        ui.label(format!("{} 条 · {}", returning, compact_rate(sample.map(|v| v.downstream_bps))));
+                        ui.colored_label(palette.request, "Harbor → 请求入口 · 下游入队");
+                        ui.label(format!("{returning} 条 · {}", rate_label(down_rate, fresh)));
                     });
                 }
-                ui.horizontal_wrapped(|ui| { for (name,(n,_,err)) in &groups { if ui.selectable_label(self.provider.as_ref()==Some(name),format!("{name} · {n}运行 / {err}失败")).clicked() { self.provider=Some(name.clone()); } } });
+                if active == 0 {
+                    ui.small(if fresh { "采样内无活跃请求" } else { "快照内无活跃请求" });
+                }
+                if visible_width(ui) < 640.0 || groups.len() > RAIL_LIMIT {
+                    ui.horizontal_wrapped(|ui| {
+                        for (name, row) in &groups {
+                            if ui.selectable_label(
+                                self.provider.as_ref() == Some(name),
+                                format!("{name} · {} 活跃 / {} 派发失败", row.active, row.failures),
+                            ).clicked() {
+                                self.provider = Some(name.clone());
+                                self.graph_only = false;
+                            }
+                        }
+                    });
+                }
+            });
+            ui.collapsing("测量细节", |ui| {
+                let first_data = p95_ms(s.requests.iter().filter_map(|r| r.first_data_ms).collect());
+                let first_output = p95_ms(s.requests.iter().filter_map(Request::useful_first_ms).collect());
+                let max_gap = s.requests.iter().filter_map(Request::useful_gap_ms).max();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("样本首数据 P95 {}", output_ms(first_data)));
+                    ui.label(format!("样本网关首条有效输出 P95 {}", output_ms(first_output)));
+                    ui.label(format!("样本最长有效输出间隔 {}", output_ms(max_gap)));
+                });
+                if let Some(v) = sample {
+                    let total = v.finished.saturating_add(v.failed);
+                    let success = (total > 0).then(|| format!("{:.1}%", 100.0 * v.finished as f64 / total as f64));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("短区间请求速率 {:.1}/min", 60.0 * v.started as f64 / v.seconds));
+                        ui.label(format!("完成 {:.1}/s", v.finished as f64 / v.seconds));
+                        ui.label(format!("区间成功率 {}", success.as_deref().unwrap_or("—")));
+                        ui.label(format!("区间取消 {}", v.cancelled));
+                    });
+                }
+                ui.small("速率按内核计数差值计算；请求速率是短区间折算，成功率不含取消。有效输出是网关观测，不是客户端收包或 Token 计量。");
             });
             if self.graph_only { return; }
             ui.add_space(8.0);
-            let rows:Vec<_>=s.requests.iter().rev().filter(|r|self.provider.as_ref().is_none_or(|n|r.attempts.iter().any(|a| &a.provider==n))).collect();
+            let rows: Vec<_> = s.requests.iter().rev().filter(|r| {
+                self.provider.as_ref().is_none_or(|name| {
+                    r.attempts.iter().any(|a| a.index > 0 && &a.provider == name)
+                })
+            }).collect();
+            let (red, orange, green) = (palette.failure, palette.amber, palette.response);
             if self.selected.is_none() || !rows.iter().any(|r|self.selected.as_ref()==Some(&r.id)) { self.selected=rows.first().map(|r|r.id.clone()); }
             let list = |ui:&mut Ui, selected:&mut Option<String>| {
                 ui.strong("并发与近期请求");
-                ui.small(format!("{} 条保留记录",rows.len()));
+                ui.small(self.provider.as_ref().map_or_else(
+                    || format!("{} 条保留记录", rows.len()),
+                    |name| format!("渠道 {name} · {} 条保留记录", rows.len()),
+                ));
                 egui::ScrollArea::vertical().id_salt("live_requests").max_height(330.0).show(ui,|ui| {
                     for r in &rows {
                         let color=if r.status=="failed" {red} else if r.returning(since_snapshot_ms) {green} else if r.active() {orange} else {ui.visuals().text_color()};
@@ -377,7 +393,9 @@ impl LiveUi {
                         let label=format!("#{}  ·  {}  ·  {:.1}s",short,r.label(since_snapshot_ms),r.elapsed_ms as f64/1000.0);
                         let resp=ui.selectable_label(selected.as_ref()==Some(&r.id),egui::RichText::new(label).strong());
                         if resp.on_hover_text(&r.id).clicked() { *selected=Some(r.id.clone()); }
-                        ui.colored_label(color,format!("{} · {} B / {} 块",r.attempts.last().map(|a|a.provider.as_str()).unwrap_or("未派发"),r.bytes,r.chunks));
+                        let provider = r.attempts.iter().rev().find(|a| a.index > 0)
+                            .map(|a| a.provider.as_str()).unwrap_or("未记录派发");
+                        ui.colored_label(color, format!("{provider} · 入队 {} B / {} 块", r.bytes, r.chunks));
                         ui.separator();
                     }
                 });
@@ -385,24 +403,40 @@ impl LiveUi {
             let detail = |ui:&mut Ui, selected:&Option<String>| {
                 ui.strong("单请求实际执行链");
                 let Some(r)=selected.as_ref().and_then(|id|s.requests.iter().find(|r|&r.id==id)) else {ui.small("选择请求查看执行链");return;};
-                ui.horizontal_wrapped(|ui| {ui.label(egui::RichText::new(r.label(since_snapshot_ms)).strong());ui.small(format!("{:.1}s · 上游 {} B / 下游 {} B",r.elapsed_ms as f64/1000.0,r.upstream_bytes,r.bytes));});
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(r.label(since_snapshot_ms)).strong());
+                    let up = r.upstream_bytes.map_or_else(|| "未测得".into(), |bytes| format!("{bytes} B"));
+                    ui.small(format!("{:.1}s · 上游接收 {up} / 下游入队 {} B", r.elapsed_ms as f64 / 1000.0, r.bytes));
+                });
                 show_useful_output(ui, r);
-                ui.small(&r.id);
+                ui.label(egui::RichText::new(&r.id).small().monospace())
+                    .on_hover_text("实时采样编号；当前网关未提供历史请求 ID 的对应关系。");
                 let age_label = if fresh { "最近下游响应" } else { "快照内最近下游响应" };
                 let age = event_age_at_display(r.last_response_ms, since_snapshot_ms);
                 ui.small(format!("{age_label}：{}",age.map(|ms|format!("{:.1}s 前",ms as f64/1000.0)).unwrap_or_else(||"尚无记录".into())));
-                for (i,a) in r.attempts.iter().enumerate() {
-                    let current=i+1==r.attempts.len() && r.active();
-                    let (color,status)=match a.status.as_str() {
-                        "waiting"=>(orange,"等待上游"),"quality_buffer"=>(orange,"质量检查"),"upstream_ready"=>(green,"已响应"),"success"|"completed"=>(green,"完成"),"cancelled"=>(Color32::GRAY,"取消"),_=>(red,a.status.as_str())
+                let current_index = r.active_attempt().map(|a| a.index);
+                let mut dispatched = r.attempts.iter().filter(|a| a.index > 0).peekable();
+                while let Some(a) = dispatched.next() {
+                    let (color, status) = match a.status.as_str() {
+                        "waiting" => (orange, "等待上游"),
+                        "quality_buffer" => (orange, "质量检查"),
+                        "upstream_ready" => (green, "已响应"),
+                        "success" | "completed" => (green, "完成"),
+                        "cancelled" => (palette.muted, "取消"),
+                        _ if a.failed_dispatch() => (red, a.status.as_str()),
+                        _ => (palette.muted, a.status.as_str()),
                     };
-                    if i>0 {ui.colored_label(color,"↓ 下一次实际尝试");}
-                    egui::Frame::group(ui.style()).stroke(Stroke::new(1.2,color)).inner_margin(9.0).show(ui,|ui| {
-                        ui.horizontal_wrapped(|ui| {ui.strong(format!("#{}  {}",a.index,a.provider));ui.colored_label(color,status);if current {ui.small("当前尝试");}});
+                    egui::Frame::group(ui.style()).stroke(Stroke::new(1.0, palette.border)).inner_margin(9.0).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(format!("#{}  {}", a.index, a.provider));
+                            ui.colored_label(color, status);
+                            if current_index == Some(a.index) { ui.small("当前尝试"); }
+                        });
                         ui.label(egui::RichText::new(&a.model).monospace());
                     });
+                    if dispatched.peek().is_some() { ui.add_space(4.0); }
                 }
-                ui.small("仅显示真实派发路径，未调用的配置候选暂不显示。");
+                if !r.attempts.iter().any(|a| a.index > 0) { ui.small("暂无已记录的上游派发"); }
             };
             if visible_width(ui)>=670.0 {
                 ui.columns(2,|cols| {
@@ -417,43 +451,241 @@ impl LiveUi {
         });
     }
 }
-fn node(p:&egui::Painter,c:Pos2,label:&str,color:Color32) {
-    let rect=Rect::from_center_size(c,Vec2::new(84.0,30.0));
-    p.rect_stroke(rect,4.0,Stroke::new(1.0,color.gamma_multiply(0.6)),egui::StrokeKind::Inside);
-    p.text(c,egui::Align2::CENTER_CENTER,label,egui::FontId::proportional(11.0),color);
+const RAIL_LIMIT: usize = 24;
+const RAIL_HEIGHT: f32 = 76.0;
+
+#[derive(Clone, Copy)]
+struct RailPalette {
+    request: Color32,
+    response: Color32,
+    failure: Color32,
+    amber: Color32,
+    surface: Color32,
+    selected: Color32,
+    border: Color32,
+    muted: Color32,
 }
-fn arrow(p:&egui::Painter,a:Pos2,b:Pos2,color:Color32,count:usize,animate:bool,phase:f32,rate:f64) {
-    let delta=b-a;
-    let len=delta.length();
-    if len<4.0 {return;}
-    let heat=((rate.max(0.0).ln_1p()/12.0) as f32).clamp(0.0,1.0);
-    let strength=((count as f32).sqrt()/6.0).clamp(0.0,1.0).max(heat);
-    let color=if count==0 {Color32::GRAY} else {color};
-    let width=if count==0 {1.0} else {2.0+8.0*strength};
-    let points:Vec<_>=(0..=24).map(|i| {
-        let t=i as f32/24.0;
-        // Smooth horizontal departure and arrival, without overlapping the return lane.
-        Pos2::new(a.x+delta.x*t,a.y+delta.y*t*t*(3.0-2.0*t))
-    }).collect();
-    if count>0 {
-        p.add(egui::Shape::line(points.clone(),Stroke::new(width+9.0,color.gamma_multiply(0.12+0.12*strength))));
-        p.add(egui::Shape::line(points.clone(),Stroke::new(width+4.0,color.gamma_multiply(0.24))));
-    }
-    p.add(egui::Shape::line(points.clone(),Stroke::new(width,color)));
-    let tangent=(points[24]-points[23]).normalized();
-    let normal=Vec2::new(-tangent.y,tangent.x);
-    p.add(egui::Shape::convex_polygon(vec![b,b-tangent*10.0+normal*5.0,b-tangent*10.0-normal*5.0],color,Stroke::NONE));
-    if animate && count>0 {
-        let speed=0.22+strength*0.65;
-        let count=(3.0+strength*8.0) as usize;
-        for i in 0..count {
-            let t=(phase*speed+i as f32/count as f32).fract();
-            let pos=Pos2::new(a.x+delta.x*t,a.y+delta.y*t*t*(3.0-2.0*t));
-            p.circle_filled(pos,2.0+strength*1.8,Color32::WHITE.gamma_multiply(0.85));
+impl RailPalette {
+    fn new(dark: bool) -> Self {
+        let rgb = Color32::from_rgb;
+        if dark {
+            Self {
+                request: rgb(0x38, 0xBD, 0xF8), response: rgb(0x34, 0xD3, 0x99),
+                failure: rgb(0xFB, 0x71, 0x85), amber: rgb(0xFB, 0xBF, 0x24),
+                surface: rgb(0x0D, 0x11, 0x17), selected: rgb(0x13, 0x19, 0x22),
+                border: rgb(0x2A, 0x37, 0x46), muted: rgb(0xA4, 0xB1, 0xC2),
+            }
+        } else {
+            Self {
+                request: rgb(0x07, 0x5D, 0x9F), response: rgb(0x0A, 0x72, 0x56),
+                failure: rgb(0xAC, 0x22, 0x3B), amber: rgb(0x89, 0x55, 0x08),
+                surface: rgb(0xF6, 0xF8, 0xFC), selected: rgb(0xE4, 0xED, 0xF8),
+                border: rgb(0xC2, 0xCE, 0xDD), muted: rgb(0x57, 0x64, 0x75),
+            }
         }
     }
-
 }
+
+#[derive(Default)]
+struct ChannelRow {
+    active: usize,
+    returning: usize,
+    failures: usize,
+    rate: Option<f64>,
+}
+
+fn channel_rows(
+    requests: &[Request],
+    rates: &BTreeMap<String, f64>,
+    since_snapshot_ms: u64,
+    fresh: bool,
+) -> BTreeMap<String, ChannelRow> {
+    let mut groups: BTreeMap<String, ChannelRow> = BTreeMap::new();
+    for req in requests {
+        if let Some(attempt) = req.active_attempt() {
+            let row = groups.entry(attempt.provider.clone()).or_default();
+            let rate = rates.get(&req.id).copied().filter(|_| fresh);
+            // A request's event timestamp can belong to an earlier attempt.
+            // For a retried request, only a new same-attempt byte delta supports
+            // showing return activity on the latest provider.
+            let one_dispatch = req.attempts.iter().filter(|a| a.index > 0).count() == 1;
+            if req.upstream_returning(since_snapshot_ms)
+                && (one_dispatch || rate.is_some_and(|r| r > 0.0))
+            {
+                row.returning += 1;
+            }
+            row.rate = if row.active == 0 { rate }
+                else { row.rate.zip(rate).map(|(total, rate)| total + rate) };
+            row.active += 1;
+        }
+        for attempt in req.attempts.iter().filter(|a| a.failed_dispatch()) {
+            groups.entry(attempt.provider.clone()).or_default().failures += 1;
+        }
+    }
+    groups
+}
+
+fn rate_label(value: Option<f64>, fresh: bool) -> String {
+    if !fresh { "快照 · 速率已过期".into() }
+    else if let Some(value) = value { format!("{value:.0} B/s") }
+    else { "速率暂不可测".into() }
+}
+
+fn paint_rails(
+    ui: &mut Ui,
+    groups: &BTreeMap<String, ChannelRow>,
+    selected: Option<&str>,
+    active_count: usize,
+    enqueue_count: usize,
+    fresh: bool,
+    motion: bool,
+    colors: RailPalette,
+) -> Option<String> {
+    let mut rows: Vec<_> = groups.iter().collect();
+    rows.sort_by(|(name_a, a), (name_b, b)| {
+        (selected == Some(name_b.as_str())).cmp(&(selected == Some(name_a.as_str())))
+            .then_with(|| b.active.cmp(&a.active))
+            .then_with(|| b.failures.cmp(&a.failures))
+            .then_with(|| name_a.cmp(name_b))
+    });
+    rows.truncate(RAIL_LIMIT);
+    let motion = motion && fresh && ui.style().animation_time > 0.0;
+    let time = ui.input(|i| i.time);
+    let phase = (time.rem_euclid(1.4) / 1.4) as f32;
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(visible_width(ui), 58.0 + RAIL_HEIGHT * rows.len().max(1) as f32),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter_at(rect);
+    let fg = ui.visuals().text_color();
+    let bus = rect.center().x;
+    let wire_left = rect.left() + 22.0;
+    let wire_right = rect.right() - 22.0;
+    let inner_left = rect.left() + 14.0;
+    let inner_right = rect.right() - 14.0;
+    let font = egui::FontId::proportional(12.0);
+    painter.rect_filled(rect, 12.0, colors.surface);
+    painter.rect_stroke(rect, 12.0, Stroke::new(1.0, colors.border), egui::StrokeKind::Inside);
+    painter.text(Pos2::new(inner_left, rect.top() + 18.0), egui::Align2::LEFT_CENTER,
+        format!("请求入口 {active_count}"), font.clone(), fg);
+    painter.text(Pos2::new(bus, rect.top() + 18.0), egui::Align2::CENTER_CENTER,
+        "HARBOR", egui::FontId::monospace(13.0), fg);
+    painter.text(Pos2::new(inner_right, rect.top() + 18.0), egui::Align2::RIGHT_CENTER,
+        "渠道 · 点击筛选", font.clone(), colors.muted);
+    let cutoff = rect.top() + 50.0;
+    if enqueue_count > 0 {
+        rail(&painter, bus - 5.0, wire_left, rect.top() + 39.0,
+            if fresh { colors.response } else { colors.muted }, true, None);
+        painter.text(Pos2::new(bus + 8.0, rect.top() + 39.0), egui::Align2::LEFT_CENTER,
+            format!("{enqueue_count} 条有近期下游入队"), font.clone(), colors.muted);
+    }
+    painter.hline(rect.left()..=rect.right(), cutoff, Stroke::new(1.0, colors.border));
+    if rows.is_empty() {
+        painter.text(rect.center() + Vec2::new(0.0, 18.0), egui::Align2::CENTER_CENTER,
+            "暂无已记录的渠道活动", font, colors.muted);
+        return None;
+    }
+    // The spine is a schematic gateway node, not a measured span.
+    let mut y = cutoff;
+    while y + 4.0 < rect.bottom() - 5.0 {
+        painter.line_segment([Pos2::new(bus, y), Pos2::new(bus, y + 4.0)], Stroke::new(1.0, colors.border));
+        y += 8.0;
+    }
+    let mut chosen = None;
+    for (i, (name, row)) in rows.into_iter().enumerate() {
+        let top = cutoff + i as f32 * RAIL_HEIGHT;
+        let rr = Rect::from_min_max(
+            Pos2::new(rect.left() + 4.0, top + 3.0),
+            Pos2::new(rect.right() - 4.0, top + RAIL_HEIGHT - 3.0),
+        );
+        let response = ui.interact(rr, ui.id().with(("live_provider_rail", name)), egui::Sense::click());
+        let is_selected = selected == Some(name.as_str());
+        let highlight = is_selected || response.hovered();
+        if response.clicked() { chosen = Some(name.clone()); }
+        response.on_hover_text(format!("筛选渠道 {name} · {}", rate_label(row.rate, fresh)));
+        if highlight {
+            painter.rect_filled(rr, 8.0, colors.selected.gamma_multiply(0.92));
+            painter.rect_stroke(rr, 8.0, Stroke::new(1.0, colors.request), egui::StrokeKind::Inside);
+        } else {
+            painter.hline(inner_left..=inner_right, top + RAIL_HEIGHT, Stroke::new(1.0, colors.border));
+        }
+        let longest_name = if rect.width() >= 950.0 { 26 } else { 18 };
+        let label = crate::widgets::short(name, longest_name);
+        painter.text(Pos2::new(inner_left, top + 15.0), egui::Align2::LEFT_CENTER, label, font.clone(), fg);
+        let counts = format!("{} 活跃 · {}", row.active, rate_label(row.rate, fresh));
+        painter.text(Pos2::new(inner_right, top + 15.0), egui::Align2::RIGHT_CENTER,
+            counts, egui::FontId::monospace(12.0), colors.muted);
+        if row.failures > 0 {
+            painter.text(Pos2::new(inner_left, top + 65.0), egui::Align2::LEFT_CENTER,
+                format!("× {} 次保留派发失败", row.failures), font.clone(), colors.failure);
+        }
+        let send = top + 35.0;
+        let back = top + 52.0;
+        let active = row.active > 0 && fresh;
+        let recent = row.returning > 0;
+        // No pulsing on idle/failed rows. Limit repaint pressure to one
+        // selected lane, or one representative live lane if none is selected.
+        let animate = motion && active && recent && (is_selected || (selected.is_none() && i == 0));
+        if animate { ui.ctx().request_repaint_after(Duration::from_millis(55)); }
+        if row.active > 0 {
+            rail(&painter, wire_left, wire_right, send,
+                if active { colors.request } else { colors.muted }, false, animate.then_some(phase));
+        }
+        if recent {
+            // Only the upstream half is drawn here. Downstream enqueue is a
+            // separate gateway observation in the header, not client receipt.
+            rail(&painter, wire_right, bus + 5.0, back,
+                if active { colors.response } else { colors.muted }, true,
+                animate.then_some(phase));
+        }
+        painter.circle_filled(Pos2::new(bus, send), 2.5,
+            if active { colors.request } else { colors.border });
+        painter.circle_filled(Pos2::new(bus, back), 2.5,
+            if recent && active { colors.response } else { colors.border });
+    }
+    if groups.len() > RAIL_LIMIT { ui.small(format!("画布最多 {RAIL_LIMIT} 个渠道，可用下方筛选查看其余。")); }
+    chosen
+}
+
+fn rail(
+    p: &egui::Painter,
+    from: f32,
+    to: f32,
+    y: f32,
+    color: Color32,
+    dashed: bool,
+    phase: Option<f32>,
+) {
+    let direction = (to - from).signum();
+    if dashed {
+        let length = (to - from).abs() - 5.0;
+        let mut offset = 0.0;
+        while offset < length {
+            p.line_segment([
+                Pos2::new(from + direction * offset, y),
+                Pos2::new(from + direction * (offset + 7.0_f32).min(length), y),
+            ], Stroke::new(1.5, color));
+            offset += 13.0;
+        }
+    } else {
+        p.line_segment([Pos2::new(from, y), Pos2::new(to, y)], Stroke::new(1.5, color));
+    }
+    p.add(egui::Shape::convex_polygon(vec![
+        Pos2::new(to, y), Pos2::new(to - direction * 7.0, y - 3.5),
+        Pos2::new(to - direction * 7.0, y + 3.5),
+    ], color, Stroke::NONE));
+    if let Some(t) = phase {
+        let head = from + (to - from) * t;
+        let limit = (head - from).abs();
+        for (extent, alpha) in [(40.0_f32, 0.13), (22.0, 0.30), (9.0, 0.61)] {
+            p.line_segment([
+                Pos2::new(head - direction * extent.min(limit), y), Pos2::new(head, y),
+            ], Stroke::new(3.2, color.gamma_multiply(alpha)));
+        }
+        p.circle_filled(Pos2::new(head, y), 2.2, color);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,6 +707,35 @@ mod tests {
         });
         row.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         serde_json::from_value(row).unwrap()
+    }
+
+    #[test]
+    fn flow_routes_do_not_invent_failed_or_returning_attempts() {
+        let retried = request_with(serde_json::json!({
+            "status": "responding", "last_upstream_ms": 0, "upstream_bytes": 137,
+            "attempts": [
+                {"provider":"admission", "model":"m", "index":0, "status":"failed"},
+                {"provider":"first", "model":"m", "index":1, "status":"rate_limited"},
+                {"provider":"second", "model":"m", "index":2, "status":"upstream_ready"}
+            ]
+        }));
+        let mut rates = BTreeMap::new();
+        let groups = channel_rows(std::slice::from_ref(&retried), &rates, 0, true);
+        assert!(!groups.contains_key("admission"));
+        assert_eq!((groups["first"].active, groups["first"].failures), (0, 1));
+        assert_eq!((groups["second"].active, groups["second"].returning), (1, 0));
+        assert_eq!(groups["second"].rate, None);
+        rates.insert(retried.id.clone(), 12.0);
+        let groups = channel_rows(std::slice::from_ref(&retried), &rates, 0, true);
+        assert_eq!(groups["second"].returning, 1);
+        assert_eq!(groups["second"].rate, Some(12.0));
+        let groups = channel_rows(std::slice::from_ref(&retried), &rates, 0, false);
+        assert_eq!(groups["second"].returning, 0);
+        assert_eq!(groups["second"].rate, None);
+        assert_eq!(same_attempt_rate(&retried, &retried, 2.0), Some(0.0));
+        let mut legacy = retried.clone();
+        legacy.upstream_bytes = None;
+        assert_eq!(same_attempt_rate(&legacy, &retried, 2.0), None);
     }
 
     #[test]

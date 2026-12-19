@@ -4,7 +4,11 @@
 use crate::kernel::i18n;
 use crate::gateway::{AnalyticsView, ModelUsageDay, Snapshot, TaskView, UsageView};
 use crate::theme::*;
-use crate::widgets::*;
+use crate::widgets::{ago, data_table, fmt_latency, fmt_num, fmt_uptime, short};
+use super::trace_page::observation_skin::{
+    self as skin, badge, bar_chart, card, divider, fetch_freshness, hbar, kv,
+    muted, page_header, primary_button, section_title, segmented, stat_grid,
+};
 use egui::{Align, Frame, Label, Layout, Margin, RichText, Ui, Vec2};
 use egui_extras::Column;
 
@@ -47,7 +51,7 @@ pub fn show(
                         refresh = true;
                     }
                     if loading {
-                        ui.label(RichText::new(i18n::t("加载中…")).small().color(TEXT_MUTED));
+                        ui.label(RichText::new(i18n::t("加载中…")).small().color(skin::color(ui, TEXT_MUTED)));
                     }
                 },
             );
@@ -59,7 +63,7 @@ pub fn show(
                     muted(ui, &i18n::tf("上次成功读取：{} 秒前", &[&t.elapsed().as_secs()]));
                 }
                 if let Some(e) = usage_err {
-                    ui.colored_label(AMBER, i18n::tf("用量读取失败：{}", &[&e]));
+                    ui.colored_label(skin::color(ui, AMBER), i18n::tf("用量读取失败：{}", &[&e]));
                 }
             }
             egui::ScrollArea::vertical()
@@ -149,7 +153,7 @@ fn tab_usage(
             .header(30.0, |mut h| {
                 for t in [i18n::t("日期"), i18n::t("请求"), i18n::t("成功"), i18n::t("错误"), "token"] {
                     h.col(|ui| {
-                        ui.label(RichText::new(t).size(12.0).strong().color(TEXT));
+                        ui.label(RichText::new(t).size(12.0).strong().color(skin::color(ui, TEXT)));
                     });
                 }
             })
@@ -165,7 +169,7 @@ fn tab_usage(
                         ui.label(
                             RichText::new(fmt_num(d.errors))
                                 .size(11.5)
-                                .color(if d.errors > 0 { RED } else { TEXT_MUTED }),
+                                .color(skin::color(ui, if d.errors > 0 { RED } else { TEXT_MUTED })),
                         );
                     });
                     row.col(|ui| muted(ui, &fmt_num(d.tokens())));
@@ -329,11 +333,13 @@ fn daily_model_usage(
                 });
             }
         } else {
+            // Do not draw empty column tracks below a short model result in graphite.
+            let body_height = if skin::dark(ui) { (rows.len() as f32 * 42.0 + 12.0).min(240.0) } else { 240.0 };
             data_table(ui, "daily-model-usage", &[
                 Column::initial(w * 0.28), Column::initial(w * 0.10),
                 Column::initial(w * 0.11), Column::initial(w * 0.11),
                 Column::initial(w * 0.12), Column::initial(w * 0.11), Column::remainder(),
-            ], 240.0)
+            ], body_height)
                 .header(28.0, |mut h| {
                     h.col(|ui| { ui.strong(i18n::t("模型 / 供应商")); });
                     for title in ["请求数", "输入 Token", "输出 Token", "已记录合计", "上游实报", "本地估算"] {
@@ -361,7 +367,7 @@ fn daily_model_usage(
 
 fn select_usage_date(ui: &mut Ui, aui: &mut AnalyticsUi, date: &str, today: &str) {
     let label = if date == today { format!("{} {date}", i18n::t("今天")) } else { date.into() };
-    if ui.selectable_label(aui.model_usage_date.as_deref().unwrap_or(today) == date, label).clicked() {
+    if skin::selection_label(ui, aui.model_usage_date.as_deref().unwrap_or(today) == date, label).clicked() {
         aui.model_usage_date = (date != today).then(|| date.to_owned());
     }
 }
@@ -452,7 +458,7 @@ fn tab_tasks(ui: &mut Ui, tasks: Option<&Vec<TaskView>>, aui: &mut AnalyticsUi) 
                 i18n::t("最近"),
             ] {
                 h.col(|ui| {
-                    ui.label(RichText::new(t).size(12.0).strong().color(TEXT));
+                    ui.label(RichText::new(t).size(12.0).strong().color(skin::color(ui, TEXT)));
                 });
             }
         })
@@ -480,7 +486,7 @@ fn tab_tasks(ui: &mut Ui, tasks: Option<&Vec<TaskView>>, aui: &mut AnalyticsUi) 
                     ui.label(
                         RichText::new(fmt_num(t.error_count))
                             .size(11.5)
-                            .color(if t.error_count > 0 { RED } else { TEXT_MUTED }),
+                            .color(skin::color(ui, if t.error_count > 0 { RED } else { TEXT_MUTED })),
                     );
                 });
                 row.col(|ui| muted(ui, &fmt_latency(Some(t.avg_latency_ms))));
@@ -579,7 +585,7 @@ fn tab_models(ui: &mut Ui, analytics: Option<&AnalyticsView>) {
             .header(28.0, |mut h| {
                 for t in [i18n::t("模型"), i18n::t("错误次数")] {
                     h.col(|ui| {
-                        ui.label(RichText::new(t).size(12.0).strong().color(TEXT));
+                        ui.label(RichText::new(t).size(12.0).strong().color(skin::color(ui, TEXT)));
                     });
                 }
             })
@@ -590,7 +596,7 @@ fn tab_models(ui: &mut Ui, analytics: Option<&AnalyticsView>) {
                         ui.add(Label::new(RichText::new(m.as_str()).size(12.0)).truncate());
                     });
                     row.col(|ui| {
-                        ui.label(RichText::new(fmt_num(*n)).size(11.5).color(RED));
+                        ui.label(RichText::new(fmt_num(*n)).size(11.5).color(skin::color(ui, RED)));
                     });
                 });
             });

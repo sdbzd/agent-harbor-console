@@ -296,7 +296,7 @@ fn show_catalog(ui: &mut Ui, models: &[ModelView], loading: bool, err: Option<&s
             if loading { ui.spinner(); }
         });
         if let Some(e) = err {
-            ui.colored_label(g::AMBER, ctl_text("数据未刷新，目录可用性未知", "Refresh failed; current catalog availability is unknown."))
+            ui.colored_label(palette.amber, ctl_text("数据未刷新，目录可用性未知", "Refresh failed; current catalog availability is unknown."))
                 .on_hover_text(e);
         }
         control_card(ui, |ui| {
@@ -304,7 +304,7 @@ fn show_catalog(ui: &mut Ui, models: &[ModelView], loading: bool, err: Option<&s
                 ui.add_sized([ui.available_width().min(260.0), 29.0],
                     egui::TextEdit::singleline(&mut mui.search).hint_text(i18n::t("筛选模型名或提供方…")));
                 ui.label(RichText::new(ctl_text("按精确模型 ID 归组，不代表路由顺序", "Exact model ID groups, not dispatch order."))
-                    .small().color(g::TEXT_MUTED));
+                    .small().color(palette.text_muted));
             });
         });
         ui.add_space(8.0);
@@ -313,7 +313,7 @@ fn show_catalog(ui: &mut Ui, models: &[ModelView], loading: bool, err: Option<&s
             let label = if loading { i18n::t("加载中…") }
                 else if err.is_some() { ctl_text("没有可核实的模型目录", "No verified model catalog.") }
                 else { i18n::t("没有匹配的模型") };
-            ui.label(RichText::new(label).color(g::TEXT_MUTED));
+            ui.label(RichText::new(label).color(palette.text_muted));
             return;
         }
         let rows = groups.iter().collect::<Vec<_>>();
@@ -328,11 +328,11 @@ fn show_catalog(ui: &mut Ui, models: &[ModelView], loading: bool, err: Option<&s
             let max_h = ui.available_height().clamp(140.0, table_height);
             let table = crate::widgets::data_table(ui, "model_catalog_groups", &cols, max_h).sense(Sense::click());
             let table = table.header(28.0, |mut header| {
-                header.col(|ui| { ui.label(RichText::new(ctl_text("模型 ID", "Model ID")).small().color(g::TEXT_MUTED)); });
+                header.col(|ui| { ui.label(RichText::new(ctl_text("模型 ID", "Model ID")).small().color(palette.text_muted)); });
                 if wide {
-                    header.col(|ui| { ui.label(RichText::new(ctl_text("目录渠道", "Catalog providers")).small().color(g::TEXT_MUTED)); });
+                    header.col(|ui| { ui.label(RichText::new(ctl_text("目录渠道", "Catalog providers")).small().color(palette.text_muted)); });
                 }
-                header.col(|ui| { ui.label(RichText::new(ctl_text("目录可用", "Catalog available")).small().color(g::TEXT_MUTED)); });
+                header.col(|ui| { ui.label(RichText::new(ctl_text("目录可用", "Catalog available")).small().color(palette.text_muted)); });
             });
             table.body(|body| {
                 body.rows(33.0, rows.len(), |mut row| {
@@ -341,10 +341,10 @@ fn show_catalog(ui: &mut Ui, models: &[ModelView], loading: bool, err: Option<&s
                     let (ready, unknown) = catalog_summary(providers);
                     row.col(|ui| {
                         ui.add(Label::new(RichText::new(*id).monospace()
-                            .color(if selected { g::PRIMARY } else { g::TEXT })).truncate()).on_hover_text(*id);
+                            .color(if selected { palette.primary } else { palette.text })).truncate()).on_hover_text(*id);
                     });
                     if wide {
-                        row.col(|ui| { ui.label(RichText::new(providers.len().to_string()).monospace().color(g::TEXT)); });
+                        row.col(|ui| { ui.label(RichText::new(providers.len().to_string()).monospace().color(palette.text)); });
                     }
                     row.col(|ui| {
                         let value = if unknown == providers.len() { "—".into() } else { format!("{ready}/{}", providers.len()) };
@@ -353,7 +353,7 @@ fn show_catalog(ui: &mut Ui, models: &[ModelView], loading: bool, err: Option<&s
                         } else {
                             ctl_text("表示目录状态，不保证实际派发", "Catalog status does not guarantee dispatch.").into()
                         };
-                        ui.label(RichText::new(value).monospace().color(if ready > 0 { g::GREEN } else { g::TEXT_MUTED }))
+                        ui.label(RichText::new(value).monospace().color(if ready > 0 { palette.green } else { palette.text_muted }))
                             .on_hover_text(help);
                     });
                     if row.response().clicked() {
@@ -367,7 +367,7 @@ fn show_catalog(ui: &mut Ui, models: &[ModelView], loading: bool, err: Option<&s
                 ui.add_space(8.0);
                 control_card(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&id).monospace().strong().color(g::TEXT));
+                        ui.label(RichText::new(&id).monospace().strong().color(palette.text));
                         if ui.button(ctl_text("管理这些渠道", "Manage matching deployments")).clicked() {
                             mui.search = id.clone();
                             mui.provider = None;
@@ -376,12 +376,12 @@ fn show_catalog(ui: &mut Ui, models: &[ModelView], loading: bool, err: Option<&s
                         }
                     });
                     ui.label(RichText::new(ctl_text("回退顺序看策略，实际命中看请求轨迹", "See Strategy for fallback order and Trace for actual dispatches."))
-                        .small().color(g::TEXT_MUTED));
+                        .small().color(palette.text_muted));
                     egui::ScrollArea::vertical().id_salt("catalog-providers").max_height(118.0).show(ui, |ui| {
                         for (&p, &status) in routes {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(p);
-                                let color = if status == CatalogHealth::Ready { g::GREEN } else { g::TEXT_MUTED };
+                                let color = if status == CatalogHealth::Ready { palette.green } else { palette.text_muted };
                                 ui.label(RichText::new(catalog_status_text(status)).small().color(color));
                             });
                         }

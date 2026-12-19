@@ -3,8 +3,8 @@
 
 use crate::kernel::i18n;
 use crate::gateway::{CircuitView, DashboardRange, DayView, HeatRange, RtkView, Snapshot, UsageView};
-use crate::theme::*;
-use crate::widgets::*;
+use crate::theme::{self, graphite as g, *};
+use crate::widgets::{self, fmt_num, fmt_tokens, fmt_uptime, status_dot};
 use egui::{
     Align, Color32, CornerRadius, Frame, Label, Layout, Margin, Pos2, Rect, RichText, Sense,
     Stroke, Ui, Vec2,
@@ -12,6 +12,150 @@ use egui::{
 
 /// 空日格（无数据）
 const EMPTY: Color32 = Color32::from_rgb(0xEE, 0xF0, 0xF2);
+const GRAPHITE_ALERT: Color32 = Color32::from_rgb(0x26, 0x17, 0x1D);
+const GRAPHITE_ALERT_BORDER: Color32 = Color32::from_rgb(0x5E, 0x31, 0x3E);
+const GRAPHITE_BAR: Color32 = Color32::from_rgb(0x39, 0x69, 0x82);
+
+// Keep the shared light widgets unchanged. These dashboard surfaces follow
+// the real Settings preference instead of introducing a second dashboard.
+fn graphite(ui: &Ui) -> bool {
+    theme::prefers_graphite(ui.ctx())
+}
+
+fn ink(ui: &Ui, light: Color32) -> Color32 {
+    if !graphite(ui) { return light; }
+    match light {
+        TEXT => g::TEXT,
+        TEXT_MUTED | GRAY => g::TEXT_MUTED,
+        BORDER => g::BORDER,
+        PRIMARY | BLUE => g::PRIMARY,
+        GREEN => g::GREEN,
+        AMBER => g::AMBER,
+        RED => g::RED,
+        other => other,
+    }
+}
+
+fn page(ui: &mut Ui, render: impl FnOnce(&mut Ui)) {
+    if !graphite(ui) { return widgets::page(ui, render); }
+    Frame::new().fill(g::BG).show(ui, |ui| {
+        g::scope(ui, |ui| widgets::page(ui, render));
+    });
+}
+
+fn card(ui: &mut Ui, render: impl FnOnce(&mut Ui)) {
+    if !graphite(ui) { return widgets::card(ui, render); }
+    Frame::new()
+        .fill(g::CARD)
+        .stroke(Stroke::new(1.0, g::BORDER))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(16, 12))
+        .show(ui, render);
+}
+
+fn section_card(ui: &mut Ui, render: impl FnOnce(&mut Ui)) {
+    card(ui, |ui| { ui.set_width(ui.available_width()); render(ui); });
+}
+
+fn muted(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).small().color(ink(ui, TEXT_MUTED)));
+}
+
+fn section_title(ui: &mut Ui, title: &str, hint: &str) {
+    if !graphite(ui) { return widgets::section_title(ui, title, hint); }
+    ui.label(RichText::new(title).size(15.0).strong().color(g::TEXT));
+    if !hint.is_empty() { muted(ui, hint); }
+}
+
+fn page_header(ui: &mut Ui, title: &str, render: impl FnOnce(&mut Ui)) {
+    if !graphite(ui) { return widgets::page_header(ui, title, "", render); }
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).size(23.0).strong().color(g::TEXT));
+        ui.with_layout(Layout::right_to_left(Align::Center), render);
+    });
+    ui.add_space(4.0);
+}
+
+fn refresh_button(ui: &mut Ui, label: &str) -> egui::Response {
+    if !graphite(ui) { return widgets::primary_button(ui, label); }
+    ui.add(egui::Button::new(RichText::new(label).color(g::TEXT))
+        .fill(g::SECONDARY)
+        .stroke(Stroke::new(1.0, g::BORDER))
+        .corner_radius(CornerRadius::same(7)))
+}
+
+fn segmented(ui: &mut Ui, labels: &[&str], active: usize) -> usize {
+    if !graphite(ui) { return widgets::segmented(ui, labels, active); }
+    let mut selected = active;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for (index, label) in labels.iter().enumerate() {
+            let current = index == active;
+            let control = egui::Button::new(RichText::new(*label).size(12.0)
+                    .color(if current { g::ON_ACCENT } else { g::TEXT_MUTED }))
+                .fill(if current { g::PRIMARY } else { g::CARD })
+                .stroke(Stroke::new(1.0, if current { g::PRIMARY } else { g::BORDER }))
+                .min_size(Vec2::new(44.0, 28.0))
+                .corner_radius(CornerRadius::same(7));
+            if ui.add(control).clicked() { selected = index; }
+        }
+    });
+    selected
+}
+
+fn stat_card(ui: &mut Ui, width: f32, label: &str, value: &str, sub: &str, color: Color32) {
+    if !graphite(ui) { return widgets::stat_card(ui, width, label, value, sub, color); }
+    card(ui, |ui| {
+        ui.set_width((width - 34.0).max(40.0));
+        ui.label(RichText::new(label).size(12.5).color(g::TEXT_MUTED));
+        ui.add_space(3.0);
+        ui.add(Label::new(RichText::new(value).monospace().size(28.0).strong()
+            .color(ink(ui, color))).truncate()).on_hover_text(value);
+        if sub.is_empty() { ui.add_space(13.0); } else { muted(ui, sub); }
+    });
+}
+
+fn stat_grid(ui: &mut Ui, stats: &[(&str, String, String, Color32)]) {
+    if !graphite(ui) { return widgets::stat_grid(ui, stats); }
+    let columns = if ui.available_width() >= 850.0 { 4 }
+        else if ui.available_width() >= 360.0 { 2 } else { 1 };
+    for row in stats.chunks(columns) {
+        ui.columns(columns, |panels| {
+            for (index, (label, value, sub, color)) in row.iter().enumerate() {
+                let width = panels[index].available_width();
+                stat_card(&mut panels[index], width, label, value, sub, *color);
+            }
+        });
+        ui.add_space(9.0);
+    }
+}
+
+fn metric_strip(ui: &mut Ui, width: f32, ratio: f32, color: Color32) {
+    if !graphite(ui) {
+        widgets::metric_strip(ui, width, ratio, color);
+        return;
+    }
+    let (box_rect, _) = ui.allocate_exact_size(Vec2::new(width.max(1.0), 10.0), Sense::hover());
+    let track = Rect::from_center_size(box_rect.center(), Vec2::new(box_rect.width(), 4.0));
+    ui.painter().rect_filled(track, 2.0, g::RAISED);
+    let value_width = track.width() * ratio.clamp(0.0, 1.0);
+    if value_width > 0.0 {
+        ui.painter().rect_filled(Rect::from_min_size(track.min, Vec2::new(value_width, 4.0)), 2.0, ink(ui, color));
+    }
+}
+
+fn fetch_freshness<T>(ui: &mut Ui, data: &crate::gateway::Fetcher<T>) {
+    if !graphite(ui) { return widgets::fetch_freshness(ui, data); }
+    ui.horizontal_wrapped(|ui| {
+        if data.loading { ui.spinner(); }
+        if let Some(at) = data.loaded_at {
+            muted(ui, &i18n::tf("上次成功读取：{} 秒前", &[&at.elapsed().as_secs()]));
+        }
+        if let Some(error) = data.err.as_deref() {
+            ui.colored_label(g::AMBER, i18n::t("读取失败")).on_hover_text(error);
+        }
+    });
+}
 
 pub fn show(
     ui: &mut Ui,
@@ -33,9 +177,9 @@ pub fn show(
     // Preserve the shared page's floating scrollbar; keep only the selected
     // usage scope and actionable gateway state above the fold.
     page(ui, |ui| {
-        page_header(ui, i18n::t("仪表盘"), "", |ui| {
-            if primary_button(ui, i18n::t("刷新")).clicked() { refresh = true; }
-            if loading { ui.label(RichText::new(i18n::t("加载中…")).small().color(TEXT_MUTED)); }
+        page_header(ui, i18n::t("仪表盘"), |ui| {
+            if refresh_button(ui, i18n::t("刷新")).clicked() { refresh = true; }
+            if loading { muted(ui, i18n::t("加载中…")); }
         });
         if let Some(e) = err {
             err_banner(ui, e);
@@ -49,7 +193,7 @@ pub fn show(
         ui.add_space(8.0);
         let usage = usage.filter(|view| view.range == *range);
         if let Some(e) = usage_err {
-            ui.colored_label(AMBER, i18n::t("读取失败")).on_hover_text(i18n::tf("用量读取失败：{}", &[&e]));
+            ui.colored_label(ink(ui, AMBER), i18n::t("读取失败")).on_hover_text(i18n::tf("用量读取失败：{}", &[&e]));
         }
         if loading && usage.is_none() {
             muted(ui, i18n::t("正在读取所选范围…"));
@@ -159,7 +303,8 @@ fn usage_overview(
             } else {
                 draw_daily_tokens(ui, crate::gateway::last_days(buckets, days));
             }
-            ui.label(RichText::new("ⓘ").color(TEXT_MUTED)).on_hover_text(i18n::t("兼容窗口：网关旧汇总可能包含额外一个边界日。"));
+            ui.label(RichText::new("?").color(ink(ui, TEXT_MUTED)))
+                .on_hover_text(i18n::t("兼容窗口：网关旧汇总可能包含额外一个边界日。"));
         }
     });
 }
@@ -174,7 +319,7 @@ fn draw_daily_tokens(ui: &mut Ui, days: &[DayView]) {
     let p = ui.painter_at(rect);
     let area = Rect::from_min_max(rect.left_top() + Vec2::new(0.0, 8.0), rect.right_bottom() - Vec2::new(0.0, 20.0));
     let unit = area.width() / count.max(1) as f32;
-    p.hline(area.left()..=area.right(), area.bottom(), Stroke::new(1.0, BORDER));
+    p.hline(area.left()..=area.right(), area.bottom(), Stroke::new(1.0, ink(ui, BORDER)));
     for (index, day) in days.iter().enumerate() {
         let left = area.left() + index as f32 * unit;
         let hit = Rect::from_min_size(Pos2::new(left, area.top()), Vec2::new(unit, area.height()));
@@ -185,7 +330,8 @@ fn draw_daily_tokens(ui: &mut Ui, days: &[DayView]) {
         if bar_height > 0.0 {
             p.rect_filled(
                 Rect::from_min_size(Pos2::new(left, area.bottom() - bar_height), Vec2::new(w, bar_height)),
-                1.0, if response.hovered() { PRIMARY } else { BLUE.gamma_multiply(0.66) },
+                1.0, if response.hovered() { ink(ui, PRIMARY) }
+                    else if graphite(ui) { GRAPHITE_BAR } else { BLUE.gamma_multiply(0.66) },
             );
         }
         response.on_hover_text(format!("{} · {} Token", day.date, fmt_num(t)));
@@ -193,12 +339,12 @@ fn draw_daily_tokens(ui: &mut Ui, days: &[DayView]) {
     let font = egui::FontId::monospace(10.0);
     if let Some(first) = days.first() {
         p.text(Pos2::new(rect.left(), rect.bottom() - 3.0), egui::Align2::LEFT_BOTTOM,
-            first.date.get(5..).unwrap_or(&first.date), font.clone(), TEXT_MUTED);
+            first.date.get(5..).unwrap_or(&first.date), font.clone(), ink(ui, TEXT_MUTED));
     }
     if count > 1 {
         let last = &days[count - 1];
         p.text(Pos2::new(rect.right(), rect.bottom() - 3.0), egui::Align2::RIGHT_BOTTOM,
-            last.date.get(5..).unwrap_or(&last.date), font, TEXT_MUTED);
+            last.date.get(5..).unwrap_or(&last.date), font, ink(ui, TEXT_MUTED));
     }
 }
 
@@ -228,6 +374,7 @@ fn channel_overview(ui: &mut Ui, snap: &Snapshot) {
             .then_with(|| a.name.cmp(&b.name)));
         for provider in providers.iter().take(5) {
             let (status, color) = provider_status_meta(&provider.computed_status);
+            let color = ink(ui, color);
             ui.horizontal_wrapped(|ui| {
                 status_dot(ui, color);
                 ui.add(Label::new(RichText::new(&provider.name).strong()).truncate()).on_hover_text(&provider.name);
@@ -287,7 +434,7 @@ fn rtk_card(ui: &mut Ui, rtk: Option<&RtkView>) {
             ui.label(
                 RichText::new(st)
                     .small()
-                    .color(if r.enabled { GREEN } else { TEXT_MUTED }),
+                    .color(ink(ui, if r.enabled { GREEN } else { TEXT_MUTED })),
             );
         });
         ui.add_space(8.0);
@@ -376,8 +523,9 @@ fn health_snapshot(ui: &mut Ui, snap: &Snapshot) {
         ui.add_space(8.0);
 
         // 状态条：按供应商数比例分配
+        let height = if graphite(ui) { 4.0 } else { 8.0 };
         let (rect, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::hover());
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
         if total > 0 {
             let mut x = rect.left();
             for (_, c, color) in items {
@@ -388,12 +536,12 @@ fn health_snapshot(ui: &mut Ui, snap: &Snapshot) {
                 ui.painter().rect_filled(
                     Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(w, rect.height())),
                     0.0,
-                    color,
+                    ink(ui, color),
                 );
                 x += w;
             }
         } else {
-            ui.painter().rect_filled(rect, 0.0, BORDER);
+            ui.painter().rect_filled(rect, 0.0, ink(ui, BORDER));
         }
 
         ui.add_space(9.0);
@@ -402,8 +550,8 @@ fn health_snapshot(ui: &mut Ui, snap: &Snapshot) {
             for (label, c, color) in items {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
-                    status_dot(ui, color);
-                    ui.label(RichText::new(format!("{label} {c}")).small().color(TEXT));
+                    status_dot(ui, ink(ui, color));
+                    ui.label(RichText::new(format!("{label} {c}")).small().color(ink(ui, TEXT)));
                 });
             }
         });
@@ -570,19 +718,17 @@ fn heatmap(ui: &mut Ui, cells: &[(String, u64)]) {
             ),
             Vec2::splat(cell),
         );
-        p.rect_filled(cr, 2.0, level_color(*v, max));
+        p.rect_filled(cr, 2.0, level_color(*v, max, graphite(ui)));
         ui.interact(cr, ui.id().with(("heat", i)), Sense::hover())
             .on_hover_text(i18n::tf("{} · {} 次请求", &[&label, &v]));
     }
 }
 
 /// 4 档绿色（0 为浅灰）
-fn level_color(v: u64, max: u64) -> Color32 {
-    if v == 0 {
-        return EMPTY;
-    }
+fn level_color(v: u64, max: u64, dark: bool) -> Color32 {
+    if v == 0 { return if dark { g::RAISED } else { EMPTY }; }
     let t = v as f64 / max as f64;
-    match if t < 0.25 {
+    let band = if t < 0.25 {
         0
     } else if t < 0.5 {
         1
@@ -590,7 +736,16 @@ fn level_color(v: u64, max: u64) -> Color32 {
         2
     } else {
         3
-    } {
+    };
+    if dark {
+        return [
+            Color32::from_rgb(0x20, 0x49, 0x3E),
+            Color32::from_rgb(0x26, 0x73, 0x58),
+            Color32::from_rgb(0x2B, 0x9B, 0x74),
+            g::GREEN,
+        ][band];
+    }
+    match band {
         0 => Color32::from_rgb(0xBB, 0xF7, 0xD0),
         1 => Color32::from_rgb(0x86, 0xEF, 0xAC),
         2 => Color32::from_rgb(0x4A, 0xDE, 0x80),
@@ -604,7 +759,7 @@ fn heat_legend(ui: &mut Ui) {
         muted(ui, i18n::t("少"));
         for v in 0u64..=4 {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
-            ui.painter().rect_filled(rect, 2.0, level_color(v, 4));
+            ui.painter().rect_filled(rect, 2.0, level_color(v, 4, graphite(ui)));
         }
         muted(ui, i18n::t("多"));
     });
@@ -717,16 +872,16 @@ fn dist_row(ui: &mut Ui, model: &str, provider: &str, value: u64, max: f64, labe
     ui.horizontal(|ui| {
         ui.add_sized(
             [name_w, 18.0],
-            Label::new(RichText::new(model).small().color(TEXT)).truncate(),
+            Label::new(RichText::new(model).small().color(ink(ui, TEXT))).truncate(),
         );
         ui.add_sized(
             [prov_w, 18.0],
-            Label::new(RichText::new(provider).small().color(TEXT_MUTED)).truncate(),
+            Label::new(RichText::new(provider).small().color(ink(ui, TEXT_MUTED))).truncate(),
         );
         metric_strip(ui, bar_w, ratio, BLUE);
         ui.add_sized(
             [val_w, 18.0],
-            Label::new(RichText::new(label).small().color(TEXT_MUTED)),
+            Label::new(RichText::new(label).small().color(ink(ui, TEXT_MUTED))),
         );
     });
 }
@@ -735,14 +890,14 @@ fn dist_row(ui: &mut Ui, model: &str, provider: &str, value: u64, max: f64, labe
 
 fn err_banner(ui: &mut Ui, e: &str) {
     Frame::new()
-        .fill(Color32::from_rgb(0xFE, 0xF2, 0xF2))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0xFE, 0xCA, 0xCA)))
+        .fill(if graphite(ui) { GRAPHITE_ALERT } else { Color32::from_rgb(0xFE, 0xF2, 0xF2) })
+        .stroke(Stroke::new(1.0, if graphite(ui) { GRAPHITE_ALERT_BORDER } else { Color32::from_rgb(0xFE, 0xCA, 0xCA) }))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.collapsing(i18n::t("网关请求失败"), |ui| {
-                ui.label(RichText::new(e).small().color(RED));
+                ui.label(RichText::new(e).small().color(ink(ui, RED)));
             });
         });
 }
@@ -783,18 +938,18 @@ pub fn breaker_alert(circuits: Option<&Vec<CircuitView>>) -> Option<BreakerAlert
 /// 重置/强制操作留在「可靠性」页（单一控制点，不在首页重复）。
 fn breaker_alert_card(ui: &mut Ui, alert: &BreakerAlert) {
     Frame::new()
-        .fill(Color32::from_rgb(0xFF, 0xF2, 0xF2))
-        .stroke(Stroke::new(1.0, Color32::from_rgb(0xFE, 0xCA, 0xCA)))
+        .fill(if graphite(ui) { GRAPHITE_ALERT } else { Color32::from_rgb(0xFF, 0xF2, 0xF2) })
+        .stroke(Stroke::new(1.0, if graphite(ui) { GRAPHITE_ALERT_BORDER } else { Color32::from_rgb(0xFE, 0xCA, 0xCA) }))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::same(14))
         .show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.label(RichText::new("⚠").color(RED).heading());
+            status_dot(ui, ink(ui, RED));
             ui.label(
                 RichText::new(i18n::t("模型级熔断开启中"))
                     .strong()
-                    .color(RED),
+                    .color(ink(ui, RED)),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
@@ -802,30 +957,30 @@ fn breaker_alert_card(ui: &mut Ui, alert: &BreakerAlert) {
                         "详情与重置见「可靠性」页",
                     ))
                     .small()
-                    .color(TEXT_MUTED),
+                    .color(ink(ui, TEXT_MUTED)),
                 );
             });
         });
         ui.add_space(6.0);
         for (key, n) in &alert.open {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(i18n::t("已打开")).small().color(RED));
+                ui.label(RichText::new(i18n::t("已打开")).small().color(ink(ui, RED)));
                 ui.label(RichText::new(key).small().strong());
                 ui.label(
                     RichText::new(format!("{}{}", i18n::t("连败"), n))
                         .small()
-                        .color(RED),
+                        .color(ink(ui, RED)),
                 );
             });
         }
         for (key, n) in &alert.half_open {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(i18n::t("半开探测中")).small().color(AMBER));
+                ui.label(RichText::new(i18n::t("半开探测中")).small().color(ink(ui, AMBER)));
                 ui.label(RichText::new(key).small().strong());
                 ui.label(
                     RichText::new(format!("{}{}", i18n::t("连败"), n))
                         .small()
-                        .color(AMBER),
+                        .color(ink(ui, AMBER)),
                 );
             });
         }

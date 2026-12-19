@@ -429,6 +429,7 @@ impl App {
             .find_map(|a| Page::from_arg(a))
             .unwrap_or(Page::Dashboard);
         let stt = kernel::store::settings::load();
+        theme::set_graphite(&ctx, stt.graphite());
         // One deployment directory for executable and local config, with explicit overrides first.
         let cfg_dir = args
             .iter().filter(|a| !a.contains("://"))
@@ -1794,7 +1795,7 @@ impl eframe::App for App {
                 }
             }
             Page::Analytics => {
-                let refresh = analytics_page::show(
+                let refresh = theme::graphite::page(ui, |ui| analytics_page::show(
                     ui,
                     &snap,
                     self.analytics.as_ref(),
@@ -1809,19 +1810,20 @@ impl eframe::App for App {
                     self.usage_err.as_deref(),
                     self.usage_loaded_at,
                     &mut self.aui,
-                );
+                ));
                 if refresh {
                     self.refresh_analytics_tab();
                 }
             }
             Page::LiveFlow => {
-                Frame::new().fill(theme::graphite::BG).show(ui, |ui| {
-                    ui.set_min_size(ui.available_size());
-                    theme::graphite::scope(ui, |ui| self.live_flow.show(ui, &self.base_url));
+                theme::graphite::page(ui, |ui| {
+                    Frame::new().inner_margin(Margin::symmetric(20, 12)).show(ui, |ui| {
+                        self.live_flow.show(ui, &self.base_url);
+                    });
                 });
             }
             Page::Trace => {
-                match trace_page::show(ui, &mut self.trace) {
+                match theme::graphite::page(ui, |ui| trace_page::show(ui, &mut self.trace)) {
                     trace_page::TraceAction::None => {}
                     trace_page::TraceAction::Poll => self.spawn_traces(),
                     trace_page::TraceAction::Diagnose(m) => self.spawn_diagnostics(m),
@@ -1901,6 +1903,12 @@ impl eframe::App for App {
                             Ok(msg) => (msg, theme::AMBER, Instant::now()),
                             Err(e) => (e, theme::RED, Instant::now()),
                         });
+                    }
+                    settings_page::Action::SetGraphite(dark) => {
+                        match kernel::store::settings::save_graphite(dark) {
+                            Ok(()) => theme::set_graphite(&ctx, dark),
+                            Err(e) => self.toast = Some((e.to_string(), theme::RED, Instant::now())),
+                        }
                     }
                     settings_page::Action::None => {}
                     settings_page::Action::ApplyUrl(u) => {
@@ -2128,10 +2136,10 @@ fn nav_lane(ui: &mut egui::Ui, id: &'static str, rect: egui::Rect, layout: egui:
 }
 
 fn nav_tab(ui: &mut egui::Ui, page: Page, active: bool) -> bool {
-    use theme::graphite as g;
+    let palette = theme::graphite::palette(ui.ctx());
     let response = ui.add(
-        egui::Button::new(RichText::new(nav_label(page)).size(13.0).color(if active { g::TEXT } else { g::TEXT_MUTED }))
-            .fill(if active { g::SELECTED } else { Color32::TRANSPARENT })
+        egui::Button::new(RichText::new(nav_label(page)).size(13.0).color(if active { palette.text } else { palette.text_muted }))
+            .fill(if active { palette.selected } else { Color32::TRANSPARENT })
             .stroke(Stroke::NONE)
             .min_size(egui::vec2(0.0, 32.0))
             .corner_radius(egui::CornerRadius::same(7)),
@@ -2140,17 +2148,17 @@ fn nav_tab(ui: &mut egui::Ui, page: Page, active: bool) -> bool {
         let y = response.rect.bottom() - 2.0;
         ui.painter().line_segment(
             [egui::pos2(response.rect.left() + 7.0, y), egui::pos2(response.rect.right() - 7.0, y)],
-            Stroke::new(2.0, g::PRIMARY),
+            Stroke::new(2.0, palette.primary),
         );
     }
     if response.has_focus() {
-        ui.painter().rect_stroke(response.rect, 7.0, Stroke::new(1.0, g::PRIMARY), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(response.rect, 7.0, Stroke::new(1.0, palette.primary), egui::StrokeKind::Inside);
     }
     response.clicked()
 }
 
 fn menu_pages(ui: &mut egui::Ui, group: &str, pages: &[Page], active: Page, intent: &mut NavIntent) {
-    ui.label(RichText::new(group).small().color(theme::graphite::TEXT_MUTED));
+    ui.label(RichText::new(group).small().color(theme::graphite::palette(ui.ctx()).text_muted));
     for &p in pages {
         if ui.selectable_label(active == p, nav_label(p)).clicked() {
             intent.page = Some(p);
@@ -2184,9 +2192,10 @@ fn nav_menu(ui: &mut egui::Ui, active: Page, compact: bool, refresh_in_menu: boo
 
 fn show_navigation(ui: &mut egui::Ui, active: Page, status: &ToolbarStatus) -> NavIntent {
     use theme::graphite as g;
+    let palette = g::palette(ui.ctx());
     egui::Panel::top("navbar")
         .exact_size(56.0)
-        .frame(Frame::new().fill(g::CARD).stroke(Stroke::new(1.0, g::BORDER))
+        .frame(Frame::new().fill(palette.card).stroke(Stroke::new(1.0, palette.border))
             .inner_margin(Margin::symmetric(14, 6)))
         .show_inside(ui, |ui| g::scope(ui, |ui| {
             let mut intent = NavIntent::default();
@@ -2218,12 +2227,12 @@ fn show_navigation(ui: &mut egui::Ui, active: Page, status: &ToolbarStatus) -> N
                 + text_width(ui, utility_label, 13.0) + 108.0;
             let compact = left_rect.width() < wide_width;
             if !compact || left_rect.width() >= text_width(ui, brand, 15.0) + text_width(ui, nav_label(active), 13.0) + 72.0 {
-                left.label(RichText::new(brand).size(15.0).strong().color(g::TEXT));
+                left.label(RichText::new(brand).size(15.0).strong().color(palette.text));
             }
             if !compact {
                 for (group, pages) in [(observe, OBSERVATION_PAGES), (control, CONTROL_PAGES)] {
                     left.separator();
-                    left.label(RichText::new(group).size(11.0).color(g::TEXT_MUTED));
+                    left.label(RichText::new(group).size(11.0).color(palette.text_muted));
                     for &p in pages {
                         if nav_tab(&mut left, p, p == active) { intent.page = Some(p); }
                     }
@@ -2232,16 +2241,17 @@ fn show_navigation(ui: &mut egui::Ui, active: Page, status: &ToolbarStatus) -> N
             nav_menu(&mut left, active, compact, refresh_in_menu, &mut intent);
 
             let mut right = nav_lane(ui, "status", right_rect, egui::Layout::right_to_left(egui::Align::Center));
-            let label = RichText::new(headline).size(12.0).color(status.color);
+            let status_color = g::semantic_color(ui.ctx(), status.color);
+            let label = RichText::new(headline).size(12.0).color(status_color);
             if status.inspectable {
                 intent.inspect_connection = right.link(label).on_hover_text(detail).clicked();
             } else {
                 right.add(egui::Label::new(label).truncate()).on_hover_text(detail);
             }
-            theme::dot(&mut right, status.color, 3.0);
+            theme::dot(&mut right, status_color, 3.0);
             if !refresh_in_menu {
                 intent.refresh = right.add(
-                    egui::Button::new(RichText::new(i18n::t("刷新")).size(12.0).color(g::TEXT_MUTED))
+                    egui::Button::new(RichText::new(i18n::t("刷新")).size(12.0).color(palette.text_muted))
                         .fill(Color32::TRANSPARENT)
                 ).clicked();
             }
@@ -2251,21 +2261,22 @@ fn show_navigation(ui: &mut egui::Ui, active: Page, status: &ToolbarStatus) -> N
 
 fn show_footer(ui: &mut egui::Ui, endpoint: &str, version: Option<&str>, poll_secs: u64, toast: Option<(&str, Color32)>) {
     use theme::graphite as g;
+    let palette = g::palette(ui.ctx());
     egui::Panel::bottom("statusbar")
         .exact_size(28.0)
-        .frame(Frame::new().fill(g::CARD).stroke(Stroke::new(1.0, g::BORDER))
+        .frame(Frame::new().fill(palette.card).stroke(Stroke::new(1.0, palette.border))
             .inner_margin(Margin::symmetric(14, 3)))
         .show_inside(ui, |ui| g::scope(ui, |ui| {
             let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), egui::Sense::hover());
             let left_end = row.left() + row.width() * 0.32;
             let right_start = row.right() - row.width() * 0.25;
             for (id, min_x, max_x, content, color, rtl, mono) in [
-                ("endpoint", row.left(), left_end - 4.0, endpoint.to_owned(), g::TEXT_MUTED, false, true),
+                ("endpoint", row.left(), left_end - 4.0, endpoint.to_owned(), palette.text_muted, false, true),
                 ("receipt", left_end + 4.0, right_start - 4.0, toast.map_or_else(
                     || i18n::t("就绪").to_owned(), |(msg, _)| msg.to_owned()),
-                    toast.map_or(g::TEXT_MUTED, |(_, c)| g::semantic_color(c)), false, false),
+                    toast.map_or(palette.text_muted, |(_, c)| g::semantic_color(ui.ctx(), c)), false, false),
                 ("version", right_start + 4.0, row.right(), format!("Core {} · {}s",
-                    version.filter(|v| !v.is_empty()).unwrap_or("—"), poll_secs), g::TEXT_MUTED, true, true),
+                    version.filter(|v| !v.is_empty()).unwrap_or("—"), poll_secs), palette.text_muted, true, true),
             ] {
                 if min_x >= max_x { continue; }
                 let rect = egui::Rect::from_min_max(egui::pos2(min_x, row.top()), egui::pos2(max_x, row.bottom()));

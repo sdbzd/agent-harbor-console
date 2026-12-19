@@ -2,7 +2,7 @@ use crate::kernel::i18n;
 use crate::config_io::{ConfigIo, Target};
 use crate::dialogs::{DeleteKey, EditKey, ExportState, KeyDetail};
 use crate::gateway::{Cmd, GatePersistence, KeyView, ProviderView, Snapshot};
-use crate::theme::{self, graphite::*};
+use crate::theme::{self, graphite::{AMBER, GREEN, PRIMARY, RED, TEXT_MUTED}};
 use crate::widgets::{confirmed_switch_sized, fmt_num, switch};
 use egui::containers::scroll_area::ScrollBarVisibility;
 use egui::{Button, Color32, CornerRadius, Frame, Margin, RichText, Stroke};
@@ -457,6 +457,7 @@ pub fn show(
     picker_tx: &Sender<PickerMsg>,
     kui: &mut KeysUi,
 ) {
+    let palette = theme::graphite::palette(ui.ctx());
     // 本地配置用于渠道开关及旧网关提示。
     kui.key_runtime_accessible = runtime_accessible;
     kui.maybe_reload();
@@ -522,7 +523,7 @@ pub fn show(
                         }
                     });
                 ui.horizontal_wrapped(|ui| {
-                    ui.menu_button("⋯", |ui| {
+                    ui.menu_button(ctl_text("批量与导出", "Batch and export"), |ui| {
                     let busy = kui.batch_check.as_ref().is_some_and(|flag|
                         flag.load(std::sync::atomic::Ordering::Acquire));
                     let has_live_keys = visible.iter().any(|(_, keys)| keys.iter()
@@ -574,10 +575,10 @@ pub fn show(
                         kui.exporting = Some(ExportState::new(items));
                     }
                     ui.label(RichText::new(i18n::tf("配置文件目录 {}", &[&kui.io.dir().display()]))
-                        .monospace().size(10.5).color(TEXT_MUTED));
+                        .monospace().size(10.5).color(palette.text_muted));
                     });
                     if !runtime_accessible {
-                        ui.label(RichText::new(ctl_text("运行态未连接，当前值仅供参考", "Runtime not connected; shown values are for reference.")).small().color(AMBER));
+                        ui.label(RichText::new(ctl_text("运行态未连接，当前值仅供参考", "Runtime not connected; shown values are for reference.")).small().color(palette.amber));
                     }
                 });
                 ui.add_space(10.0);
@@ -585,21 +586,21 @@ pub fn show(
                 // ── 读写出错：不吞，摆在页顶 ──
                 if let Some(err) = kui.io_error.clone() {
                     Frame::new()
-                        .fill(CARD)
-                        .stroke(Stroke::new(1.0, RED.gamma_multiply(0.65)))
+                        .fill(palette.card)
+                        .stroke(Stroke::new(1.0, palette.red.gamma_multiply(0.65)))
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
-                                theme::dot(ui, RED, 4.0);
+                                theme::dot(ui, palette.red, 4.0);
                                 ui.label(
                                     RichText::new(i18n::tf("配置文件读写失败：{}", &[&err]))
                                         .small()
-                                        .color(RED),
+                                        .color(palette.red),
                                 );
                                 if ui
                                     .add(
-                                        Button::new(RichText::new(i18n::t("关闭")).small().color(TEXT_MUTED))
+                                        Button::new(RichText::new(i18n::t("关闭")).small().color(palette.text_muted))
                                             .fill(Color32::TRANSPARENT)
                                             .stroke(Stroke::NONE),
                                     )
@@ -621,7 +622,7 @@ pub fn show(
                     // 视图模式切换：分组（渠道分区卡）/ 列表（平铺表格）。切换即落盘偏好。
                     ui.add_space(6.0);
                     Frame::new()
-                        .stroke(Stroke::new(1.0_f32, BORDER))
+                        .stroke(Stroke::new(1.0_f32, palette.border))
                         .corner_radius(CornerRadius::same(12))
                         .inner_margin(Margin::symmetric(3, 3))
                         .show(ui, |ui| {
@@ -638,7 +639,7 @@ pub fn show(
                     ui.label(
                         RichText::new(i18n::tf("{} 个提供方 · {} 个密钥", &[&n_prov, &n_keys]))
                             .small()
-                            .color(TEXT_MUTED),
+                            .color(palette.text_muted),
                     );
                 });
                 });
@@ -649,7 +650,7 @@ pub fn show(
                     keys_table(ui, &visible, base, cmd_tx, act_tx, picker_tx, kui);
                 } else if n_prov == 0 {
                     ui.add_space(30.0);
-                    ui.label(RichText::new(i18n::t("没有匹配的提供方")).color(TEXT_MUTED));
+                    ui.label(RichText::new(i18n::t("没有匹配的提供方")).color(palette.text_muted));
                 } else {
                     for (p, keys) in &visible {
                         provider_section(ui, p, keys, base, cmd_tx, act_tx, picker_tx, kui);
@@ -695,13 +696,14 @@ fn provider_section(
     picker_tx: &Sender<PickerMsg>,
     kui: &mut KeysUi,
 ) {
+    let palette = theme::graphite::palette(ui.ctx());
     let open = *kui.open.get(&p.name).unwrap_or(&true);
     let (provider_status, _) = theme::provider_status_meta(&p.computed_status);
     let provider_color = match p.computed_status.as_str() {
-        "healthy" => GREEN,
-        "degraded" => AMBER,
-        "exhausted" | "unhealthy" => RED,
-        _ => TEXT_MUTED,
+        "healthy" => palette.green,
+        "degraded" => palette.amber,
+        "exhausted" | "unhealthy" => palette.red,
+        _ => palette.text_muted,
     };
 
     // Provider grouping is authoritative; the status contract carries no pool ID.
@@ -728,12 +730,12 @@ fn provider_section(
             }
         }
         ui.add_space(2.0);
-        ui.label(RichText::new(&p.name).size(17.0).strong().color(TEXT));
+        ui.label(RichText::new(&p.name).size(17.0).strong().color(palette.text));
         badge(ui, &p.total_keys.to_string());
         ui.add_space(4.0);
         theme::dot(ui, provider_color, 3.5);
         ui.label(RichText::new(provider_status).small().color(provider_color));
-        ui.label(RichText::new(ctl_text("配额范围未知", "Quota scope unknown")).small().color(TEXT_MUTED))
+        ui.label(RichText::new(ctl_text("配额范围未知", "Quota scope unknown")).small().color(palette.text_muted))
             .on_hover_text(ctl_text("网关未提供共享池归属；不合计、也不推断独占额度", "The gateway does not report pool membership; no aggregate or exclusive quota is inferred."));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
@@ -741,7 +743,7 @@ fn provider_section(
                     Button::new(
                         RichText::new(if open { i18n::t("收起") } else { i18n::t("展开") })
                             .small()
-                            .color(TEXT_MUTED),
+                            .color(palette.text_muted),
                     )
                     .fill(Color32::TRANSPARENT)
                     .stroke(Stroke::NONE),
@@ -753,9 +755,9 @@ fn provider_section(
             }
             if ui
                 .add(
-                    Button::new(RichText::new(i18n::t("刷新模型")).small().color(TEXT_MUTED))
+                    Button::new(RichText::new(i18n::t("刷新模型")).small().color(palette.text_muted))
                         .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::new(1.0_f32, BORDER)),
+                        .stroke(Stroke::new(1.0_f32, palette.border)),
                 )
                 .on_hover_text(i18n::t("刷新该渠道的模型清单，并多选要启用的模型"))
                 .clicked()
@@ -788,7 +790,7 @@ fn provider_section(
                         .color(provider_color),
                 );
                 if let Some(err) = &p.last_error {
-                    ui.label(RichText::new(short(err, 80)).small().color(RED));
+                    ui.label(RichText::new(short(err, 80)).small().color(palette.red));
                 }
             });
         });
@@ -801,7 +803,7 @@ fn provider_section(
 
     control_card(ui, |ui| {
         if keys.is_empty() {
-            ui.label(RichText::new(i18n::t("（无密钥）")).small().color(TEXT_MUTED));
+            ui.label(RichText::new(i18n::t("（无密钥）")).small().color(palette.text_muted));
         } else if ui.available_width() < 650.0 {
             for (idx, k) in keys.iter().enumerate() {
                 if idx != 0 { ui.separator(); }
@@ -814,7 +816,7 @@ fn provider_section(
                         show_cooldown(ui, kui, p, k);
                     });
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(quota_counters(k)).monospace().small().color(TEXT_MUTED));
+                        ui.label(RichText::new(quota_counters(k)).monospace().small().color(palette.text_muted));
                         draw_key_controls(ui, p, k, &label.0, base, cmd_tx, act_tx, picker_tx, kui, false);
                     });
                 });
@@ -834,16 +836,16 @@ fn provider_section(
                         (i18n::t("冷却"), 0.15),
                     ] {
                         ui.add_sized([widths * ratio, 18.0],
-                            egui::Label::new(RichText::new(label).small().color(TEXT_MUTED)).truncate());
+                            egui::Label::new(RichText::new(label).small().color(palette.text_muted)).truncate());
                     }
-                    ui.label(RichText::new(i18n::t("操作")).small().color(TEXT_MUTED));
+                    ui.label(RichText::new(i18n::t("操作")).small().color(palette.text_muted));
                     ui.end_row();
 
                     for k in keys {
                         let state = key_state_meta(kui, p, k);
                         if key_detail_button(ui, k).clicked() { show_key_detail(kui, p, k, &state.0); }
                         draw_key_state(ui, &state);
-                        ui.label(RichText::new(quota_counters(k)).monospace().small().color(TEXT_MUTED));
+                        ui.label(RichText::new(quota_counters(k)).monospace().small().color(palette.text_muted));
                         key_error(ui, k);
                         show_cooldown(ui, kui, p, k);
                         draw_key_controls(ui, p, k, &state.0, base, cmd_tx, act_tx, picker_tx, kui, false);
@@ -923,15 +925,17 @@ fn key_state_meta(kui: &KeysUi, provider: &ProviderView, k: &KeyView) -> (String
 }
 
 fn draw_key_state(ui: &mut egui::Ui, state: &(String, Color32)) {
+    let color = theme::graphite::semantic_color(ui.ctx(), state.1);
     ui.horizontal(|ui| {
-        theme::dot(ui, state.1, 3.0);
-        ui.label(RichText::new(&state.0).small().color(state.1));
+        theme::dot(ui, color, 3.0);
+        ui.label(RichText::new(&state.0).small().color(color));
     });
 }
 
 fn key_error(ui: &mut egui::Ui, k: &KeyView) {
+    let palette = theme::graphite::palette(ui.ctx());
     let value = k.last_error_status.map(|v| format!("HTTP {v}")).unwrap_or_else(|| "—".into());
-    ui.label(RichText::new(value).monospace().small().color(TEXT_MUTED));
+    ui.label(RichText::new(value).monospace().small().color(palette.text_muted));
 }
 
 fn remaining_cooldown(k: &KeyView, runtime: Option<bool>, config: Option<bool>, now: u64) -> Option<u64> {
@@ -943,6 +947,7 @@ fn remaining_cooldown(k: &KeyView, runtime: Option<bool>, config: Option<bool>, 
 }
 
 fn show_cooldown(ui: &mut egui::Ui, kui: &KeysUi, p: &ProviderView, k: &KeyView) {
+    let palette = theme::graphite::palette(ui.ctx());
     let (disabled, config, _) = kui.key_display(&p.name, k);
     let text = if p.computed_status == "disabled" || p.status == "disabled" {
         None
@@ -950,12 +955,12 @@ fn show_cooldown(ui: &mut egui::Ui, kui: &KeysUi, p: &ProviderView, k: &KeyView)
         remaining_cooldown(k, disabled, config, chrono::Utc::now().timestamp().max(0) as u64)
     };
     match text {
-        Some(0) => { ui.label(RichText::new(ctl_text("待网关确认", "Awaiting gateway")).small().color(TEXT_MUTED)); }
+        Some(0) => { ui.label(RichText::new(ctl_text("待网关确认", "Awaiting gateway")).small().color(palette.text_muted)); }
         Some(secs) => {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
-            ui.label(RichText::new(fmt_remaining(secs)).monospace().small().color(AMBER));
+            ui.label(RichText::new(fmt_remaining(secs)).monospace().small().color(palette.amber));
         }
-        None => { ui.label(RichText::new("—").small().color(TEXT_MUTED)); }
+        None => { ui.label(RichText::new("—").small().color(palette.text_muted)); }
     }
 }
 
@@ -981,7 +986,8 @@ pub(crate) fn key_mask_for_display(value: &str) -> String {
 }
 
 fn key_detail_button(ui: &mut egui::Ui, k: &KeyView) -> egui::Response {
-    ui.add(Button::new(RichText::new(key_mask_for_display(&k.masked)).monospace().color(TEXT))
+    let palette = theme::graphite::palette(ui.ctx());
+    ui.add(Button::new(RichText::new(key_mask_for_display(&k.masked)).monospace().color(palette.text))
         .fill(Color32::TRANSPARENT).stroke(Stroke::NONE))
         .on_hover_text(i18n::t("密钥详情"))
 }
@@ -1018,6 +1024,7 @@ fn draw_key_controls(
     kui: &mut KeysUi,
     with_models: bool,
 ) {
+    let palette = theme::graphite::palette(ui.ctx());
     ui.push_id((&p.name, &k.key_id), |ui| {
         ui.horizontal(|ui| {
             let (response, displayed_on) = kui.key_switch_widget(ui, p, k);
@@ -1030,7 +1037,7 @@ fn draw_key_controls(
             if kui.key_switch.as_ref().is_some_and(|pending| pending.provider == p.name && pending.fingerprint == k.key_id) {
                 ui.spinner().on_hover_text(i18n::t("密钥启停状态正在确认…"));
             }
-            ui.menu_button("⋯", |ui| {
+            ui.menu_button("···", |ui| {
                 if ui.button(i18n::t("详情")).clicked() {
                     ui.close();
                     show_key_detail(kui, p, k, word);
@@ -1088,7 +1095,7 @@ fn draw_key_controls(
                     open_picker(kui, base, &p.name, picker_tx);
                 }
                 ui.separator();
-                if ui.button(RichText::new(i18n::t("删除")).color(RED)).clicked() {
+                if ui.button(RichText::new(i18n::t("删除")).color(palette.red)).clicked() {
                     ui.close();
                     kui.delete_confirm = Some(DeleteKey {
                         provider: p.name.clone(),
@@ -1115,6 +1122,7 @@ fn keys_table(
     picker_tx: &Sender<PickerMsg>,
     kui: &mut KeysUi,
 ) {
+    let palette = theme::graphite::palette(ui.ctx());
     use egui_extras::Column;
     // 平铺 + 排序（稳定排序，同值保持渠道内原顺序）
     let mut rows: Vec<(&ProviderView, &KeyView)> = visible
@@ -1194,14 +1202,14 @@ fn keys_table(
                 _ => "",
             };
             let text = RichText::new(format!("{label}{arrow}")).size(11.5).color(
-                if sort_idx == Some(i) { TEXT } else { TEXT_MUTED },
+                if sort_idx == Some(i) { palette.text } else { palette.text_muted },
             );
             let (_, resp) = header.col(|ui| {
                 let r = ui.max_rect();
                 ui.painter().hline(
                     r.x_range(),
                     r.bottom() - 0.5,
-                    Stroke::new(1.0_f32, BORDER),
+                    Stroke::new(1.0_f32, palette.border),
                 );
                 ui.label(text);
             });
@@ -1226,27 +1234,27 @@ fn keys_table(
             for counted in [k.rpm_used, k.rpd_used, k.tpm_used, k.tpd_used] {
                 row.col(|ui| {
                     ui.label(RichText::new(counted.map(fmt_num).unwrap_or_else(|| "—".into()))
-                        .monospace().small().color(TEXT));
+                        .monospace().small().color(palette.text));
                 });
             }
             row.col(|ui| {
                 match &k.tier {
                     Some(t) => {
-                        let c = if t == "free" { GREEN } else { AMBER };
+                        let c = if t == "free" { palette.green } else { palette.amber };
                         ui.label(RichText::new(t.as_str()).small().color(c));
                     }
                     None => {
-                        ui.label(RichText::new("—").small().color(TEXT_MUTED));
+                        ui.label(RichText::new("—").small().color(palette.text_muted));
                     }
                 }
             });
             row.col(|ui| {
                 match k.next_probe_at {
                     Some(at) => {
-                        ui.label(RichText::new(fmt_time(Some(at))).small().color(TEXT));
+                        ui.label(RichText::new(fmt_time(Some(at))).small().color(palette.text));
                     }
                     None => {
-                        ui.label(RichText::new("—").small().color(TEXT_MUTED));
+                        ui.label(RichText::new("—").small().color(palette.text_muted));
                     }
                 }
             });
@@ -1269,19 +1277,21 @@ fn keys_table(
 // ── 小部件 ───────────────────────────────────────────────────────────
 
 fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let palette = theme::graphite::palette(ui.ctx());
     ui.add(
-        Button::new(RichText::new(label).color(ON_ACCENT).size(13.0))
-            .fill(PRIMARY)
+        Button::new(RichText::new(label).color(palette.on_accent).size(13.0))
+            .fill(palette.primary)
             .corner_radius(CornerRadius::same(6)),
     )
 }
 
 /// 白底描边按钮（freellmapi 的 outline 按钮）
 fn outline_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let palette = theme::graphite::palette(ui.ctx());
     ui.add(
-        Button::new(RichText::new(label).color(TEXT).size(13.0))
-            .fill(CARD)
-            .stroke(Stroke::new(1.0_f32, BORDER))
+        Button::new(RichText::new(label).color(palette.text).size(13.0))
+            .fill(palette.card)
+            .stroke(Stroke::new(1.0_f32, palette.border))
             .corner_radius(CornerRadius::same(6)),
     )
 }
@@ -1292,21 +1302,15 @@ pub(crate) fn ctl_text(zh: &'static str, en: &'static str) -> &'static str {
 
 /// Only migrated pages opt into the graphite content surface.
 pub(crate) fn graphite_page<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    crate::theme::graphite::scope(ui, |ui| {
-        Frame::new().fill(BG).show(ui, |ui| {
-            let available = ui.available_size();
-            if available.x.is_finite() { ui.set_min_width(available.x); }
-            if available.y.is_finite() { ui.set_min_height(available.y); }
-            add(ui)
-        }).inner
-    })
+    theme::graphite::page(ui, add)
 }
 
 pub(crate) fn control_heading(ui: &mut egui::Ui, title: &str, subtitle: &str, actions: impl FnOnce(&mut egui::Ui)) {
+    let palette = theme::graphite::palette(ui.ctx());
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(title).size(22.0).strong().color(TEXT));
+        ui.label(RichText::new(title).size(22.0).strong().color(palette.text));
         if !subtitle.is_empty() {
-            ui.label(RichText::new(subtitle).small().color(TEXT_MUTED));
+            ui.label(RichText::new(subtitle).small().color(palette.text_muted));
         }
         actions(ui);
     });
@@ -1314,9 +1318,10 @@ pub(crate) fn control_heading(ui: &mut egui::Ui, title: &str, subtitle: &str, ac
 }
 
 pub(crate) fn control_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let palette = theme::graphite::palette(ui.ctx());
     Frame::new()
-        .fill(CARD)
-        .stroke(Stroke::new(1.0, BORDER))
+        .fill(palette.card)
+        .stroke(Stroke::new(1.0, palette.border))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(11, 8))
         .show(ui, |ui| {
@@ -1336,12 +1341,13 @@ fn segmented_flat(ui: &mut egui::Ui, options: &[&str], active: usize) -> usize {
 }
 
 fn badge(ui: &mut egui::Ui, text: &str) {
+    let palette = theme::graphite::palette(ui.ctx());
     Frame::new()
-        .fill(SECONDARY)
+        .fill(palette.secondary)
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(6, 1))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).small().color(TEXT_MUTED));
+            ui.label(RichText::new(text).small().color(palette.text_muted));
         });
 }
 

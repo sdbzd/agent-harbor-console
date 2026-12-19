@@ -441,12 +441,14 @@ fn detail(ui: &mut Ui, tr: &RequestTrace, diag_loading: bool) -> TraceAction {
                 }
             }
         });
-        let succeeded = nodes.iter().filter(|n| n.success).count();
-        let failed = nodes.len() - succeeded;
+        let counts = count_detail_attempts(&nodes);
         ui.horizontal_wrapped(|ui| {
-            ui.label(i18n::tf("{} 次尝试", &[&nodes.len()]));
-            ui.colored_label(theme::GREEN, i18n::tf("{} 成功", &[&succeeded]));
-            ui.colored_label(theme::RED, i18n::tf("{} 失败", &[&failed]));
+            ui.label(i18n::tf("{} 次派发", &[&counts.total()]));
+            ui.colored_label(theme::GREEN, i18n::tf("{} 成功", &[&counts.success]));
+            ui.colored_label(theme::RED, i18n::tf("{} 失败", &[&counts.failed]));
+            if counts.skipped > 0 {
+                widgets::muted(ui, &i18n::tf("{} 条未派发", &[&counts.skipped]));
+            }
         });
         widgets::muted(ui, i18n::t("按记账时间排列；同秒按尝试序号。未记录精确耗时。"));
         if let Some(first) = nodes.first() {
@@ -464,12 +466,19 @@ fn detail(ui: &mut Ui, tr: &RequestTrace, diag_loading: bool) -> TraceAction {
         for (index, n) in nodes.iter().enumerate() {
             if index > 0 { widgets::divider(ui); }
             ui.push_id(index, |ui| {
-                let c = if n.success { theme::GREEN } else { theme::RED };
+                let sent = dispatched(n);
+                let (label, c) = match (sent, n.success) {
+                    (false, _) => ("未派发", theme::TEXT_MUTED),
+                    (true, true) => ("成功", theme::GREEN),
+                    (true, false) => ("失败", theme::RED),
+                };
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(format!("#{} · {}", n.attempt_index, fmt_time(n.created_at))).monospace().color(theme::TEXT_MUTED));
-                    ui.label(RichText::new(if n.success { i18n::t("成功") } else { i18n::t("失败") }).strong().color(c));
-                    if n.fallback == Some(true) { ui.label(RichText::new(i18n::t("兜底")).color(theme::AMBER)); }
-                    if n.fallback.is_none() { widgets::muted(ui, i18n::t("兜底状态未知")); }
+                    ui.label(RichText::new(i18n::t(label)).strong().color(c));
+                    if sent {
+                        if n.fallback == Some(true) { ui.label(RichText::new(i18n::t("兜底")).color(theme::AMBER)); }
+                        if n.fallback.is_none() { widgets::muted(ui, i18n::t("兜底状态未知")); }
+                    }
                     if let Some(code) = n.http_status { ui.label(format!("HTTP {code}")); }
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -505,6 +514,14 @@ impl TrafficCount {
             Some(false) => {}
         }
     }
+}
+
+fn count_detail_attempts(nodes: &[&AttemptNode]) -> TrafficCount {
+    let mut counts = TrafficCount::default();
+    for n in nodes {
+        counts.add(n);
+    }
+    counts
 }
 
 fn aggregate(traces: &[RequestTrace]) -> BTreeMap<String, (TrafficCount, BTreeMap<String, TrafficCount>)> {
@@ -646,10 +663,15 @@ mod trace_tests {
         assert_eq!(outcome(&tr), Outcome::SingleSuccess);
         assert!(!observed_fallback(&tr));
         assert_eq!(ordered(&tr).len(), 4);
+        let counts = count_detail_attempts(&ordered(&tr));
+        assert_eq!((counts.total(), counts.success, counts.failed, counts.skipped), (1, 1, 0, 3));
+
         tr.attempts.pop();
         tr.success = false;
         assert_eq!(dispatch_count(&tr), 0);
         assert_eq!(outcome(&tr), Outcome::Unknown);
+        let counts = count_detail_attempts(&ordered(&tr));
+        assert_eq!((counts.total(), counts.success, counts.failed, counts.skipped), (0, 0, 0, 3));
     }
 
     #[test]

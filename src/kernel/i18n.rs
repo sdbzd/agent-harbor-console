@@ -185,6 +185,8 @@ pub static EN: &[(&str, &str)] = &[
     ("请求 → Harbor → 渠道 → Key；按已记录尝试聚合，非瞬时在途流量", "Request → Harbor → channel → key; recorded attempts, not in-flight traffic"),
     ("{} 条样本请求", "{} sampled requests"),
     ("{} 次尝试", "{} attempts"),
+    ("{} 次派发", "{} dispatched"),
+    ("未派发", "Not dispatched"),
     ("{} 成功", "{} succeeded"),
     ("{} 失败", "{} failed"),
     ("{} 次兜底", "{} fallback attempts"),

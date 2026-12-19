@@ -1,4 +1,4 @@
-//! Child-side startup receipt. Never writes or sends an image.
+//! Child-side startup receipt. Only the isolated Draft #36 fixture can write an image.
 use std::{path::PathBuf, time::{Duration, Instant}};
 use egui::{Color32, Context, Event, UserData, ViewportCommand, ViewportId};
 
@@ -14,6 +14,33 @@ pub struct PaintReceipt {
     last: Option<Instant>,
     requests: u8,
     done: bool,
+}
+
+// This export exists only in the isolated Windows visual-check build.
+pub(crate) fn fixture_image_enabled() -> bool {
+    option_env!("GITHUB_REPOSITORY") == Some("sdbzd/agent-harbor-console")
+        && option_env!("GITHUB_REF") == Some("refs/pull/36/merge")
+        && std::env::var("HARBOR_VISUAL_FIXTURE_CAPTURE").as_deref() == Ok("1")
+        && std::env::var("HARBOR_ADMIN_TOKEN").as_deref() == Ok("fixture-only-not-a-harbor-provider-key")
+        && std::env::var("HARBOR_CONSOLE_URL").ok().and_then(|s| {
+            s.strip_prefix("http://127.0.0.1:")?.parse::<u16>().ok()
+        }).is_some_and(|port| port > 1024)
+}
+
+fn write_fixture_image(marker_dir: &std::path::Path, image: &egui::ColorImage) -> std::io::Result<()> {
+    use std::io::{BufWriter, Write};
+    let [w, h] = image.size;
+    if w > 4096 || h > 4096 || w.checked_mul(h) != Some(image.pixels.len()) {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let file = std::fs::OpenOptions::new().write(true).create_new(true)
+        .open(marker_dir.join("frame.ppm"))?;
+    let mut out = BufWriter::new(file);
+    write!(out, "P6\n{w} {h}\n255\n")?;
+    for p in &image.pixels {
+        out.write_all(&[p.r(), p.g(), p.b()])?;
+    }
+    out.flush()
 }
 
 fn nonblank([w, h]: [usize; 2], pixels: &[Color32]) -> bool {
@@ -43,6 +70,11 @@ impl PaintReceipt {
             self.done = true;
             return;
         }
+        // Let synthetic gateway snapshots arrive before this diagnostic reads pixels.
+        if fixture_image_enabled() && self.started.elapsed() < Duration::from_millis(4000) {
+            ctx.request_repaint_after(Duration::from_millis(120));
+            return;
+        }
         if self.requests < MAX_ATTEMPTS && self.last.is_none_or(|x| x.elapsed() >= Duration::from_millis(600)) {
             self.last = Some(Instant::now());
             self.requests += 1;
@@ -57,11 +89,18 @@ impl PaintReceipt {
             self.done = true;
             return;
         }
-        let valid = ctx.input(|input| input.events.iter().any(|event|
-            matches!(event, Event::Screenshot { viewport_id, user_data, image }
+        let snapshot = ctx.input(|input| input.events.iter().find_map(|event| match event {
+            Event::Screenshot { viewport_id, user_data, image }
                 if *viewport_id == ViewportId::ROOT && *user_data == self.token
-                    && nonblank(image.size, &image.pixels))));
-        if valid {
+                    && nonblank(image.size, &image.pixels) => Some(image.clone()),
+            _ => None
+        }));
+        if let Some(image) = snapshot {
+            if fixture_image_enabled() {
+                let exported = crate::ready_marker::path_for(&self.exe, &self.nonce).ok()
+                    .and_then(|p| p.parent().map(|p| write_fixture_image(p, &image)));
+                if !matches!(exported, Some(Ok(()))) { return; }
+            }
             self.done = true;
             if let Err(err) = crate::ready_marker::write_after_render(&self.exe, &self.nonce, std::process::id(), TAG) {
                 eprintln!("Could not write Console startup receipt: {err}");

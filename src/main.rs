@@ -2615,10 +2615,19 @@ fn main() -> Result<(), eframe::Error> {
         println!("keys.yaml:   {}", dir.join("keys.yaml").display());
         return Ok(());
     }
+    let size = [1280.0, 840.0];
+    #[cfg(windows)]
+    let size = if update_paint::fixture_image_enabled() {
+        match std::env::var("HARBOR_VISUAL_FIXTURE_WINDOW").as_deref() {
+            Ok("wide") => [1600.0, 1000.0],
+            Ok("narrow") => [900.0, 1100.0],
+            _ => size,
+        }
+    } else { size };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Agent Harbor Console")
-            .with_inner_size([1280.0, 840.0])
+            .with_inner_size(size)
             .with_min_inner_size([860.0, 560.0]),
         ..Default::default()
     };

@@ -531,6 +531,23 @@ fn rate_label(value: Option<f64>, fresh: bool) -> String {
     else { "速率暂不可测".into() }
 }
 
+/// At most one genuine returning channel can animate. A selected idle
+/// channel intentionally keeps the whole diagram still.
+fn motion_focus(
+    rows: &[(&String, &ChannelRow)], selected: Option<&str>, enabled: bool,
+) -> Option<usize> {
+    if !enabled { return None; }
+    rows.iter().position(|(name, row)| {
+        row.active > 0 && row.returning > 0
+            && selected.is_none_or(|picked| picked == name.as_str())
+    })
+}
+
+fn dim_rail(ink: Color32, surface: Color32) -> Color32 {
+    let mix = |ink: u8, surface: u8| ((u16::from(ink) * 2 + u16::from(surface)) / 3) as u8;
+    Color32::from_rgb(mix(ink.r(), surface.r()), mix(ink.g(), surface.g()), mix(ink.b(), surface.b()))
+}
+
 fn paint_rails(
     ui: &mut Ui,
     groups: &BTreeMap<String, ChannelRow>,
@@ -549,7 +566,8 @@ fn paint_rails(
             .then_with(|| name_a.cmp(name_b))
     });
     rows.truncate(RAIL_LIMIT);
-    let motion = motion && fresh && ui.style().animation_time > 0.0;
+    let motion = motion_focus(&rows, selected, motion && fresh && ui.style().animation_time > 0.0);
+    let has_selection = rows.iter().any(|(name, _)| selected == Some(name.as_str()));
     let time = ui.input(|i| i.time);
     let phase = (time.rem_euclid(1.4) / 1.4) as f32;
     let (rect, _) = ui.allocate_exact_size(
@@ -623,25 +641,27 @@ fn paint_rails(
         let back = top + 52.0;
         let active = row.active > 0 && fresh;
         let recent = row.returning > 0;
-        // No pulsing on idle/failed rows. Limit repaint pressure to one
-        // selected lane, or one representative live lane if none is selected.
-        let animate = motion && active && recent && (is_selected || (selected.is_none() && i == 0));
+        let animate = motion == Some(i);
         if animate { ui.ctx().request_repaint_after(Duration::from_millis(55)); }
+        let wire = |ink| {
+            if !active { colors.muted }
+            else if has_selection && !highlight { dim_rail(ink, colors.surface) }
+            else { ink }
+        };
         if row.active > 0 {
             rail(&painter, wire_left, wire_right, send,
-                if active { colors.request } else { colors.muted }, false, animate.then_some(phase));
+                wire(colors.request), false, animate.then_some(phase));
         }
         if recent {
             // Only the upstream half is drawn here. Downstream enqueue is a
             // separate gateway observation in the header, not client receipt.
             rail(&painter, wire_right, bus + 5.0, back,
-                if active { colors.response } else { colors.muted }, true,
-                animate.then_some(phase));
+                wire(colors.response), true, animate.then_some(phase));
         }
         painter.circle_filled(Pos2::new(bus, send), 2.5,
-            if active { colors.request } else { colors.border });
+            if active { wire(colors.request) } else { colors.border });
         painter.circle_filled(Pos2::new(bus, back), 2.5,
-            if recent && active { colors.response } else { colors.border });
+            if recent && active { wire(colors.response) } else { colors.border });
     }
     if groups.len() > RAIL_LIMIT { ui.small(format!("画布最多 {RAIL_LIMIT} 个渠道，可用下方筛选查看其余。")); }
     chosen
@@ -689,6 +709,22 @@ fn rail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_skips_waiting_lane_and_respects_explicit_focus() {
+        let waiting = String::from("waiting");
+        let returning = String::from("returning");
+        let second = String::from("another");
+        let waiting_state = ChannelRow { active: 5, ..Default::default() };
+        let returning_state = ChannelRow { active: 1, returning: 1, ..Default::default() };
+        let rows = [(&waiting, &waiting_state), (&returning, &returning_state), (&second, &returning_state)];
+        assert_eq!(motion_focus(&rows, None, true), Some(1));
+        assert_eq!(motion_focus(&rows, Some("waiting"), true), None);
+        assert_eq!(motion_focus(&rows, Some("another"), true), Some(2));
+        assert_eq!(motion_focus(&rows, Some("missing"), true), None);
+        assert_eq!(motion_focus(&rows, None, false), None);
+    }
+
     #[test]
     fn interval_rejects_restarts_and_counter_regressions() {
         let old = Counters { instance:"a".into(),sample_ms:1000,started:100,finished:80,failed:5,cancelled:1,upstream_bytes:1000,downstream_bytes:500 };

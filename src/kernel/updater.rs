@@ -145,6 +145,31 @@ fn select(component: Component, releases: Vec<Release>, channel: Channel) -> Opt
     select_newer(component, &releases, channel, None)
 }
 
+fn verified_release_asset(component: Component, release: &Release) -> Option<(&Asset, String)> {
+    release.assets.iter().find_map(|asset| {
+        let expected = format!("https://github.com/sdbzd/{}/releases/download/{}/{}", component.repo(), release.tag_name, asset.name);
+        if !component.asset_matches(&asset.name) || !valid_segment(&asset.name) ||
+            asset.browser_download_url != expected || asset.size == 0 || asset.size > 256 * 1024 * 1024 { return None; }
+        verified_digest(asset).map(|sha256| (asset, sha256))
+    })
+}
+
+/// Read-only history for the already fetched public releases page; not an install source.
+pub fn verified_test_history(component: Component, releases: &[Release]) -> Vec<&Release> {
+    let mut rows: Vec<_> = releases.iter().filter_map(|release| {
+        let key = Channel::Test.key(release)?;
+        release.published_at.as_deref().filter(|date| !date.is_empty())?;
+        verified_release_asset(component, release)?;
+        Some((key, release))
+    }).collect();
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.published_at.cmp(&a.1.published_at)));
+    rows.into_iter().map(|(_, release)| release).collect()
+}
+
+pub fn is_installed_test_release(release: &Release, current: Option<&str>) -> bool {
+    Channel::Test.key(release).is_some_and(|key| current.and_then(version_key) == Some((Channel::Test, key)))
+}
+
 pub fn select_newer(component: Component, releases: &[Release], channel: Channel, current: Option<&str>) -> Option<Candidate> {
     // The user may deliberately change channels. Compare to the currently
     // installed version only within the selected channel, never across lanes.
@@ -154,17 +179,10 @@ pub fn select_newer(component: Component, releases: &[Release], channel: Channel
         comparable.is_none_or(|floor| key > floor).then_some((key, row))
     }).collect();
     eligible.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.published_at.cmp(&a.1.published_at)));
-    for (_, release) in eligible {
-        for asset in &release.assets {
-            let expected = format!("https://github.com/sdbzd/{}/releases/download/{}/{}", component.repo(), release.tag_name, asset.name);
-            if !component.asset_matches(&asset.name) || !valid_segment(&asset.name) ||
-                asset.browser_download_url != expected || asset.size == 0 || asset.size > 256 * 1024 * 1024 { continue; }
-            if let Some(sha256) = verified_digest(asset) {
-                return Some(Candidate { component, release: release.clone(), asset: asset.clone(), sha256 });
-            }
-        }
-    }
-    None
+    eligible.into_iter().find_map(|(_, release)| {
+        verified_release_asset(component, release).map(|(asset, sha256)|
+            Candidate { component, release: release.clone(), asset: asset.clone(), sha256 })
+    })
 }
 
 #[cfg(windows)]
@@ -317,6 +335,34 @@ mod tests {
         }
         assert!(!Preferences::default().automatic);
     }
+    #[test]
+    fn test_history_includes_installed_and_older_but_does_not_change_the_upgrade_pick() {
+        let old = release("v1.0.0-test.9", true, "2026-01-08");
+        let current = release("v1.0.0-test.10", true, "2026-01-01");
+        let next = release("v1.0.0-test.11", true, "2026-01-02");
+        let mut draft = release("v1.0.0-test.12", true, "2026-01-02");
+        draft.draft = true;
+        let mut no_digest = release("v1.0.0-test.13", true, "2026-01-02");
+        no_digest.assets[0].digest = None;
+        let mut unpublished = release("v1.0.0-test.14", true, "2026-01-02");
+        unpublished.published_at = None;
+        let mut unsafe_url = release("v1.0.0-test.15", true, "2026-01-02");
+        unsafe_url.assets[0].browser_download_url = "https://example.com/fag-console.exe".into();
+        let mut rows = vec![old, next, current, draft, no_digest, unsafe_url,
+            release("v1.0.0-preview.1", true, "2026-01-02"),
+            release("v1.0.0", false, "2026-01-02")];
+        let history = verified_test_history(Component::Console, &rows);
+        assert_eq!(history.iter().map(|row| row.tag_name.as_str()).collect::<Vec<_>>(),
+            ["v1.0.0-test.11", "v1.0.0-test.10", "v1.0.0-test.9"]);
+        assert!(is_installed_test_release(history[1], Some("1.0.0-test.10")));
+        assert!(!is_installed_test_release(history[1], Some("1.0.0-test.9")));
+        let pick = select_newer(Component::Console, &rows, Channel::Test, Some("1.0.0-test.10")).unwrap();
+        assert_eq!(pick.release.tag_name, "v1.0.0-test.11");
+        assert!(select_newer(Component::Console, &rows, Channel::Test, Some("1.0.0-test.11")).is_none());
+        rows.push(unpublished);
+        assert_eq!(verified_test_history(Component::Console, &rows).len(), 3);
+    }
+
     #[test]
     fn numeric_test_order_blocks_a_late_backfill_and_current_version() {
         let rows = vec![

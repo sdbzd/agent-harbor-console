@@ -311,6 +311,27 @@ impl UpdateUi {
                         .show(ui, |ui| { ui.label(e); });
                 },
             }
+            if channel == Channel::Test {
+                if let Ok(releases) = result {
+                    egui::CollapsingHeader::new("最近 30 个发布中找到的测试版")
+                        .id_salt((component.repo(), "test-release-history"))
+                        .show(ui, |ui| {
+                            let history = updater::verified_test_history(*component, releases);
+                            if history.is_empty() {
+                                ui.small("此页未找到具备可校验 Windows 包的已发布测试版");
+                            }
+                            for release in history {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.monospace(&release.tag_name);
+                                    if updater::is_installed_test_release(release, current) {
+                                        ui.strong("已安装");
+                                    }
+                                    ui.small(release.published_at.as_deref().unwrap_or("—"));
+                                });
+                            }
+                        });
+                }
+            }
         }
         if let Some(candidate) = stage {
             let (tx, rx) = mpsc::channel();

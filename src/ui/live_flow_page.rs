@@ -182,6 +182,56 @@ pub struct Snapshot {
     pub requests: Vec<Request>,
 }
 #[derive(Default)]
+struct ExactSelection {
+    id: Option<String>,
+    cancellation: Option<std::sync::Arc<()>>,
+    worker: Option<mpsc::Receiver<Result<Option<crate::gateway::ExactTrace>, String>>>,
+    result: Option<Result<Option<crate::gateway::ExactTrace>, String>>,
+}
+
+impl ExactSelection {
+    fn retain(&mut self, id: Option<&str>) {
+        if self.id.as_deref() != id { *self = Self::default(); }
+    }
+
+    fn poll(&mut self) {
+        let Some(rx) = &self.worker else { return; };
+        match rx.try_recv() {
+            Ok(result) => { self.worker = None; self.result = Some(result); }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.worker = None;
+                self.result = Some(Err("精确轨迹查询已结束".into()));
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn start(&mut self, base: &str, id: String, ctx: &egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        self.id = Some(id.clone());
+        self.worker = Some(rx);
+        self.result = None;
+        let live = std::sync::Arc::new(());
+        let cancellation = std::sync::Arc::downgrade(&live);
+        self.cancellation = Some(live);
+        let base = base.to_owned();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            for attempt in 0..3 {
+                if cancellation.strong_count() == 0 { break; }
+                let result = crate::gateway::fetch_exact_trace(&base, &id);
+                if !matches!(&result, Ok(None)) || attempt == 2 {
+                    let _ = tx.send(result);
+                    ctx.request_repaint();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        });
+    }
+}
+
+#[derive(Default)]
 pub struct LiveUi {
     snapshot: Option<Snapshot>,
     worker: Option<mpsc::Receiver<Result<Snapshot, String>>>,
@@ -191,6 +241,7 @@ pub struct LiveUi {
     base: String,
     error: Option<String>,
     selected: Option<String>,
+    exact: ExactSelection,
     provider: Option<String>,
     paused: bool,
     graph_only: bool,
@@ -286,7 +337,8 @@ impl LiveUi {
                 else { "尚未收到监控快照" });
         }
         if let Some(e) = &self.error { ui.label(e); }
-        let Some(s) = &self.snapshot else { ui.label("等待支持 /admin/live-flow 的 Harbor 内核"); return; };
+        if !fresh { self.exact = ExactSelection::default(); }
+        let Some(s) = &self.snapshot else { self.exact = ExactSelection::default(); ui.label("等待支持 /admin/live-flow 的 Harbor 内核"); return; };
         let active = s.requests.iter().filter(|r| r.active()).count();
         let returning = s.requests.iter().filter(|r| r.returning(since_snapshot_ms)).count();
         let upstream = s.requests.iter().filter(|r| r.upstream_returning(since_snapshot_ms)).count();
@@ -371,7 +423,7 @@ impl LiveUi {
                 }
                 ui.small("速率按内核计数差值计算；请求速率是短区间折算，成功率不含取消。有效输出是网关观测，不是客户端收包或 Token 计量。");
             });
-            if self.graph_only { return; }
+            if self.graph_only { self.exact = ExactSelection::default(); return; }
             ui.add_space(8.0);
             let rows: Vec<_> = s.requests.iter().rev().filter(|r| {
                 self.provider.as_ref().is_none_or(|name| {
@@ -400,7 +452,10 @@ impl LiveUi {
                     }
                 });
             };
-            let detail = |ui:&mut Ui, selected:&Option<String>| {
+            let mut requested = None;
+            let mut detail = |ui:&mut Ui, selected:&Option<String>, exact:&mut ExactSelection| {
+                exact.retain(selected.as_deref());
+                exact.poll();
                 ui.strong("单请求实际执行链");
                 let Some(r)=selected.as_ref().and_then(|id|s.requests.iter().find(|r|&r.id==id)) else {ui.small("选择请求查看执行链");return;};
                 ui.horizontal_wrapped(|ui| {
@@ -410,7 +465,38 @@ impl LiveUi {
                 });
                 show_useful_output(ui, r);
                 ui.label(egui::RichText::new(&r.id).small().monospace())
-                    .on_hover_text("实时采样编号；当前网关未提供历史请求 ID 的对应关系。");
+                    .on_hover_text("网关生成的实时观测编号。");
+                if fresh && crate::gateway::canonical_observation_id(&r.id) {
+                    if ui.add_enabled(exact.worker.is_none(), egui::Button::new("查看精确请求轨迹")).clicked() {
+                        requested = Some(r.id.clone());
+                    }
+                    if exact.worker.is_some() {
+                        ui.small("正在查询精确轨迹");
+                    }
+                    match &exact.result {
+                        Some(Ok(Some(trace))) => {
+                            ui.strong("请求轨迹（已记录）");
+                            ui.small(format!("请求 ID：{}", trace.request_id));
+                            ui.small(format!("已记录 {} 次尝试", trace.attempts.len()));
+                            egui::ScrollArea::vertical().id_salt("live_exact_attempts")
+                                .max_height(240.0).show(ui, |ui| {
+                            for attempt in &trace.attempts {
+                                let status = match (attempt.success, attempt.dispatched) {
+                                    (true, Some(true)) => "成功",
+                                    (_, Some(false)) => "未派发",
+                                    (false, Some(true)) => "失败",
+                                    _ => "派发状态未记录",
+                                };
+                                ui.label(format!("#{} {} / {} · {status}", attempt.attempt_index,
+                                    attempt.provider, attempt.model));
+                            }
+                            });
+                        }
+                        Some(Ok(None)) => { ui.small("尚无这条请求的已记录轨迹，可稍后重试"); }
+                        Some(Err(e)) => { ui.small(e); }
+                        None => {}
+                    }
+                }
                 let age_label = if fresh { "最近下游响应" } else { "快照内最近下游响应" };
                 let age = event_age_at_display(r.last_response_ms, since_snapshot_ms);
                 ui.small(format!("{age_label}：{}",age.map(|ms|format!("{:.1}s 前",ms as f64/1000.0)).unwrap_or_else(||"尚无记录".into())));
@@ -441,16 +527,52 @@ impl LiveUi {
             if visible_width(ui)>=670.0 {
                 ui.columns(2,|cols| {
                     egui::Frame::group(cols[0].style()).inner_margin(10.0).show(&mut cols[0],|ui|list(ui,&mut self.selected));
-                    egui::Frame::group(cols[1].style()).inner_margin(10.0).show(&mut cols[1],|ui|detail(ui,&self.selected));
+                    egui::Frame::group(cols[1].style()).inner_margin(10.0).show(&mut cols[1],|ui|detail(ui,&self.selected,&mut self.exact));
                 });
             } else {
                 egui::Frame::group(ui.style()).inner_margin(10.0).show(ui,|ui|list(ui,&mut self.selected));
                 ui.add_space(8.0);
-                egui::Frame::group(ui.style()).inner_margin(10.0).show(ui,|ui|detail(ui,&self.selected));
+                egui::Frame::group(ui.style()).inner_margin(10.0).show(ui,|ui|detail(ui,&self.selected,&mut self.exact));
+            }
+            if let Some(id) = requested.filter(|id| fresh && self.base == base
+                && self.selected.as_deref() == Some(id.as_str())
+                && rows.iter().any(|row| row.id == *id))
+            {
+                self.exact.start(base, id, ui.ctx());
             }
         });
     }
 }
+#[cfg(test)]
+mod exact_selection_tests {
+    use super::*;
+
+    #[test]
+    fn stale_worker_cannot_publish_after_request_switch() {
+        let mut exact = ExactSelection::default();
+        let (tx, rx) = mpsc::channel();
+        exact.id = Some("flow-old".into());
+        exact.worker = Some(rx);
+        exact.retain(Some("flow-new"));
+        assert!(tx.send(Ok(None)).is_err());
+        exact.poll();
+        assert!(exact.result.is_none());
+    }
+
+    #[test]
+    fn base_change_drops_worker_even_if_observation_is_reselected() {
+        let mut live = LiveUi::default();
+        live.sync_base("http://127.0.0.1:1");
+        let (tx, rx) = mpsc::channel();
+        live.exact.id = Some("flow-same".into());
+        live.exact.worker = Some(rx);
+        live.sync_base("http://127.0.0.1:2");
+        live.selected = Some("flow-same".into());
+        assert!(tx.send(Ok(None)).is_err());
+        assert!(live.exact.result.is_none());
+    }
+}
+
 const RAIL_LIMIT: usize = 24;
 const RAIL_HEIGHT: f32 = 76.0;
 

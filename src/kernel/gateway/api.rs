@@ -168,6 +168,95 @@ pub fn delete_url(base: &str, path: &str) -> Result<String, String> {
     }
 }
 
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ExactTraceAttempt {
+    pub attempt_index: i64,
+    pub provider: String,
+    pub model: String,
+    pub success: bool,
+    pub dispatched: Option<bool>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ExactTrace {
+    pub observation_id: String,
+    pub request_id: String,
+    pub attempts: Vec<ExactTraceAttempt>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ExactTraceEnvelope {
+    observation_id: String,
+    found: bool,
+    trace: Option<ExactTrace>,
+}
+
+pub fn canonical_observation_id(id: &str) -> bool {
+    let Some(id) = id.strip_prefix("flow-") else { return false; };
+    id.len() == 36 && id.bytes().enumerate().all(|(i, b)| {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            b == b'-'
+        } else {
+            b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+        }
+    })
+}
+
+fn parse_exact_trace(value: Value, id: &str) -> Result<Option<ExactTrace>, String> {
+    if value.get("trace").is_none() { return Err("轨迹响应格式无效".into()); }
+    let envelope: ExactTraceEnvelope =
+        serde_json::from_value(value).map_err(|_| "轨迹响应格式无效".to_owned())?;
+    if envelope.observation_id != id { return Err("轨迹与所选请求不匹配".into()); }
+    match (envelope.found, envelope.trace) {
+        (false, None) => Ok(None),
+        (true, Some(trace)) if trace.observation_id == id && !trace.attempts.is_empty() => Ok(Some(trace)),
+        _ => Err("轨迹与所选请求不匹配".into()),
+    }
+}
+
+pub fn fetch_exact_trace(base: &str, id: &str) -> Result<Option<ExactTrace>, String> {
+    if !canonical_observation_id(id) { return Err("实时观测编号无效".into()); }
+    let path = format!("/admin/metadata/request-traces/by-observation/{id}");
+    let response = super::auth::request("GET", &url_of(base, &path))
+        .timeout(Duration::from_secs(2)).call();
+    match response {
+        Ok(response) => parse_exact_trace(
+            response.into_json::<Value>().map_err(|_| "轨迹响应格式无效".to_owned())?, id),
+        Err(ureq::Error::Status(404, _)) => Err("此网关不支持精确轨迹查询".into()),
+        Err(ureq::Error::Status(401 | 403, _)) => Err("精确轨迹需要网关管理权限".into()),
+        Err(_) => Err("暂无法查询精确轨迹".into()),
+    }
+}
+
+#[cfg(test)]
+mod exact_trace_tests {
+    use super::*;
+    const ID: &str = "flow-01234567-89ab-cdef-0123-456789abcdef";
+    const OTHER: &str = "flow-01234567-89ab-cdef-0123-456789abcdea";
+
+    #[test]
+    fn accepts_only_canonical_server_observation_ids() {
+        assert!(canonical_observation_id(ID));
+        assert!(!canonical_observation_id("client-supplied"));
+        assert!(!canonical_observation_id(&ID.to_uppercase()));
+        assert!(!canonical_observation_id(&format!("{ID}/..")));
+    }
+
+    #[test]
+    fn exact_response_requires_both_echoes_and_rejects_legacy_list() {
+        let hit = |inner| serde_json::json!({"observation_id":ID,"found":true,
+            "trace":{"observation_id":inner,"request_id":"same",
+            "attempts":[{"attempt_index":1,"provider":"p","model":"m","success":true,"dispatched":true}]}});
+        assert!(parse_exact_trace(hit(ID), ID).unwrap().is_some());
+        assert!(parse_exact_trace(hit(OTHER), ID).is_err());
+        assert!(parse_exact_trace(serde_json::json!({"traces":[],"total":0}), ID).is_err());
+        assert!(parse_exact_trace(serde_json::json!({"observation_id":ID,"found":false}), ID).is_err());
+        assert!(parse_exact_trace(serde_json::json!({"observation_id":ID,"found":false,"trace":null}), ID).unwrap().is_none());
+        assert!(parse_exact_trace(serde_json::json!({"observation_id":OTHER,"found":false,"trace":null}), ID).is_err());
+    }
+}
+
 /// GET JSON（读取单把 key 的完整值，用于复制：GET /admin/providers/{p}/keys/{id} → {"key": "..."}）
 pub fn get_json(base: &str, path: &str) -> Result<Value, String> {
     match super::auth::request("GET", &url_of(base, path))

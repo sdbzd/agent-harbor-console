@@ -9,6 +9,8 @@ pub struct Attempt {
     pub model: String,
     pub status: String,
     pub index: i64,
+    #[serde(default, deserialize_with = "decode_upstream_error_status")]
+    pub upstream_response_status: Option<u16>,
 }
 #[derive(Clone, Deserialize)]
 pub struct Request {
@@ -38,7 +40,20 @@ fn event_age_at_display(event_age_ms: Option<u64>, since_snapshot_ms: u64) -> Op
     event_age_ms.map(|ms| ms.saturating_add(since_snapshot_ms))
 }
 
+fn decode_upstream_error_status<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u16>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_u64().filter(|status| (400..=599).contains(status)).map(|status| status as u16))
+}
+
 impl Attempt {
+    fn upstream_error_label(&self) -> Option<String> {
+        self.upstream_response_status
+            .filter(|status| (400..=599).contains(status))
+            .map(|status| format!("× 上游返回 HTTP {status}"))
+    }
+
     fn in_progress(&self) -> bool {
         self.index > 0
             && !self.provider.is_empty()
@@ -519,6 +534,10 @@ impl LiveUi {
                             if current_index == Some(a.index) { ui.small("当前尝试"); }
                         });
                         ui.label(egui::RichText::new(&a.model).monospace());
+                        if let Some(label) = a.upstream_error_label() {
+                            ui.colored_label(red, label)
+                                .on_hover_text("已收到上游 HTTP 错误响应，不代表已向客户端返回数据。");
+                        }
                     });
                     if dispatched.peek().is_some() { ui.add_space(4.0); }
                 }
@@ -865,6 +884,32 @@ mod tests {
         });
         row.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         serde_json::from_value(row).unwrap()
+    }
+
+    #[test]
+    fn marks_only_explicit_upstream_http_error_evidence() {
+        let base = || serde_json::json!({
+            "provider":"local", "model":"mock", "status":"rate_limited", "index":1
+        });
+        let legacy: Attempt = serde_json::from_value(base()).unwrap();
+        assert_eq!(legacy.upstream_error_label(), None);
+
+        for (value, expected) in [
+            (serde_json::json!(429), Some("× 上游返回 HTTP 429")),
+            (serde_json::json!(502), Some("× 上游返回 HTTP 502")),
+            (serde_json::json!(200), None),
+            (serde_json::json!(399), None),
+            (serde_json::json!(600), None),
+            (serde_json::json!("429"), None),
+            (serde_json::json!(-1), None),
+            (serde_json::json!(429.5), None),
+            (serde_json::Value::Null, None),
+        ] {
+            let mut row = base();
+            row["upstream_response_status"] = value;
+            let attempt: Attempt = serde_json::from_value(row).unwrap();
+            assert_eq!(attempt.upstream_error_label().as_deref(), expected);
+        }
     }
 
     #[test]

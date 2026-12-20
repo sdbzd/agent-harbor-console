@@ -261,11 +261,27 @@ pub fn auto_core_test_eligible(
         .is_none_or(|(lane, last)| lane != Channel::Test || key > last)
 }
 
+pub const RELEASE_PAGE_SIZE: usize = 30;
+pub const MAX_HISTORY_PAGES: u8 = 10;
+
 pub fn discover(component: Component) -> Result<Vec<Release>, String> {
-    let url = format!("https://api.github.com/repos/sdbzd/{}/releases?per_page=30", component.repo());
+    let url = format!("https://api.github.com/repos/sdbzd/{}/releases?per_page={RELEASE_PAGE_SIZE}", component.repo());
+    discover_url(&url)
+}
+
+/// Later pages are for read-only history, never for the installer.
+pub fn discover_history_page(component: Component, page: u8) -> Result<Vec<Release>, String> {
+    if !(2..=MAX_HISTORY_PAGES).contains(&page) {
+        return Err("历史页码超出范围".into());
+    }
+    let url = format!("https://api.github.com/repos/sdbzd/{}/releases?per_page={RELEASE_PAGE_SIZE}&page={page}", component.repo());
+    discover_url(&url)
+}
+
+fn discover_url(url: &str) -> Result<Vec<Release>, String> {
     let json = powershell(
         "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; (Invoke-WebRequest -UseBasicParsing -Uri $env:HARBOR_UPDATE_URL -Headers @{'User-Agent'='Agent-Harbor-Console';'Accept'='application/vnd.github+json'} -TimeoutSec 25).Content",
-        &[("HARBOR_UPDATE_URL", &url)]
+        &[("HARBOR_UPDATE_URL", url)]
     )?;
     serde_json::from_str(json.trim_start_matches('\u{feff}').trim()).map_err(|e| e.to_string())
 }

@@ -57,10 +57,67 @@ enum AutoWork {
     Check(AutoCoreTarget, mpsc::Receiver<Result<Vec<Release>, String>>),
     Stage(AutoCoreTarget, Candidate, mpsc::Receiver<Result<PathBuf, String>>),
 }
+#[derive(Default)]
+struct TestHistory {
+    releases: Vec<Release>,
+    last_page: u8,
+    end: bool,
+    error_until: Option<Instant>,
+    worker: Option<mpsc::Receiver<Result<Vec<Release>, String>>>,
+}
+impl TestHistory {
+    fn append(&mut self, rows: Vec<Release>) {
+        self.last_page += 1;
+        // The API page may consist entirely of non-Test rows or duplicate tags.
+        self.end = rows.len() < updater::RELEASE_PAGE_SIZE;
+        for row in rows {
+            if !self.releases.iter().any(|seen| seen.tag_name == row.tag_name) {
+                self.releases.push(row);
+            }
+        }
+        self.error_until = None;
+    }
+    fn next_page(&self) -> Option<u8> {
+        (self.last_page > 0 && !self.end && self.last_page < updater::MAX_HISTORY_PAGES)
+            .then(|| self.last_page + 1)
+    }
+    fn can_load(&self) -> bool {
+        self.worker.is_none() && self.next_page().is_some()
+            && self.error_until.is_none_or(|until| Instant::now() >= until)
+    }
+    fn start(&mut self, component: Component, ctx: &egui::Context) {
+        if !self.can_load() { return; }
+        let page = self.next_page().unwrap();
+        let (tx, rx) = mpsc::channel();
+        self.worker = Some(rx);
+        self.error_until = None;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(updater::discover_history_page(component, page));
+            ctx.request_repaint();
+        });
+    }
+    fn poll(&mut self) {
+        let Some(rx) = &self.worker else { return; };
+        match rx.try_recv() {
+            Ok(Ok(rows)) => { self.worker = None; self.append(rows); }
+            Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                self.worker = None;
+                self.error_until = Some(Instant::now() + Duration::from_secs(5));
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+}
+fn history_slot(component: Component) -> usize {
+    match component { Component::Console => 0, Component::Core => 1 }
+}
+
 pub struct UpdateUi {
     prefs: Preferences,
     checks: Option<mpsc::Receiver<CheckRow>>,
     results: CheckResult,
+    history: [TestHistory; 2],
     staging: Option<mpsc::Receiver<Result<PathBuf, String>>>,
     staged: Option<PathBuf>,
     staged_candidate: Option<Candidate>,
@@ -71,7 +128,7 @@ pub struct UpdateUi {
 }
 impl Default for UpdateUi {
     fn default() -> Self {
-        Self { prefs: Preferences::load(), checks: None, results: Vec::new(), staging: None, staged: None, staged_candidate: None, confirm_install: false, message: None, auto: None, next_auto_check: None }
+        Self { prefs: Preferences::load(), checks: None, results: Vec::new(), history: Default::default(), staging: None, staged: None, staged_candidate: None, confirm_install: false, message: None, auto: None, next_auto_check: None }
     }
 }
 impl UpdateUi {
@@ -88,6 +145,7 @@ impl UpdateUi {
         let ctx = ctx.clone();
         self.checks = Some(rx);
         self.results.clear();
+        self.history = Default::default();
         self.message = None;
         std::thread::spawn(move || {
             check_repositories(discover, |row| {
@@ -96,10 +154,21 @@ impl UpdateUi {
             });
         });
     }
-    pub fn tick(&mut self, _ctx: &egui::Context) {
+    pub fn tick(&mut self, ctx: &egui::Context) {
+        for history in &mut self.history {
+            history.poll();
+            if let Some(wait) = history.error_until.and_then(|until| until.checked_duration_since(Instant::now())) {
+                if !wait.is_zero() { ctx.request_repaint_after(wait); }
+            }
+        }
         while let Some(rx) = &self.checks {
             match rx.try_recv() {
                 Ok(row) => {
+                    if self.prefs.selected_channel() == Channel::Test {
+                        if let Ok(releases) = &row.1 {
+                            self.history[history_slot(row.0)].append(releases.clone());
+                        }
+                    }
                     self.results.push(row);
                     self.results.sort_by_key(|(component, _)| *component == Component::Core);
                     if self.results.len() == 2 { self.checks = None; }
@@ -226,6 +295,7 @@ impl UpdateUi {
             self.next_auto_check = None;
             self.prefs.experimental = channel != Channel::Stable;
             self.results.clear();
+            self.history = Default::default();
             self.staged = None;
             self.staged_candidate = None;
             self.confirm_install = false;
@@ -278,6 +348,8 @@ impl UpdateUi {
             ui.label("正在验证内核更新包并等待现有请求结束。请勿退出 Console。");
         }
         let mut stage = None;
+        let mut load_history = None;
+        let history_busy = self.history.iter().any(|history| history.worker.is_some());
         for (component, result) in &self.results {
             ui.separator();
             ui.strong(match component { Component::Console => "Console", Component::Core => "Harbor Core" });
@@ -313,12 +385,14 @@ impl UpdateUi {
             }
             if channel == Channel::Test {
                 if let Ok(releases) = result {
-                    egui::CollapsingHeader::new("最近 30 个发布中找到的测试版")
+                    let pager = &self.history[history_slot(*component)];
+                    let source = if pager.last_page == 0 { releases } else { &pager.releases };
+                    egui::CollapsingHeader::new("已查看发布中的测试版")
                         .id_salt((component.repo(), "test-release-history"))
                         .show(ui, |ui| {
-                            let history = updater::verified_test_history(*component, releases);
+                            let history = updater::verified_test_history(*component, source);
                             if history.is_empty() {
-                                ui.small("此页未找到具备可校验 Windows 包的已发布测试版");
+                                ui.small("已查看页面中未找到具备可校验 Windows 包的已发布测试版");
                             }
                             for release in history {
                                 ui.horizontal_wrapped(|ui| {
@@ -329,9 +403,26 @@ impl UpdateUi {
                                     ui.small(release.published_at.as_deref().unwrap_or("—"));
                                 });
                             }
+                            if pager.last_page == 0 {
+                                ui.small("当前仅显示首页；手动检查更新后可加载更早版本。");
+                            } else if pager.end {
+                                ui.small(format!("已到 GitHub 返回的末页（{} 页）", pager.last_page));
+                            } else if pager.next_page().is_none() {
+                                ui.small(format!("已达查看上限（{} 页），可能还有更早发布。", updater::MAX_HISTORY_PAGES));
+                            } else {
+                                ui.small(format!("已查看 {} 页，每页最多 {} 个发布。", pager.last_page, updater::RELEASE_PAGE_SIZE));
+                                if pager.worker.is_some() { ui.small("正在加载更早发布…"); }
+                                if pager.error_until.is_some() { ui.small("加载失败，已保留已查看版本；可稍后重试。"); }
+                                if ui.add_enabled(!busy && !history_busy && pager.can_load(), egui::Button::new("加载更早")).clicked() {
+                                    load_history = Some(*component);
+                                }
+                            }
                         });
                 }
             }
+        }
+        if let Some(component) = load_history.filter(|_| stage.is_none()) {
+            self.history[history_slot(component)].start(component, ui.ctx());
         }
         if let Some(candidate) = stage {
             let (tx, rx) = mpsc::channel();
@@ -456,12 +547,46 @@ mod tests {
 
 
     #[test]
+    fn history_advances_on_success_only_and_ends_on_raw_short_page() {
+        let mut history = TestHistory::default();
+        assert_eq!(history.next_page(), None);
+        let row = test_release("v0.1.0-test.1", true, false, None);
+        history.append(vec![row.clone(); updater::RELEASE_PAGE_SIZE]);
+        assert_eq!(history.releases.len(), 1);
+        assert_eq!(history.next_page(), Some(2));
+        let (tx, rx) = mpsc::channel();
+        history.worker = Some(rx);
+        tx.send(Err("mock rate limit".into())).unwrap();
+        history.poll();
+        assert_eq!(history.releases.len(), 1);
+        assert_eq!(history.next_page(), Some(2));
+        assert!(!history.can_load());
+        history.append(vec![row]);
+        assert_eq!(history.releases.len(), 1);
+        assert_eq!(history.last_page, 2);
+        assert!(history.end);
+        assert_eq!(history.next_page(), None);
+    }
+
+    #[test]
+    fn full_history_at_cap_does_not_claim_end() {
+        let mut history = TestHistory::default();
+        let row = test_release("v0.1.0-test.1", true, false, None);
+        for _ in 0..updater::MAX_HISTORY_PAGES {
+            history.append(vec![row.clone(); updater::RELEASE_PAGE_SIZE]);
+        }
+        assert_eq!(history.last_page, updater::MAX_HISTORY_PAGES);
+        assert!(!history.end);
+        assert_eq!(history.next_page(), None);
+    }
+
+    #[test]
     fn responsive_repository_is_visible_before_other_finishes() {
         use std::{sync::{Arc, Mutex}, time::{Duration, Instant}};
         for slow in [Component::Console, Component::Core] {
             let ctx = egui::Context::default();
             let mut ui = UpdateUi {
-                prefs: Preferences { channel: Some(Channel::Test), ..Preferences::default() }, checks: None, results: Vec::new(),
+                prefs: Preferences { channel: Some(Channel::Test), ..Preferences::default() }, checks: None, results: Vec::new(), history: Default::default(),
                 staging: None, staged: None, staged_candidate: None,
                 confirm_install: false, message: None, auto: None, next_auto_check: None,
             };

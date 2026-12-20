@@ -990,6 +990,112 @@ mod tests {
     }
 
     #[test]
+    fn exact_trace_button_uses_single_observation_over_http_and_fails_closed() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        const ID: &str = "flow-01234567-89ab-cdef-0123-456789abcdef";
+        const OTHER: &str = "flow-01234567-89ab-cdef-0123-456789abcdea";
+        const BUTTON: &str = "查看精确请求轨迹";
+        const EXPECTED: &str = "GET /admin/metadata/request-traces/by-observation/flow-01234567-89ab-cdef-0123-456789abcdef HTTP/1.1";
+
+        fn walk(shape: &egui::Shape, visit: &mut impl FnMut(&egui::epaint::TextShape)) {
+            match shape {
+                egui::Shape::Text(t) => visit(t),
+                egui::Shape::Vec(inner) => inner.iter().for_each(|child| walk(child, visit)),
+                _ => {}
+            }
+        }
+        fn paint(ctx: &egui::Context, view: &mut LiveUi, base: &str, events: Vec<egui::Event>) -> egui::FullOutput {
+            let now = Instant::now();
+            view.started = Some(now); // Keep the snapshot fixture; only the exact button makes HTTP.
+            view.received = Some(now);
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 1400.0))),
+                events, ..Default::default()
+            }, |root| { egui::CentralPanel::default().show_inside(root, |root| view.show(root, base)); })
+        }
+        fn pointer(pos: Pos2, pressed: bool) -> Vec<egui::Event> {
+            vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]
+        }
+
+        let hit = |id| serde_json::json!({"observation_id": ID, "found": true,
+            "trace":{"observation_id": id,"request_id":"exact-click-fixture",
+            "attempts":[{"attempt_index":1,"provider":"fixture-provider","model":"fixture-model","success":true,"dispatched":true}]}});
+        for (status, reply, shown) in [
+            ("200 OK", hit(ID), "请求 ID：exact-click-fixture"),
+            ("404 Not Found", serde_json::json!({"traces":[{"request_id":"legacy-secret"}]}), "此网关不支持精确轨迹查询"),
+            ("200 OK", hit(OTHER), "轨迹与所选请求不匹配"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let (line_tx, line_rx) = mpsc::channel();
+            let server = std::thread::spawn(move || {
+                let end = Instant::now() + Duration::from_secs(3);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < end =>
+                            std::thread::sleep(Duration::from_millis(10)),
+                        Err(e) => panic!("no exact request: {e}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut headers = BufReader::new(&mut stream);
+                let mut line = String::new();
+                assert_ne!(headers.read_line(&mut line).unwrap(), 0);
+                line_tx.send(line.trim_end().to_owned()).unwrap();
+                loop {
+                    line.clear();
+                    if headers.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+                }
+                drop(headers);
+                let body = reply.to_string();
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            });
+            let ctx = egui::Context::default();
+            let mut view = LiveUi {
+                base: base.clone(),
+                snapshot: Some(Snapshot { available: true, counters: None, dropped: 0,
+                    requests: vec![request_with(serde_json::json!({"id": ID}))] }),
+                ..Default::default()
+            };
+            let first = paint(&ctx, &mut view, &base, vec![]);
+            let mut button = None;
+            for clipped in &first.shapes {
+                walk(&clipped.shape, &mut |t| if t.galley.text() == BUTTON {
+                    button = Some(t.pos + t.galley.size() * 0.5);
+                });
+            }
+            let button = button.expect("drawn exact lookup button");
+            paint(&ctx, &mut view, &base, pointer(button, true));
+            paint(&ctx, &mut view, &base, pointer(button, false));
+            assert_eq!(line_rx.recv_timeout(Duration::from_secs(3)).unwrap(), EXPECTED);
+            server.join().unwrap();
+
+            let end = Instant::now() + Duration::from_secs(3);
+            let visible = loop {
+                let output = paint(&ctx, &mut view, &base, vec![]);
+                let mut visible = Vec::new();
+                for clipped in &output.shapes {
+                    walk(&clipped.shape, &mut |t| visible.push(t.galley.text().to_owned()));
+                }
+                if view.exact.worker.is_none() { break visible; }
+                assert!(Instant::now() < end, "exact result did not reach the UI");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert!(visible.iter().any(|text| text == shown), "{visible:?}");
+            assert!(!visible.iter().any(|text| text.contains("legacy-secret")), "{visible:?}");
+            if status != "200 OK" || shown != "请求 ID：exact-click-fixture" {
+                assert!(!visible.iter().any(|text| text.contains("exact-click-fixture")), "{visible:?}");
+            }
+        }
+    }
+
+    #[test]
     fn pause_click_same_frame_as_response_keeps_last_snapshot() {
         fn snap(dropped: u64) -> Snapshot {
             serde_json::from_value(serde_json::json!({

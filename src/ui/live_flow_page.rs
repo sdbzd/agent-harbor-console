@@ -251,6 +251,8 @@ pub struct LiveUi {
     snapshot: Option<Snapshot>,
     worker: Option<mpsc::Receiver<Result<Snapshot, String>>>,
     worker_invalidated: bool,
+    // Keep the last drawing, but do not treat a pre-pause sample as current.
+    awaiting_resumed_snapshot: bool,
     started: Option<Instant>,
     received: Option<Instant>,
     base: String,
@@ -275,6 +277,9 @@ impl LiveUi {
         }
     }
     fn poll(&mut self, ctx: &egui::Context, base: &str) {
+        if self.paused {
+            self.awaiting_resumed_snapshot = true;
+        }
         if let Some(rx) = &self.worker {
             // Drain, but never publish a reply which crossed a pause.
             self.worker_invalidated |= self.paused;
@@ -286,7 +291,8 @@ impl LiveUi {
                 Ok(Ok(s)) if s.available => {
                     let now = Instant::now();
                     self.rates.clear();
-                    if let (Some(old), Some(at)) = (&self.snapshot, self.previous_at) {
+                    let previous = (!self.awaiting_resumed_snapshot).then_some(self.snapshot.as_ref()).flatten();
+                    if let (Some(old), Some(at)) = (previous, self.previous_at) {
                         let seconds = match (&old.counters, &s.counters) {
                             (Some(a), Some(b)) if a.instance == b.instance => {
                                 b.sample_ms.checked_sub(a.sample_ms).map(|ms| ms as f64 / 1000.0)
@@ -303,7 +309,8 @@ impl LiveUi {
                             }
                         }
                     }
-                    self.interval = self.snapshot.as_ref().and_then(|old| interval(old.counters.as_ref()?, s.counters.as_ref()?));
+                    self.interval = previous.and_then(|old| interval(old.counters.as_ref()?, s.counters.as_ref()?));
+                    self.awaiting_resumed_snapshot = false;
                     self.previous_at = Some(now);
                     self.snapshot = Some(s); self.received = Some(now); self.error = None; self.worker = None;
                 }
@@ -341,7 +348,8 @@ impl LiveUi {
         });
         self.poll(ui.ctx(), base);
         let received_age_ms = self.received.map(|t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX));
-        let fresh = !self.paused && self.error.is_none() && received_age_ms.is_some_and(|ms| ms < RECENT_MS);
+        let fresh = !self.paused && !self.awaiting_resumed_snapshot && self.error.is_none()
+            && received_age_ms.is_some_and(|ms| ms < RECENT_MS);
         // Age event times against one monotonic timestamp per frame. A paused or
         // unavailable view is a frozen snapshot, not a claim about current traffic.
         let since_snapshot_ms = if fresh { received_age_ms.unwrap_or(0) } else { 0 };
@@ -1198,12 +1206,32 @@ mod tests {
         assert_eq!(ui.received, Some(received));
         assert!(ui.worker.is_none(), "the obsolete worker should be drained, not left pending");
         paint(&ctx, &mut ui, pointer(pos, true));
-        paint(&ctx, &mut ui, pointer(pos, false));
+        let resuming = paint(&ctx, &mut ui, pointer(pos, false));
         assert!(!ui.paused);
+        assert!(ui.awaiting_resumed_snapshot);
+        let frozen_label = "实时数据暂不可用 · 显示最后快照";
+        strings.clear();
+        for clipped in &resuming.shapes { texts(&clipped.shape, &mut strings); }
+        assert!(strings.iter().any(|x| x == frozen_label), "{strings:?}");
+        assert_eq!(ui.snapshot.as_ref().unwrap().dropped, 7);
+        assert_eq!(ui.received, Some(received));
+        let (tx, rx) = mpsc::channel();
+        ui.worker = Some(rx);
+        tx.send(Err("mock fetch error".into())).unwrap();
+        let failed = paint(&ctx, &mut ui, vec![]);
+        strings.clear();
+        for clipped in &failed.shapes { texts(&clipped.shape, &mut strings); }
+        assert!(strings.iter().any(|x| x == frozen_label), "{strings:?}");
+        assert!(ui.awaiting_resumed_snapshot);
+        assert_eq!(ui.snapshot.as_ref().unwrap().dropped, 7);
         let (tx, rx) = mpsc::channel();
         ui.worker = Some(rx);
         tx.send(Ok(snap(11))).unwrap();
-        paint(&ctx, &mut ui, vec![]);
+        let resumed = paint(&ctx, &mut ui, vec![]);
+        strings.clear();
+        for clipped in &resumed.shapes { texts(&clipped.shape, &mut strings); }
+        assert!(!strings.iter().any(|x| x == frozen_label), "{strings:?}");
+        assert!(!ui.awaiting_resumed_snapshot);
         assert_eq!(ui.snapshot.as_ref().unwrap().dropped, 11, "new work after resume should publish");
     }
 

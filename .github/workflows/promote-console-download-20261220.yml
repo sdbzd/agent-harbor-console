@@ -1,0 +1,104 @@
+name: Publish verified Harbor Console Windows download
+on:
+  push:
+    branches: ['release/promote-verified-console-test-011-1']
+    paths: ['.github/workflows/promote-console-download-20261220.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: harbor-console-windows-download-20261220
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: sdbzd/agent-harbor-console
+      STAGE_RUN: '50607063738'
+      STAGE_BRANCH: 'test/windows-integration-20261218'
+      SOURCE: '507300bc023429cd84f3289076f84a478f641465'
+      ARTIFACT: '17358239296'
+      ARCHIVE_SHA: '79498b596999911e742a5f37ceb64e509dff44b35b72a3f705f66b3b911ee964'
+      TAG: 'console-windows-test-20261220.1'
+      ASSET: 'harbor-console-windows-x64.zip'
+    steps:
+      - name: Verify and publish exact existing Windows portable ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          function Read-GitHubJson([string]$path) {
+            $raw = & gh api $path
+            if ($LASTEXITCODE -ne 0) { throw "GitHub API read failed: $path" }
+            return ($raw | ConvertFrom-Json)
+          }
+          function Read-IfPresent([string]$path) {
+            $raw = & gh api $path 2>&1
+            if ($LASTEXITCODE -eq 0) { return (($raw -join "`n") | ConvertFrom-Json) }
+            if (($raw -join ' ') -notmatch 'HTTP 404') { throw "GitHub lookup failed without a confirmed 404: $path" }
+            return $null
+          }
+          $prefix = "repos/$env:GH_REPO"
+          $stage = Read-GitHubJson "$prefix/actions/runs/$env:STAGE_RUN"
+          if ($stage.head_sha -cne $env:SOURCE -or $stage.head_branch -cne $env:STAGE_BRANCH -or
+              $stage.path -cne '.github/workflows/ci.yml' -or $stage.event -ne 'pull_request' -or
+              $stage.head_repository.full_name -cne $env:GH_REPO -or
+              $stage.status -ne 'completed' -or $stage.conclusion -ne 'success') { throw 'Unexpected Windows CI identity' }
+          $artifact = Read-GitHubJson "$prefix/actions/artifacts/$env:ARTIFACT"
+          if ($artifact.name -cne 'agent-harbor-console-windows-x64' -or $artifact.expired -or
+              $artifact.digest -cne "sha256:$env:ARCHIVE_SHA" -or $artifact.size_in_bytes -ne 5205047 -or
+              $artifact.workflow_run.id -ne [long]$env:STAGE_RUN -or $artifact.workflow_run.head_sha -cne $env:SOURCE) { throw 'Unexpected artifact identity' }
+          & curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --header "Authorization: Bearer $env:GH_TOKEN" --output $env:ASSET "https://api.github.com/$prefix/actions/artifacts/$env:ARTIFACT/zip"
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $env:ASSET -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:ARCHIVE_SHA) { throw 'Windows ZIP checksum mismatch' }
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $env:ASSET).Path)
+          try {
+            $required = @('fag-console.exe', 'README.md', 'SHA256SUMS.txt')
+            $allowed = $required + @('CHANGELOG.md', 'LICENSE')
+            $names = @($zip.Entries | ForEach-Object FullName)
+            if ($names.Count -gt $allowed.Count -or ($names | Sort-Object -Unique).Count -ne $names.Count) { throw 'Unexpected ZIP names' }
+            foreach ($name in $names) { if ($name -cnotin $allowed) { throw 'Unexpected ZIP entry' } }
+            foreach ($name in $required) { if ($name -cnotin $names) { throw 'Required ZIP entry missing' } }
+            $reader = [System.IO.StreamReader]::new($zip.GetEntry('SHA256SUMS.txt').Open())
+            try { $line = $reader.ReadToEnd().Trim() } finally { $reader.Dispose() }
+            if ($line -cnotmatch '^([a-f0-9]{64})  fag-console\.exe$') { throw 'Invalid inner checksum' }
+            $inner = $Matches[1]
+            $stream = $zip.GetEntry('fag-console.exe').Open()
+            try {
+              if ($stream.ReadByte() -ne 77 -or $stream.ReadByte() -ne 90) { throw 'Missing Windows PE signature' }
+            } finally { $stream.Dispose() }
+            $stream = $zip.GetEntry('fag-console.exe').Open()
+            try { $actual = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)).ToLowerInvariant() }
+            finally { $stream.Dispose() }
+            if ($actual -cne $inner) { throw 'EXE checksum mismatch' }
+          } finally { $zip.Dispose() }
+          $priorLatest = (Read-IfPresent "$prefix/releases/latest").tag_name
+          if ((Read-IfPresent "$prefix/releases/tags/$env:TAG") -or (Read-IfPresent "$prefix/git/ref/tags/$env:TAG")) { throw 'Release or tag exists; do not overwrite' }
+          $known = @(gh release list -R $env:GH_REPO --limit 100 --json tagName,isDraft | ConvertFrom-Json)
+          if ($LASTEXITCODE -ne 0 -or ($known | Where-Object tagName -CEQ $env:TAG)) { throw 'Release inventory not clear' }
+          "$env:ARCHIVE_SHA  $env:ASSET" | Set-Content -Encoding ascii -LiteralPath SHA256SUMS.txt
+          @'
+          Windows x64 ZIP for manual testing. Extract it into a separate folder and launch fag-console.exe. This download does not enter the in-app update channel or replace a running gateway.
+          
+          The Test update channel shows read-only history from the most recent 30 GitHub releases, including older eligible builds and the installed version. Live monitoring pause and resume no longer treat the previous snapshot as fresh. Windows CI passed 165 tests; this package has not been tested by clicking through on a physical desktop.
+          
+          Source: 507300bc023429cd84f3289076f84a478f641465. The ZIP is the unchanged Windows CI artifact 17358239296.
+          '@ | Set-Content -Encoding utf8 -LiteralPath release-notes.md
+          & gh release create $env:TAG -R $env:GH_REPO --target $env:SOURCE --draft --prerelease --latest=false --title 'Harbor Console Windows test download · 2026-12-20' --notes-file release-notes.md $env:ASSET SHA256SUMS.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Draft creation failed' }
+          $drafts = @(Read-GitHubJson "$prefix/releases?per_page=100" | Where-Object tag_name -CEQ $env:TAG)
+          if ($drafts.Count -ne 1) { throw 'Draft identity is ambiguous' }
+          $draft = $drafts[0]
+          $asset = @($draft.assets | Where-Object name -CEQ $env:ASSET)
+          if (!$draft.draft -or !$draft.prerelease -or $draft.target_commitish -cne $env:SOURCE -or
+              $asset.Count -ne 1 -or $asset[0].digest -cne "sha256:$env:ARCHIVE_SHA" -or $asset[0].size -ne 5205047) { throw 'Draft metadata or assets mismatch; left unpublished' }
+          & gh release edit $env:TAG -R $env:GH_REPO --draft=false --prerelease --latest=false
+          if ($LASTEXITCODE -ne 0) { throw 'Publication call failed' }
+          $tag = Read-GitHubJson "$prefix/git/ref/tags/$env:TAG"
+          if ($tag.object.type -cne 'commit' -or $tag.object.sha -cne $env:SOURCE) { throw 'Public tag points to unexpected source' }
+          if ((Read-IfPresent "$prefix/releases/latest").tag_name -cne $priorLatest) { throw 'Latest changed unexpectedly' }
+          $public = "https://github.com/$env:GH_REPO/releases/download/$env:TAG/$env:ASSET"
+          & curl.exe --fail --silent --show-error --location --retry 3 --retry-delay 3 --output public.zip $public
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath public.zip -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:ARCHIVE_SHA) { throw 'Public re-download did not verify; inspect before retrying' }
+          "Verified anonymous download: $public"

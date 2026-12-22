@@ -1,41 +1,62 @@
 use crate::kernel::i18n;
 use crate::config_io::{key_fingerprint, yaml_scalar, Target};
-use crate::gateway::Snapshot;
-use crate::keys_page::{provider_kinds, AddProvider, KeysUi, PickerMsg};
+use crate::gateway::{KeyView, ProviderView, Snapshot};
+use crate::keys_page::{ctl_text, key_mask_for_display, provider_kinds, AddProvider, KeysUi, PickerMsg};
 use crate::theme::*;
 use crate::widgets::{badge, badge_color, primary_button_enabled, switch};
 use egui::{Button, Color32, CornerRadius, Frame, Id, Margin, Modal, RichText, ScrollArea, Stroke};
 use std::sync::mpsc::Sender;
 
-/// 行内「编辑」弹窗状态
+/// Replace a credential with new input, never a read-back draft.
 #[derive(Clone)]
 pub struct EditKey {
     pub provider: String,
     pub key_id: String,
     pub masked: String,
     pub draft: String,
-    pub tier_paid: bool,
+    pub keep_disabled: bool,
 }
 
-/// 「导出」弹窗状态（items 在打开时从当前可见列表捕获）
+/// An allowlisted export record from the masked admin snapshot, not a restore file.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct KeyExportRow {
+    provider: String,
+    key_masked: String,
+    status: String,
+    last_http_error: Option<u16>,
+}
+
+impl KeyExportRow {
+    pub fn from_snapshot(p: &ProviderView, key: &KeyView) -> Self {
+        let status = if key.disabled_by_config == Some(true) || key.operator_disabled == Some(true) {
+            "disabled"
+        } else if key.availability_reason.as_deref() == Some("auth_failed") {
+            "invalid_credential"
+        } else {
+            match key.status.as_str() {
+                s @ ("available" | "probing" | "rate_limited" | "cooldown" | "disabled" | "pending_config") => s,
+                _ => "unknown",
+            }
+        };
+        Self {
+            provider: p.name.clone(),
+            key_masked: key_mask_for_display(&key.masked),
+            status: status.into(),
+            last_http_error: key.last_error_status,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ExportState {
-    pub format: usize,                              // 0 JSON 1 ENV
-    pub raw: Option<Vec<(String, String, String)>>, // provider, masked, 全文 key
+    pub raw: Option<Vec<KeyExportRow>>,
     pub loading: bool,
     pub status: Option<(bool, String)>,
-    pub saved_path: Option<String>,
 }
 
 impl ExportState {
-    pub fn new(_items: Vec<(String, String, String)>) -> Self {
-        Self {
-            format: 0,
-            raw: None,
-            loading: true,
-            status: None,
-            saved_path: None,
-        }
+    pub fn new(items: Vec<KeyExportRow>) -> Self {
+        Self { raw: Some(items), loading: false, status: None }
     }
 }
 
@@ -51,15 +72,18 @@ pub struct DeleteKey {
 #[derive(Clone)]
 pub struct KeyDetail {
     pub provider: String,
-    pub key_id: String,
     pub masked: String,
     pub status_word: String,
-    pub usage: Option<f64>,
+    pub tier: Option<String>,
+    pub tpd_used: Option<u64>,
     pub rpd_used: Option<u64>,
-    pub rpd_limit: Option<u64>,
-    pub success: u64,
-    pub fail: u64,
+    pub rpm_used: Option<u64>,
+    pub tpm_used: Option<u64>,
     pub last_error: Option<u16>,
+    pub last_success_at: Option<u64>,
+    pub in_flight: Option<u64>,
+    // Legacy App channels are not supplied by the new details flow and are
+    // never rendered. The UI does not fetch per-key plaintext to show details.
     pub data: Option<serde_json::Value>,
     pub loading: bool,
 }
@@ -78,7 +102,7 @@ pub fn show(
     base: &str,
     cmd_tx: &Sender<crate::gateway::Cmd>,
     act_tx: &Sender<Result<String, String>>,
-    _export_tx: &Sender<Result<String, String>>, // 导出抓取由打开时的 spawn_export_fetch 发起
+    _export_tx: &Sender<Result<String, String>>, // Retain the legacy App signature; metadata export is local.
     picker_tx: &Sender<PickerMsg>,
     kui: &mut KeysUi,
 ) {
@@ -127,6 +151,7 @@ pub fn show(
                 ui.add_sized(
                     [440.0, 26.0],
                     egui::TextEdit::singleline(&mut add.key)
+                        .password(true)
                         .hint_text(i18n::t("粘贴 API key"))
                         .font(egui::TextStyle::Monospace),
                 );
@@ -283,6 +308,7 @@ pub fn show(
                         form_label(ui, i18n::t("第一把 API Key"));
                         ui.add(
                             egui::TextEdit::singleline(&mut add.key)
+                                .password(true)
                                 .hint_text(i18n::t("可留空，之后在密钥页添加"))
                                 .desired_width(330.0)
                                 .font(egui::TextStyle::Monospace),
@@ -330,89 +356,58 @@ pub fn show(
         }
     }
 
-    // ── 编辑密钥（模态，预填当前全文） ──
+    // Replace existing Key with a new, masked input. No existing value is loaded into UI state.
     if let Some(mut ed) = kui.editing.clone() {
         let mut save = false;
         let mut cancel = false;
         let resp = Modal::new(Id::new("dlg_edit"))
-            .frame(MODAL_FRAME())
+            .frame(KEY_MODAL_FRAME())
             .show(ctx, |ui| {
-                ui.label(RichText::new(i18n::t("编辑密钥")).heading().strong());
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&ed.provider).small().strong());
-                    ui.label(
-                        RichText::new(&ed.masked)
-                            .monospace()
-                            .small()
-                            .color(TEXT_MUTED),
+                crate::theme::graphite::scope(ui, |ui| {
+                    ui.label(RichText::new(ctl_text("更换凭据", "Replace credential")).heading().strong());
+                    ui.label(RichText::new(format!("{} / {}", ed.provider, ed.masked)).small().monospace());
+                    ui.add_space(8.0);
+                    ui.label(ctl_text("输入新值；原值不会回显。", "Enter a new credential; the existing value is not shown."));
+                    ui.add_sized(
+                        [ui.available_width().min(390.0), 26.0],
+                        egui::TextEdit::singleline(&mut ed.draft)
+                            .password(true)
+                            .hint_text(ctl_text("粘贴新凭据", "Paste new credential")),
                     );
-                });
-                ui.add_space(10.0);
-                ui.label(RichText::new(i18n::t("密钥值")).small().color(TEXT_MUTED));
-                ui.add_sized(
-                    [440.0, 26.0],
-                    egui::TextEdit::singleline(&mut ed.draft)
-                        .hint_text(i18n::t("载入中…"))
-                        .font(egui::TextStyle::Monospace),
-                );
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(i18n::t("分级")).small().color(TEXT_MUTED));
-                    if chip(ui, i18n::t("免费"), !ed.tier_paid).clicked() {
-                        ed.tier_paid = false;
+                    if ed.keep_disabled {
+                        ui.label(RichText::new(ctl_text(
+                            "保留停用：新凭据先写入配置停用名单，不会因更换接收新请求。",
+                            "Keep disabled: the replacement stays disabled in configuration and will not take new requests.",
+                        )).small().color(crate::theme::graphite::AMBER));
                     }
-                    if chip(ui, i18n::t("付费"), ed.tier_paid).clicked() {
-                        ed.tier_paid = true;
-                    }
-                });
-                ui.add_space(14.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if primary_button(ui, i18n::t("保存")).clicked() {
-                        save = true;
-                    }
-                    if outline_button(ui, i18n::t("取消")).clicked() {
-                        cancel = true;
-                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!ed.draft.trim().is_empty(), Button::new(i18n::t("保存"))).clicked() {
+                            save = true;
+                        }
+                        if ui.button(i18n::t("取消")).clicked() { cancel = true; }
+                    });
                 });
             });
-        if resp.should_close() {
-            cancel = true;
-        }
+        if resp.should_close() { cancel = true; }
         if save && !ed.draft.trim().is_empty() {
-            // 直写 keys.yaml（用户裁定 2026-11-03：不再走 /admin 的增删改接口）
-            let prov = ed.provider.clone();
-            let kid = ed.key_id.clone();
-            let new_value = ed.draft.trim().to_string();
-            // 改值 = 改 keys.yaml + 指纹跟着迁移（停用标记不能留在旧值上）
-            let result = (|| -> Result<(), String> {
-                let old = kui.io.find_value(&prov, &kid)?;
-                let new_id = key_fingerprint(&new_value);
-                kui.io
-                    .mutate(Target::Keys, &prov, |e| e.list_replace("api_keys", &old, &new_value))?;
-                if kui
-                    .io
-                    .read_disabled_keys()?
-                    .get(&prov)
-                    .is_some_and(|v| v.iter().any(|x| x == &kid))
-                {
-                    kui.io.mutate(Target::Config, &prov, |e| {
-                        e.list_replace("disabled_keys", &kid, &new_id)
-                    })?;
-                }
-                Ok(())
-            })();
-            match result {
-                Ok(()) => {
+            match replace_credential(kui, &ed) {
+                Ok(clean) => {
                     kui.io_error = None;
-                    let _ = act_tx.send(Ok(i18n::tf("已更新 {} 的密钥值", &[&prov])));
+                    kui.reload();
+                    let msg = if clean {
+                        ctl_text("新凭据已写入，待网关热加载。", "Replacement written; waiting for the gateway to reload.")
+                    } else {
+                        ctl_text("新凭据已写入并保持停用，旧的停用标记未清理。", "Replacement written and kept disabled; old disabled marker could not be removed.")
+                    };
+                    let _ = act_tx.send(Ok(msg.into()));
                     let _ = cmd_tx.send(crate::gateway::Cmd::Refresh);
                     kui.editing = None;
                 }
-                Err(e) => {
-                    kui.io_error = Some(e.clone());
-                    let _ = act_tx.send(Err(e));
-                    kui.editing = Some(ed); // 保留输入，便于重试
+                Err(err) => {
+                    kui.io_error = Some(err.clone());
+                    let _ = act_tx.send(Err(err));
+                    kui.editing = Some(ed);
                 }
             }
         } else if cancel {
@@ -422,118 +417,52 @@ pub fn show(
         }
     }
 
-    // ── 导出（模态） ──
+    // Static JSON preview/export. It cannot call the raw-key API or read a key file.
     if let Some(mut ex) = kui.exporting.clone() {
         let mut close = false;
         let mut do_copy = false;
         let mut do_save = false;
+        let text = ex.raw.as_deref().map(build_metadata_json);
         let resp = Modal::new(Id::new("dlg_export"))
-            .frame(MODAL_FRAME())
-            .show(ctx, |ui| {
-                ui.label(RichText::new(i18n::t("导出密钥")).heading().strong());
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(
-                        i18n::t("明文导出当前可见的全部密钥（与网关明文存储策略一致，注意保管）。"),
-                    )
-                    .small()
-                    .color(TEXT_MUTED),
-                );
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(i18n::t("格式")).small().color(TEXT_MUTED));
-                    if chip(ui, "JSON", ex.format == 0).clicked() {
-                        ex.format = 0;
-                    }
-                    if chip(ui, "ENV", ex.format == 1).clicked() {
-                        ex.format = 1;
-                    }
-                    if ex.loading {
-                        ui.label(RichText::new(i18n::t("正在读取全文密钥…")).small().color(TEXT_MUTED));
-                    }
-                });
+            .frame(KEY_MODAL_FRAME())
+            .show(ctx, |ui| crate::theme::graphite::scope(ui, |ui| {
+                ui.label(RichText::new(ctl_text("导出脱敏信息", "Export redacted metadata")).heading().strong());
+                ui.label(ctl_text("仅供查看；不含密钥，不能用于恢复或导入。",
+                    "For inspection only. This contains no credentials and cannot be used to restore or import keys."));
                 ui.add_space(8.0);
-                Frame::new()
-                    .fill(SECONDARY)
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(10))
-                    .show(ui, |ui| {
-                        ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                            match (&ex.raw, ex.loading) {
-                                (Some(items), false) => {
-                                    let text = match ex.format {
-                                        1 => build_env(items),
-                                        _ => build_json(items),
-                                    };
-                                    ui.label(RichText::new(&text).monospace().size(11.5));
-                                }
-                                _ => {
-                                    ui.label(RichText::new("…").color(TEXT_MUTED));
-                                }
-                            }
-                        });
+                if let Some(text) = text.as_deref() {
+                    ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                        ui.label(RichText::new(text).monospace().small());
                     });
-                if let Some((ok, msg)) = &ex.status {
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(msg)
-                            .small()
-                            .color(if *ok { GREEN } else { RED }),
-                    );
                 }
-                ui.add_space(12.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if outline_button(ui, i18n::t("关闭")).clicked() {
-                        close = true;
-                    }
-                    if outline_button(ui, i18n::t("保存文件")).clicked() && !ex.loading && ex.raw.is_some()
-                    {
-                        do_save = true;
-                    }
-                    if primary_button(ui, i18n::t("复制全部")).clicked() && !ex.loading && ex.raw.is_some()
-                    {
-                        do_copy = true;
-                    }
+                if let Some((ok, message)) = &ex.status {
+                    let color = if *ok { crate::theme::graphite::GREEN } else { crate::theme::graphite::RED };
+                    ui.label(RichText::new(message).small().color(color));
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    do_save = ui.add_enabled(!ex.loading && text.is_some(), Button::new(i18n::t("保存文件"))).clicked();
+                    do_copy = ui.add_enabled(!ex.loading && text.is_some(), Button::new(ctl_text("复制脱敏信息", "Copy redacted metadata"))).clicked();
+                    close = ui.button(i18n::t("关闭")).clicked();
                 });
-            });
-        if resp.should_close() {
-            close = true;
-        }
-        if do_copy {
-            if let Some(items) = &ex.raw {
-                let text = match ex.format {
-                    1 => build_env(items),
-                    _ => build_json(items),
-                };
-                ctx.copy_text(text);
+            }));
+        if resp.should_close() { close = true; }
+        if let Some(text) = text {
+            if do_copy {
+                ctx.copy_text(text.clone());
                 ex.status = Some((true, i18n::t("已复制到剪贴板").into()));
             }
-        }
-        if do_save {
-            if let Some(items) = &ex.raw {
-                let text = match ex.format {
-                    1 => build_env(items),
-                    _ => build_json(items),
-                };
+            if do_save {
                 let dir = std::env::current_dir().unwrap_or_default().join("exports");
-                let _ = std::fs::create_dir_all(&dir);
                 let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-                let ext = if ex.format == 1 { "env" } else { "json" };
-                let path = dir.join(format!("keys-{stamp}.{ext}"));
-                match std::fs::write(&path, &text) {
-                    Ok(_) => {
-                        ex.saved_path = Some(path.display().to_string());
-                        ex.status = Some((true, i18n::tf("已保存：{}", &[&path.display()])));
-                    }
-                    Err(e) => ex.status = Some((false, i18n::tf("保存失败：{}", &[&e]))),
-                }
+                let path = dir.join(format!("key-metadata-{stamp}.json"));
+                ex.status = Some(match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &text)) {
+                    Ok(_) => (true, i18n::tf("已保存：{}", &[&path.display()])),
+                    Err(e) => (false, i18n::tf("保存失败：{}", &[&e])),
+                });
             }
         }
-        if close {
-            kui.exporting = None;
-        } else {
-            kui.exporting = Some(ex);
-        }
+        kui.exporting = if close { None } else { Some(ex) };
     }
 
     // ── 删除确认（行内「删除」→ 模态） ──
@@ -612,162 +541,37 @@ pub fn show(
         }
     }
 
-    // ── 密钥详情（行内「详情」→ 模态） ──
-    if let Some(d) = kui.detail.clone() {
+    // Render only allowlisted metadata already in the masked provider snapshot.
+    if let Some(d) = kui.detail.as_ref() {
         let mut close = false;
-        let mut copy = false;
         let resp = Modal::new(Id::new("dlg_detail"))
-            .frame(MODAL_FRAME())
-            .show(ctx, |ui| {
-                ui.set_width(560.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(i18n::t("密钥详情")).heading().strong());
-                    let prov = d
-                        .data
-                        .as_ref()
-                        .and_then(|v| v["provider"].as_str())
-                        .unwrap_or(&d.provider);
-                    ui.label(RichText::new(prov).small().color(TEXT_MUTED));
-                    ui.label(
-                        RichText::new(&d.masked)
-                            .monospace()
-                            .small()
-                            .color(TEXT_MUTED),
-                    );
-                });
+            .frame(KEY_MODAL_FRAME())
+            .show(ctx, |ui| crate::theme::graphite::scope(ui, |ui| {
+                ui.label(RichText::new(i18n::t("密钥详情")).heading().strong());
+                ui.label(RichText::new(format!("{} / {}", d.provider, d.masked)).small().monospace());
                 ui.add_space(8.0);
-                let tier = d
-                    .data
-                    .as_ref()
-                    .and_then(|v| v["tier"].as_str())
-                    .unwrap_or("—");
-                let status = d
-                    .data
-                    .as_ref()
-                    .and_then(|v| v["status"].as_str())
-                    .map(debug_status)
-                    .unwrap_or_else(|| d.status_word.clone());
-                let fingerprint = d
-                    .data
-                    .as_ref()
-                    .and_then(|v| v["secret_revision"].as_str())
-                    .unwrap_or("—");
-                let models: Vec<String> = d
-                    .data
-                    .as_ref()
-                    .and_then(|v| v["models"].as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|m| m.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 egui::Grid::new("detail_grid")
                     .num_columns(2)
                     .spacing([16.0, 6.0])
                     .show(ui, |ui| {
-                        field(ui, i18n::t("状态"), &status);
-                        field(ui, i18n::t("分级"), tier);
-                        field(
-                            ui,
-                            i18n::t("用量"),
-                            &d.usage
-                                .map(|p| format!("{p:.0}%"))
-                                .unwrap_or_else(|| "—".into()),
-                        );
-                        field(
-                            ui,
-                            "RPD",
-                            &format!(
-                                "{}/{}",
-                                d.rpd_used
-                                    .map(|v| v.to_string())
-                                    .unwrap_or_else(|| "—".into()),
-                                d.rpd_limit
-                                    .map(|v| v.to_string())
-                                    .unwrap_or_else(|| "∞".into())
-                            ),
-                        );
-                        field(ui, i18n::t("成功/失败"), &format!("{} / {}", d.success, d.fail));
-                        field(
-                            ui,
-                            i18n::t("最近错误"),
-                            &d.last_error
-                                .map(|c| format!("HTTP {c}"))
-                                .unwrap_or_else(|| "—".into()),
-                        );
-                        field(ui, i18n::t("指纹"), &short(fingerprint, 16));
-                        let kid = d
-                            .data
-                            .as_ref()
-                            .and_then(|v| v["key_id"].as_str())
-                            .unwrap_or(&d.key_id);
-                        field(ui, i18n::t("密钥 ID"), &short(kid, 16));
-                        field(ui, i18n::t("模型数"), &format!("{}", models.len()));
-                    });
-                ui.add_space(10.0);
-                ui.label(RichText::new(i18n::t("密钥全文")).small().color(TEXT_MUTED));
-                Frame::new()
-                    .fill(SECONDARY)
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_width(520.0);
-                        match d.data.as_ref().and_then(|v| v["key"].as_str()) {
-                            Some(k) => {
-                                ui.label(RichText::new(k).monospace().size(11.5));
-                            }
-                            None => {
-                                ui.label(
-                                    RichText::new(if d.loading { i18n::t("读取中…") } else { "—" })
-                                        .color(TEXT_MUTED),
-                                );
-                            }
+                        let cell = |ui: &mut egui::Ui, label: &str, value: &str| {
+                            ui.label(RichText::new(label).small().color(crate::theme::graphite::TEXT_MUTED));
+                            ui.label(RichText::new(value).monospace().small());
+                            ui.end_row();
+                        };
+                        cell(ui, i18n::t("状态"), &d.status_word);
+                        cell(ui, i18n::t("分级"), d.tier.as_deref().unwrap_or("—"));
+                        for (label, value) in [("RPM", d.rpm_used), ("RPD", d.rpd_used), ("TPM", d.tpm_used), ("TPD", d.tpd_used)] {
+                            cell(ui, label, &value.map(crate::widgets::fmt_num).unwrap_or_else(|| "—".into()));
                         }
+                        cell(ui, ctl_text("在途", "In flight"), &d.in_flight.map(|n| n.to_string()).unwrap_or_else(|| "—".into()));
+                        cell(ui, i18n::t("最近错误"), &d.last_error.map(|c| format!("HTTP {c}")).unwrap_or_else(|| "—".into()));
+                        cell(ui, ctl_text("最近成功", "Last success"), &crate::widgets::fmt_time(d.last_success_at));
                     });
-                if !models.is_empty() {
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new(i18n::tf("模型（{}）", &[&models.len()]))
-                            .small()
-                            .color(TEXT_MUTED),
-                    );
-                    Frame::new()
-                        .fill(SECONDARY)
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.set_width(520.0);
-                            ScrollArea::vertical().max_height(110.0).show(ui, |ui| {
-                                for m in models.iter().take(200) {
-                                    ui.label(RichText::new(m).monospace().size(11.0));
-                                }
-                            });
-                        });
-                }
-                ui.add_space(14.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if outline_button(ui, i18n::t("关闭")).clicked() {
-                        close = true;
-                    }
-                    if primary_button(ui, i18n::t("复制全文")).clicked() {
-                        copy = true;
-                    }
-                });
-            });
-        if resp.should_close() {
-            close = true;
-        }
-        if copy {
-            if let Some(k) = d.data.as_ref().and_then(|v| v["key"].as_str()) {
-                ctx.copy_text(k.to_string());
-            }
-        }
-        if close {
-            kui.detail = None;
-        } else {
-            kui.detail = Some(d);
-        }
+                ui.add_space(8.0);
+                close = ui.button(i18n::t("关闭")).clicked();
+            }));
+        if close || resp.should_close() { kui.detail = None; }
     }
 
     // ── 刷新模型（多选启用） ──
@@ -972,81 +776,90 @@ fn dlg_picker(
     }
 }
 
-/// 打开导出时的后台抓取：逐 key GET 全文，打包成 JSON 数组字符串回传
-pub fn spawn_export_fetch(
-    base: String,
-    items: Vec<(String, String, String)>,
-    export_tx: Sender<Result<String, String>>,
-) {
-    std::thread::spawn(move || {
-        let mut out: Vec<(String, String, String)> = Vec::new();
-        for (prov, kid, masked) in &items {
-            match crate::gateway::get_json(&base, &format!("/admin/providers/{prov}/keys/{kid}")) {
-                Ok(v) => match v["key"].as_str() {
-                    Some(full) => out.push((prov.clone(), masked.clone(), full.to_string())),
-                    None => {
-                        let _ = export_tx
-                            .send(Err(i18n::tf("读取 {} {} 失败：响应无 key 字段", &[&prov, &masked])));
-                        return;
-                    }
-                },
-                Err(e) => {
-                    let _ = export_tx.send(Err(i18n::tf("读取 {} {} 失败：{}", &[&prov, &masked, &e])));
-                    return;
-                }
-            }
-        }
-        match serde_json::to_string(&out) {
-            Ok(s) => {
-                let _ = export_tx.send(Ok(s));
-            }
-            Err(e) => {
-                let _ = export_tx.send(Err(i18n::tf("打包失败：{}", &[&e])));
-            }
-        }
-    });
+fn build_metadata_json(items: &[KeyExportRow]) -> String {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "kind": "harbor-console-key-metadata",
+        "contains_credentials": false,
+        "keys": items,
+    })).unwrap_or_default()
 }
 
-fn build_json(items: &[(String, String, String)]) -> String {
-    let mut providers = serde_json::Map::new();
-    for (prov, masked, full) in items {
-        providers
-            .entry(prov.clone())
-            .or_insert_with(|| serde_json::Value::Array(Vec::new()))
-            .as_array_mut()
-            .expect("array")
-            .push(serde_json::json!({ "masked": masked, "key": full }));
+const KEY_MODAL_FRAME: fn() -> Frame = || {
+    Frame::new()
+        .fill(crate::theme::graphite::CARD)
+        .stroke(Stroke::new(1.0, crate::theme::graphite::BORDER))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(15))
+};
+
+fn replace_credential(kui: &KeysUi, ed: &EditKey) -> Result<bool, String> {
+    let new = ed.draft.trim();
+    let prov = &ed.provider;
+    let kid = &ed.key_id;
+    let failed = || ctl_text("无法确认替换，原凭据不回显。请核对本地配置。",
+        "Replacement not confirmed. Check local configuration; the existing credential is never displayed.").to_string();
+    if new.is_empty() {
+        return Err(ctl_text("新凭据不能为空", "A new credential is required.").into());
     }
-    let doc = serde_json::json!({
-        "generated_at": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-        "providers": providers,
-    });
-    serde_json::to_string_pretty(&doc).unwrap_or_default()
+    // Resolve the selected fingerprint only at the explicit file mutation boundary.
+    let old = kui.io.find_value(prov, kid).map_err(|_| failed())?;
+    if new == old.as_str() { return Err(ctl_text("新凭据不能与原值相同", "The replacement must differ from the old credential.").into()); }
+    let existing = kui.io.read_keys().map_err(|_| failed())?;
+    if existing.get(prov).is_some_and(|keys| keys.iter().any(|value| value.as_str() == new)) {
+        return Err(i18n::t("该渠道已配置这把密钥").into());
+    }
+    let new_id = key_fingerprint(new);
+    let disabled = kui.io.read_disabled_keys().map_err(|_| failed())?;
+    let configured = disabled.get(prov);
+    let old_locked = configured.is_some_and(|ids| ids.contains(kid));
+    let stage_new = (old_locked || ed.keep_disabled)
+        && !configured.is_some_and(|ids| ids.contains(&new_id));
+    if stage_new {
+        // Do not briefly admit a replacement to an already disabled Key.
+        kui.io.mutate(Target::Config, prov, |e| e.list_add("disabled_keys", &new_id))
+            .map_err(|_| failed())?;
+    }
+    if kui.io.mutate(Target::Keys, prov, |e| {
+        if e.list_contains("api_keys", new) {
+            return Err(i18n::t("该渠道已配置这把密钥").into());
+        }
+        e.list_replace("api_keys", &old, new)
+    }).is_err() {
+        // Only undo a marker we added, when the replacement is proven absent.
+        if stage_new && kui.io.read_keys().is_ok_and(|ks| {
+            !ks.get(prov).is_some_and(|items| items.iter().any(|value| value.as_str() == new))
+        }) {
+            let _ = kui.io.mutate(Target::Config, prov, |e| e.list_remove("disabled_keys", &new_id));
+        }
+        return Err(failed());
+    }
+    let clean = !old_locked || kui.io.mutate(Target::Config, prov, |e| {
+        e.list_remove("disabled_keys", kid)
+    }).is_ok();
+    Ok(clean)
 }
 
-fn build_env(items: &[(String, String, String)]) -> String {
-    let mut out = String::from("# fag-console keys export\n");
-    out.push_str(&format!(
-        "# {}\n\n",
-        chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
-    ));
-    let mut counters: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (prov, _masked, full) in items {
-        let slug: String = prov
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() {
-                    c.to_ascii_uppercase()
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let n = counters.entry(slug.clone()).or_insert(0);
-        *n += 1;
-        out.push_str(&format!("{slug}_{n}={full}\n"));
+#[cfg(test)]
+mod key_metadata_export_tests {
+    use super::*;
+
+    #[test]
+    fn metadata_export_omits_cleartext_and_untrusted_status() {
+        let secret = "fixture-placeholder-not-masked";
+        let provider = ProviderView { name: "local-fixture".into(), ..Default::default() };
+        let row = KeyExportRow::from_snapshot(&provider, &KeyView {
+            masked: secret.into(), key_id: secret.into(), status: secret.into(),
+            rpd_limit: Some(500), display_percent: Some(90.0), ..Default::default()
+        });
+        let export = build_metadata_json(&[row]);
+        let value: serde_json::Value = serde_json::from_str(&export).unwrap();
+        assert!(!export.contains(secret));
+        assert_eq!(value["contains_credentials"], false);
+        assert_eq!(value["keys"][0]["key_masked"], "••••");
+        assert_eq!(value["keys"][0]["status"], "unknown");
+        assert!(value["keys"][0].get("key").is_none());
+        assert!(value["keys"][0].get("rpd_limit").is_none());
     }
-    out
 }
 
 // ── 添加渠道：落盘 ──
@@ -1155,25 +968,6 @@ fn chip(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(12)),
     )
-}
-
-/// 详情网格的一行：弱化标签 + 值
-fn field(ui: &mut egui::Ui, label: &str, value: &str) {
-    ui.label(RichText::new(label).small().color(TEXT_MUTED));
-    ui.label(RichText::new(value).small().strong());
-    ui.end_row();
-}
-
-/// 单 key 详情接口的 status 是 Debug 格式（Available/RateLimited/…），映射为中文
-fn debug_status(s: &str) -> String {
-    match s {
-        "Available" => i18n::t("可用").into(),
-        "Probing" => i18n::t("探测中").into(),
-        "RateLimited" => i18n::t("限流").into(),
-        "Cooldown" => i18n::t("冷却").into(),
-        "Disabled" => i18n::t("已禁用").into(),
-        other => other.into(),
-    }
 }
 
 fn short(s: &str, n: usize) -> String {

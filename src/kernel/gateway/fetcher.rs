@@ -294,6 +294,7 @@ impl<T: Send + 'static> Fetcher<T> {
 /// Separate history caches: one failed or slow endpoint cannot block the summary.
 pub struct UsageHistory {
     pub week: Fetcher<Vec<DayView>>,
+    pub model_week: Fetcher<ModelUsageWeek>,
     pub year: Fetcher<Vec<DayView>>,
     pub hours: Fetcher<Vec<HourView>>,
 }
@@ -302,22 +303,26 @@ impl UsageHistory {
     pub fn new(repaint: Repaint) -> Self {
         Self {
             week: Fetcher::with_repaint(repaint.clone()),
+            model_week: Fetcher::with_repaint(repaint.clone()),
             year: Fetcher::with_repaint(repaint.clone()),
             hours: Fetcher::with_repaint(repaint),
         }
     }
     pub fn poll(&mut self) {
         self.week.poll();
+        self.model_week.poll();
         self.year.poll();
         self.hours.poll();
     }
     pub fn clear(&mut self) {
         self.week.clear();
+        self.model_week.clear();
         self.year.clear();
         self.hours.clear();
     }
     pub fn retry_now(&mut self) {
         self.week.retry_now();
+        self.model_week.retry_now();
         self.year.retry_now();
         self.hours.retry_now();
     }
@@ -338,10 +343,12 @@ impl UsageHistory {
         }
     }
     pub fn ensure_analytics(&mut self, base: &str) {
+        self.model_week.ensure_every(base, super::api::fetch_model_usage_week, Duration::from_secs(60));
         self.week.ensure(base, super::api::fetch_usage_week);
         self.hours.ensure(base, super::api::fetch_usage_hours);
     }
     pub fn force_analytics(&mut self, base: &str) {
+        self.model_week.force(base, super::api::fetch_model_usage_week);
         self.week.force(base, super::api::fetch_usage_week);
         self.hours.force(base, super::api::fetch_usage_hours);
     }

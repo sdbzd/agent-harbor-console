@@ -8,6 +8,11 @@ use serde_json::Value;
 pub struct KeyView {
     pub key_id: String,
     pub masked: String,
+    /// Operator intent, distinct from temporary auth/quota disablement.
+    pub operator_disabled: Option<bool>,
+    pub disabled_by_config: Option<bool>,
+    /// Runtime settled lease count. Missing on older Gateways.
+    pub in_flight: Option<u64>,
     pub status: String, // available | probing | cooldown | rate_limited | disabled
     pub success_count: u64,
     pub fail_count: u64,
@@ -69,6 +74,8 @@ pub struct ProviderView {
 
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
+    /// Local request start; a pre-mutation snapshot must not override read-back.
+    pub sample_started: Option<std::time::Instant>,
     pub ok: bool,
     pub error: Option<String>,
     /// Independent lightweight liveness check on a failed management snapshot.
@@ -212,6 +219,42 @@ impl DayView {
     }
 }
 
+/// Daily per-model accounting returned only by a compatible gateway.
+#[derive(Clone, Debug, Default)]
+pub struct ModelUsageWeek {
+    /// Gateway-local calendar, oldest to newest, including today.
+    pub dates: Vec<String>,
+    /// None means the gateway did not provide the optional breakdown.
+    pub models: Option<Vec<ModelUsageDay>>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct ModelUsageDay {
+    pub date: String,
+    pub provider: String,
+    pub model_id: String,
+    pub total_requests: u64,
+    pub total_prompt_tokens: u64,
+    pub total_completion_tokens: u64,
+    pub reported_prompt_tokens: u64,
+    pub reported_completion_tokens: u64,
+    pub estimated_prompt_tokens: u64,
+    pub estimated_completion_tokens: u64,
+    pub token_reported_requests: u64,
+}
+
+impl ModelUsageDay {
+    pub fn tokens(&self) -> u64 {
+        self.total_prompt_tokens.saturating_add(self.total_completion_tokens)
+    }
+    pub fn reported(&self) -> u64 {
+        self.reported_prompt_tokens.saturating_add(self.reported_completion_tokens)
+    }
+    pub fn estimated(&self) -> u64 {
+        self.estimated_prompt_tokens.saturating_add(self.estimated_completion_tokens)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct HourView {
     pub hour: String,
@@ -256,13 +299,14 @@ pub enum DashboardRange {
     Year,
     Month,
     Week,
+    Day,
 }
 
 impl DashboardRange {
-    pub const ALL: [DashboardRange; 3] = [Self::Year, Self::Month, Self::Week];
+    pub const ALL: [DashboardRange; 4] = [Self::Year, Self::Month, Self::Week, Self::Day];
     // 注意：这里是 `fn` 而不是 `const` —— `i18n::t()` 运行时查表，不能进 const。
-    pub fn labels() -> [&'static str; 3] {
-        [i18n::t("每年"), i18n::t("每月"), i18n::t("7天")]
+    pub fn labels() -> [&'static str; 4] {
+        [i18n::t("近365天"), i18n::t("近30天"), i18n::t("近7天"), i18n::t("今日")]
     }
 
     pub fn label(self) -> &'static str {
@@ -274,6 +318,7 @@ impl DashboardRange {
             Self::Year => 365,
             Self::Month => 30,
             Self::Week => 7,
+            Self::Day => 1,
         }
     }
 
@@ -282,6 +327,7 @@ impl DashboardRange {
             Self::Year => 0,
             Self::Month => 1,
             Self::Week => 2,
+            Self::Day => 3,
         }
     }
 
@@ -289,6 +335,7 @@ impl DashboardRange {
         match i {
             1 => Self::Month,
             2 => Self::Week,
+            3 => Self::Day,
             _ => Self::Year,
         }
     }

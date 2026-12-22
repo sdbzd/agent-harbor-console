@@ -14,6 +14,7 @@ pub enum Action {
     None,
     ApplyUrl(String),
     ApplyPoll(u64),
+    SetGraphite(bool),
     Test,
     /// 把当前内存配置写回磁盘（POST /admin/save）
     Save,
@@ -32,6 +33,7 @@ pub enum Action {
 }
 
 pub struct SettingsUi {
+    pub updater: crate::ui::updater_page::UpdateUi,
     pub url_draft: String,
     pub poll: u64,
     /// R49 渠道规则库面板：数据（网关原始 JSON）、加载态、编辑草稿
@@ -50,6 +52,7 @@ pub struct SettingsUi {
 impl Default for SettingsUi {
     fn default() -> Self {
         Self {
+            updater: crate::ui::updater_page::UpdateUi::default(),
             url_draft: String::new(),
             poll: 3,
             rules: None,
@@ -67,11 +70,19 @@ fn outline_btn(ui: &mut Ui, text: &str) -> bool {
     outline_button(ui, text).clicked()
 }
 
+fn appearance_controls(ui: &mut Ui, dark: bool) -> [egui::Response; 2] {
+    ui.horizontal(|ui| [
+        ui.selectable_label(!dark, i18n::t("浅色")),
+        ui.selectable_label(dark, if i18n::is_zh() { "深色 · 石墨" } else { "Dark · Graphite" }),
+    ]).inner
+}
+
 pub fn show(
     ui: &mut Ui,
     snap: Option<&Snapshot>,
     conn_ok: bool,
     conn_err: Option<&str>,
+    core_version: Option<&str>,
     cfg: Option<&ConfigView>,
     base: &str,
     sui: &mut SettingsUi,
@@ -114,6 +125,11 @@ pub fn show(
                     );
                     ui.add_space(12.0);
 
+                    card(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        sui.updater.show(ui, core_version, Some(svc));
+                    });
+                    ui.add_space(14.0);
                     // ── 连接 ──
                     card(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -346,18 +362,14 @@ pub fn show(
                                     ui.set_width(ui.available_width());
                                     section_title(ui, i18n::t("外观"), i18n::t("当前主题"));
                                     ui.add_space(8.0);
-                                    ui.horizontal(|ui| {
-                                        chip(ui, i18n::t("浅色"), true);
-                                        ui.add_enabled(
-                                            false,
-                                            egui::Button::new(RichText::new(i18n::t("深色")).small()),
-                                        );
-                                    });
+                                    let dark = theme::prefers_graphite(ui.ctx());
+                                    let [light, graphite] = appearance_controls(ui, dark);
+                                    if light.clicked() && dark { action = Action::SetGraphite(false); }
+                                    if graphite.clicked() && !dark { action = Action::SetGraphite(true); }
                                     ui.add_space(6.0);
-                                    muted(
-                                        ui,
-                                        i18n::t("深色主题尚未实现：本页按浅色定稿（freellmapi 对齐）。"),
-                                    );
+                                    muted(ui, if i18n::is_zh() {
+                                        "适用于主导航和六个主要页面。"
+                                    } else { "Applies to navigation and the six primary pages." });
                                     ui.add_space(8.0);
                                     divider(ui);
                                     ui.add_space(8.0);
@@ -609,4 +621,37 @@ pub fn show(
                 });
         });
     action
+}
+
+#[cfg(test)]
+#[test]
+fn both_appearance_controls_accept_pointer_input() {
+    let ctx = egui::Context::default();
+    let frame = |dark, events| {
+        let mut positions = [egui::Pos2::ZERO; 2];
+        let mut clicked = [false; 2];
+        let _output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 300.0))),
+            events, ..Default::default()
+        }, |ui| {
+            let responses = appearance_controls(ui, dark);
+            for (index, response) in responses.iter().enumerate() {
+                positions[index] = response.rect.center();
+                clicked[index] = response.clicked();
+            }
+        });
+        (positions, clicked)
+    };
+    for (dark, index) in [(false, 1), (true, 0)] {
+        let pos = frame(dark, vec![]).0[index];
+        let event = |pressed| vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        assert_eq!(frame(dark, event(true)).1, [false; 2]);
+        assert!(frame(dark, event(false)).1[index]);
+    }
 }

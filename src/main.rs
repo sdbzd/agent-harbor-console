@@ -2,6 +2,12 @@
 
 mod kernel;
 mod ui;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod ready_marker;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod update_paint;
 
 // 内核层（纯逻辑，零 egui）。用 `pub use` 把旧路径原样保留，
 // 让 UI 文件在 Phase 1 一行都不用改：
@@ -67,6 +73,7 @@ enum Page {
     Playground,
     Strategy,
     Trace,
+    LiveFlow,
     Settings,
 }
 
@@ -90,6 +97,7 @@ impl Page {
             Page::Playground => i18n::t("试验场"),
             Page::Strategy => i18n::t("策略"),
             Page::Trace => i18n::t("请求轨迹"),
+            Page::LiveFlow => "实时监控",
             Page::Settings => i18n::t("设置"),
         }
     }
@@ -107,6 +115,7 @@ impl Page {
             "analytics" | "分析" => Some(Page::Analytics),
             "logs" | "日志" => Some(Page::Logs),
             "trace" | "轨迹" | "请求轨迹" => Some(Page::Trace),
+            "live-flow" | "实时监控" => Some(Page::LiveFlow),
             "settings" | "设置" => Some(Page::Settings),
             "strategy" | "策略" => Some(Page::Strategy),
             _ => None,
@@ -114,11 +123,160 @@ impl Page {
     }
 }
 
+// Shared with the frame test so it inspects the actual label and paint, not a duplicate.
+fn show_pending_model_save(ui: &mut egui::Ui, state: &PendingModelSave) {
+    if state.pending {
+        egui::Panel::top("pending_model_gate_save").show_inside(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(i18n::t(UNSAVED_MODEL_GATE)).color(theme::AMBER)).wrap());
+        });
+    }
+}
+
+#[cfg(test)]
+mod pending_model_save_frame_tests {
+    use super::*;
+
+    fn count_banner(shape: &egui::Shape, clip: egui::Rect, expected: &str) -> usize {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == expected => {
+                assert!(!text.galley.elided, "warning must be fully present");
+                assert!(clip.intersects(text.galley.rect.translate(text.pos.to_vec2())));
+                for section in &text.galley.job.sections {
+                    let color = text.override_text_color.unwrap_or_else(|| {
+                        let color = section.format.color;
+                        if color == Color32::PLACEHOLDER { text.fallback_color } else { color }
+                    });
+                    assert_eq!(color, theme::AMBER);
+                }
+                1
+            }
+            egui::Shape::Vec(children) => children.iter().map(|child| count_banner(child, clip, expected)).sum(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn actual_headless_warning_survives_other_toasts_and_requires_fresh_save() {
+        for width in [860.0, 1280.0] {
+            let ctx = egui::Context::default();
+            let mut pending = PendingModelSave::default();
+            let expected = i18n::t(UNSAVED_MODEL_GATE);
+            let render = |pending: &PendingModelSave, unrelated_error: Option<&str>| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 600.0))),
+                    ..Default::default()
+                };
+                let frame = ctx.run_ui(input, |ui| {
+                    show_pending_model_save(ui, pending);
+                    if let Some(error) = unrelated_error { ui.colored_label(theme::RED, error); }
+                });
+                frame.shapes.iter().map(|shape| count_banner(&shape.shape, shape.clip_rect, expected)).sum::<usize>()
+            };
+            assert_eq!(render(&pending, Some("catalog refresh failed")), 0);
+            pending.mutation_started();
+            pending.mark_unsaved();
+            assert_eq!(render(&pending, Some("analytics failed")), 1);
+            let old = pending.ticket(false);
+            pending.mutation_started();
+            pending.apply(&ManualSaveReceipt { ticket: old, result: Ok(()) });
+            assert_eq!(render(&pending, Some("config failed")), 1);
+            let ticket = pending.ticket(false);
+            pending.apply(&ManualSaveReceipt { ticket, result: Err("missing success".into()) });
+            assert_eq!(render(&pending, None), 1);
+            pending.apply(&ManualSaveReceipt { ticket, result: Ok(()) });
+            assert_eq!(render(&pending, None), 0);
+        }
+    }
+}
+
+const UNSAVED_MODEL_GATE: &str =
+    "已生效但未保存。检查写入权限后，在设置中重试保存，不要再次切换。";
+
+#[derive(Default)]
+struct PendingModelSave {
+    generation: u64,
+    pending: bool,
+}
+
+struct ManualSaveReceipt {
+    ticket: Option<u64>,
+    result: Result<(), String>,
+}
+
+impl PendingModelSave {
+    fn mutation_started(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+    fn mark_unsaved(&mut self) {
+        self.pending = true;
+    }
+    fn ticket(&self, model_op_busy: bool) -> Option<u64> {
+        (self.pending && !model_op_busy).then_some(self.generation)
+    }
+    fn apply(&mut self, receipt: &ManualSaveReceipt) {
+        if receipt.result.is_ok() && receipt.ticket == Some(self.generation) {
+            self.pending = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod pending_model_save_tests {
+    use super::*;
+
+    fn success(ticket: Option<u64>) -> ManualSaveReceipt {
+        ManualSaveReceipt { ticket, result: Ok(()) }
+    }
+
+    #[test]
+    fn older_or_inflight_save_cannot_clear_newer_or_unknown_mutation() {
+        let mut pending = PendingModelSave::default();
+        pending.mutation_started();
+        pending.mark_unsaved();
+        let older = pending.ticket(false);
+        pending.mutation_started();
+        pending.apply(&success(older));
+        assert!(pending.pending);
+        pending.apply(&success(pending.ticket(true)));
+        assert!(pending.pending);
+        pending.apply(&success(pending.ticket(false)));
+        assert!(!pending.pending);
+    }
+
+    #[test]
+    fn failed_or_unconfirmed_save_leaves_warning() {
+        let mut pending = PendingModelSave::default();
+        pending.mark_unsaved();
+        for error in ["success:false", "missing success"] {
+            pending.apply(&ManualSaveReceipt { ticket: pending.ticket(false), result: Err(error.into()) });
+            assert!(pending.pending);
+        }
+        pending.apply(&success(None));
+        assert!(pending.pending);
+    }
+
+    #[test]
+    fn changing_endpoint_disconnects_old_save_receipts() {
+        let (old_tx, old_rx) = std::sync::mpsc::channel::<ManualSaveReceipt>();
+        let (new_tx, new_rx) = std::sync::mpsc::channel::<ManualSaveReceipt>();
+        drop(old_rx);
+        let mut pending = PendingModelSave::default();
+        pending.mark_unsaved();
+        assert!(old_tx.send(success(pending.ticket(false))).is_err());
+        assert!(new_rx.try_recv().is_err());
+        assert!(pending.pending);
+        new_tx.send(success(pending.ticket(false))).unwrap_or_else(|_| panic!("new endpoint receiver dropped"));
+        pending.apply(&new_rx.try_recv().unwrap());
+        assert!(!pending.pending);
+    }
+}
+
 struct App {
+    #[cfg(windows)]
+    update_paint: Option<update_paint::PaintReceipt>,
     repaint: kernel::repaint::Repaint,
     page: Page,
     titled: Option<Page>,
-    nav_collapsed: bool,
     snap_rx: Receiver<Snapshot>,
     heartbeat_rx: Receiver<gateway::Heartbeat>,
     cmd_tx: Sender<Cmd>,
@@ -134,9 +292,12 @@ struct App {
     picker_rx: Receiver<keys_page::PickerMsg>,
     models_tx: Sender<Result<Vec<ModelView>, String>>,
     models_rx: Receiver<Result<Vec<ModelView>, String>>,
-    model_op_tx: Sender<Result<String, String>>,
-    model_op_rx: Receiver<Result<String, String>>,
+    model_op_tx: Sender<Result<(String, gateway::GatePersistence), String>>,
+    model_op_rx: Receiver<Result<(String, gateway::GatePersistence), String>>,
     model_op_busy: bool,
+    pending_model_save: PendingModelSave,
+    manual_save_tx: Sender<ManualSaveReceipt>,
+    manual_save_rx: Receiver<ManualSaveReceipt>,
     analytics_tx: Sender<Result<AnalyticsView, String>>,
     analytics_rx: Receiver<Result<AnalyticsView, String>>,
     config_tx: Sender<Result<ConfigView, String>>,
@@ -179,6 +340,7 @@ struct App {
     logs_rx: Receiver<Result<gateway::LogsView, String>>,
     logs: logs_page::LogsState,
     trace: trace_page::TraceState,
+    live_flow: ui::live_flow_page::LiveUi,
     snapshot: Option<std::sync::Arc<Snapshot>>,
     models: Option<std::sync::Arc<Vec<ModelView>>>,
     models_loading: bool,
@@ -267,6 +429,7 @@ impl App {
             .find_map(|a| Page::from_arg(a))
             .unwrap_or(Page::Dashboard);
         let stt = kernel::store::settings::load();
+        theme::set_graphite(&ctx, stt.graphite());
         // One deployment directory for executable and local config, with explicit overrides first.
         let cfg_dir = args
             .iter().filter(|a| !a.contains("://"))
@@ -297,6 +460,7 @@ impl App {
         let (picker_tx, picker_rx) = std::sync::mpsc::channel();
         let (models_tx, models_rx) = std::sync::mpsc::channel();
         let (model_op_tx, model_op_rx) = std::sync::mpsc::channel();
+        let (manual_save_tx, manual_save_rx) = std::sync::mpsc::channel();
         let (analytics_tx, analytics_rx) = std::sync::mpsc::channel();
         let (config_tx, config_rx) = std::sync::mpsc::channel();
         let (strategy_tx, strategy_rx) = std::sync::mpsc::channel();
@@ -314,10 +478,11 @@ impl App {
 
 
         Self {
+            #[cfg(windows)]
+            update_paint: update_paint::PaintReceipt::from_env(),
             repaint: repaint.clone(),
             page: start_page,
             titled: None,
-            nav_collapsed: false,
             snap_rx,
             heartbeat_rx,
             cmd_tx,
@@ -336,6 +501,9 @@ impl App {
             model_op_tx,
             model_op_rx,
             model_op_busy: false,
+            pending_model_save: PendingModelSave::default(),
+            manual_save_tx,
+            manual_save_rx,
             analytics_tx,
             analytics_rx,
             config_tx,
@@ -369,6 +537,7 @@ impl App {
             logs_rx,
             logs: logs_page::LogsState::default(),
             trace: trace_page::TraceState::default(),
+            live_flow: ui::live_flow_page::LiveUi::default(),
             snapshot: None,
             models: None,
             models_loading: false,
@@ -404,11 +573,11 @@ impl App {
             // 密钥页必须用 App 这一份 io（启动目录），否则它按 exe 目录猜，
             // 和「裸目录参数」/部署目录不一致时就会写错文件。
             radar: ui::radar_page::RadarUi::default(),
-            kui: KeysUi {
-                open: HashMap::new(),
-                io: io.clone(),
-                list_mode: stt.keys_list_mode.unwrap_or(false),
-                ..Default::default()
+            kui: {
+                let mut keys = KeysUi::default();
+                keys.io = io.clone();
+                keys.list_mode = stt.keys_list_mode.unwrap_or(false);
+                keys
             },
             mui: models_page::ModelsUi::default(),
             pui: playground_page::PlaygroundUi::default(),
@@ -625,6 +794,7 @@ impl App {
 
     /// 拉取兜底规则(㉖)
     fn spawn_fallbacks(&mut self) {
+        self.fb.load_archive(&self.base_url);
         if self.fb.loading || self.fb.saving {
             return;
         }
@@ -693,6 +863,8 @@ impl App {
         (self.models_tx, self.models_rx) = std::sync::mpsc::channel();
         (self.model_op_tx, self.model_op_rx) = std::sync::mpsc::channel();
         self.model_op_busy = false;
+        (self.manual_save_tx, self.manual_save_rx) = std::sync::mpsc::channel();
+        self.pending_model_save = PendingModelSave::default();
         (self.analytics_tx, self.analytics_rx) = std::sync::mpsc::channel();
         (self.config_tx, self.config_rx) = std::sync::mpsc::channel();
         (self.strategy_tx, self.strategy_rx) = std::sync::mpsc::channel();
@@ -711,6 +883,7 @@ impl App {
         self.last_ok_at = None;
         self.rtk.clear();
         self.trace = trace_page::TraceState::default();
+        self.live_flow = ui::live_flow_page::LiveUi::default();
         self.fb = strategy_page::FallbacksState::default();
         self.en.clear();
         self.tasks.clear();
@@ -718,10 +891,11 @@ impl App {
         self.sui.rules = None;
         self.sui.rules_draft.clear();
         self.sui.rules_loading = false;
-        self.kui = KeysUi {
-            io: self.io.clone(),
-            list_mode: self.kui.list_mode,
-            ..Default::default()
+        self.kui = {
+            let mut keys = KeysUi::default();
+            keys.io = self.io.clone();
+            keys.list_mode = self.kui.list_mode;
+            keys
         };
         self.mui = models_page::ModelsUi::default();
         self.rtu = routes_page::RoutesUi { io: self.io.clone(), ..Default::default() };
@@ -774,15 +948,30 @@ impl App {
 }
 
 impl eframe::App for App {
+    #[cfg(windows)]
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(receipt) = &mut self.update_paint { receipt.process_render_event(ctx); }
+    }
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.svc.core_install_busy() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         playground_page::tick(&ctx, &mut self.pui);
+        self.sui.updater.tick(&ctx);
 
         // 后端服务存活：本地端口探测很便宜，但内部按 1.5s 节流，别每帧连一次
         let service_was_busy = self.svc.busy();
         self.svc.scan(false);
+        let auto_core_version = kernel::updater::fresh_core_version(
+            self.snapshot.as_deref().map(|s| s.version.as_str()),
+            self.conn_ok,
+            self.last_ok_at.map(|t| t.elapsed()),
+            Duration::from_secs(self.poll_secs.saturating_add(6)),
+        );
+        self.sui.updater.tick_core_auto(&ctx, auto_core_version, &mut self.svc);
         if self.svc.local {
-            ctx.request_repaint_after(Duration::from_millis(if self.svc.busy() || self.svc.starting.is_some() { 200 } else { 1500 }));
+            ctx.request_repaint_after(Duration::from_millis(if self.svc.busy() || self.svc.core_recovery_pending() || self.svc.starting.is_some() { 200 } else { 1500 }));
         }
         if let Some(result) = self.svc.msg.take() {
             // An outstanding status request may belong to the process before restart.
@@ -807,6 +996,7 @@ impl eframe::App for App {
             self.connection.observe(&s);
             self.svc.observe_api(s.ok);
             if s.ok {
+                self.kui.observe_key_snapshot(&s);
                 let recovered = !self.conn_ok;
                 self.snapshot = Some(std::sync::Arc::new(s));
                 self.conn_ok = true;
@@ -861,6 +1051,7 @@ impl eframe::App for App {
                             chain,
                         })
                         .collect();
+                    self.fb.reconcile_archive();
                     self.fb.err = None;
                 }
                 Err(e) => {
@@ -880,7 +1071,10 @@ impl eframe::App for App {
                 Err(e) => {
                     self.fb.saved = None;
                     self.fb.err = Some(e);
-                    self.toast = Some((i18n::t("兜底规则保存失败").into(), theme::RED, Instant::now()));
+                    self.toast = Some((format!("{}: {}", i18n::t("兜底规则保存失败"), self.fb.err.as_deref().unwrap_or_default()), theme::RED, Instant::now()));
+                    // A failed confirmation may still have applied; reload before further edits.
+                    self.fb.loaded = false;
+                    self.spawn_fallbacks();
                 }
             }
         }
@@ -897,11 +1091,35 @@ impl eframe::App for App {
                 }
             }
         }
+        if let Some(result) = self.kui.poll_key_switch() {
+            if let Some(snapshot) = self.snapshot.as_deref() {
+                self.kui.observe_key_snapshot(snapshot);
+            }
+            self.toast = Some(match result {
+                Ok((msg, color)) => (msg, color, Instant::now()),
+                Err(msg) => (msg, theme::RED, Instant::now()),
+            });
+            // Refresh even on rejection; the server may have acted before a transport or disk error.
+            let _ = self.cmd_tx.send(Cmd::Refresh);
+            (self.models_tx, self.models_rx) = std::sync::mpsc::channel();
+            self.models_loading = false;
+            self.spawn_models();
+        }
         while let Ok(r) = self.act_rx.try_recv() {
             match r {
                 Ok(msg) => {
                     self.toast = Some((msg, theme::GREEN, Instant::now()));
                     // 写操作已落地：重拉模型清单与启用集，开关与网关真实状态一致
+                    self.en_dirty = true;
+                }
+                Err(e) => self.toast = Some((e, theme::RED, Instant::now())),
+            }
+        }
+        while let Ok(receipt) = self.manual_save_rx.try_recv() {
+            self.pending_model_save.apply(&receipt);
+            match receipt.result {
+                Ok(()) => {
+                    self.toast = Some((i18n::t("配置已保存到磁盘").into(), theme::GREEN, Instant::now()));
                     self.en_dirty = true;
                 }
                 Err(e) => self.toast = Some((e, theme::RED, Instant::now())),
@@ -1008,7 +1226,11 @@ impl eframe::App for App {
         while let Ok(r) = self.model_op_rx.try_recv() {
             self.model_op_busy = false;
             self.toast = Some(match r {
-                Ok(msg) => (msg, theme::GREEN, Instant::now()),
+                Ok((msg, gateway::GatePersistence::AppliedNotSaved)) => {
+                    self.pending_model_save.mark_unsaved();
+                    (format!("{} · {}", msg, i18n::t(UNSAVED_MODEL_GATE)), theme::AMBER, Instant::now())
+                }
+                Ok((msg, _)) => (msg, theme::GREEN, Instant::now()),
                 Err(e) => (e, theme::RED, Instant::now()),
             });
             // A pre-mutation request cannot be used to confirm the new state.
@@ -1198,230 +1420,84 @@ impl eframe::App for App {
             }
         }
 
-        // ── 窗口标题随页面 ──
+        // The navigation indicator describes authenticated /admin/status data,
+        // not inference success, a public heartbeat, or a fresh page cache.
+        let status_age = self.last_ok_at.map(|t| t.elapsed());
+        let fresh_for = Duration::from_secs(self.poll_secs.saturating_add(6));
+        if let Some(age) = status_age.filter(|age| self.conn_ok && *age < fresh_for) {
+            // One wake when the display becomes stale, even if the remote poller stalls.
+            ctx.request_repaint_after(fresh_for - age + Duration::from_millis(1));
+        }
+        let status = ToolbarStatus::current(self.conn_ok, status_age, fresh_for, &self.connection);
+        let nav = show_navigation(ui, self.page, &status);
+        if let Some(page) = nav.page {
+            self.page = page;
+            if page == Page::Analytics {
+                self.aui.tab = 0;
+            }
+        }
+        if nav.change_language {
+            let next = i18n::lang().next();
+            i18n::set_lang(next);
+            let _ = kernel::store::settings::save_lang(next);
+            ctx.request_repaint();
+        }
+        if nav.inspect_connection {
+            self.connection.open = true;
+        }
+        if nav.refresh {
+            let _ = self.cmd_tx.send(Cmd::Refresh);
+            match self.page {
+                Page::Dashboard => {
+                    self.spawn_usage();
+                    self.usage_history.force_dashboard(&self.base_url, self.heat_range);
+                    self.spawn_rtk();
+                    self.circ.force(&self.base_url, gateway::fetch_circuits);
+                }
+                Page::Radar => self.radar.refresh(&self.base_url),
+                Page::Models => {
+                    self.spawn_models();
+                    let base = self.base_url.clone();
+                    self.en.force(&base, gateway::fetch_enabled_models);
+                }
+                Page::Analytics => self.refresh_analytics_tab(),
+                Page::Logs => self.spawn_logs(true),
+                Page::Trace if self.trace.tab != 2 => self.spawn_traces(),
+                Page::Settings => self.spawn_config(),
+                Page::Strategy => self.spawn_strategy(),
+                Page::Reliability => self.refresh_reliability_tab(),
+                Page::Routes => {
+                    let base = self.base_url.clone();
+                    self.rt.force(&base, gateway::fetch_routes);
+                    self.rtg.force(&base, gateway::fetch_groups);
+                    self.hot.force(&base, gateway::fetch_hot_reload);
+                    self.circ.force(&base, gateway::fetch_circuits);
+                }
+                Page::Metadata => {
+                    let base = self.base_url.clone();
+                    self.mdm.force(&base, gateway::fetch_meta_models);
+                    self.mds.force(&base, gateway::fetch_sync);
+                    self.mdf.force(&base, gateway::fetch_families);
+                }
+                _ => {}
+            }
+        }
         if self.titled != Some(self.page) {
             self.titled = Some(self.page);
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
                 "Agent Harbor Console — {}",
-                self.page.label()
+                nav_label(self.page)
             )));
         }
 
-        // ── 顶栏 ──
-        let narrow = ui.available_width() < 1080.0;
-        let show_sidebar = !narrow && !self.nav_collapsed;
-        egui::Panel::top("navbar")
-            .exact_size(46.0)
-            .frame(
-                Frame::new()
-                    .fill(theme::CARD)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                    .inner_margin(Margin::symmetric(16, 4)),
-            )
-            .show_inside(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if !narrow {
-                        if ui.button(if self.nav_collapsed { "»" } else { "«" })
-                            .on_hover_text(i18n::t("切换侧栏")).clicked() {
-                            self.nav_collapsed = !self.nav_collapsed;
-                        }
-                    }
-                    ui.label(RichText::new("Agent Harbor").size(15.0).strong());
-                    ui.add_space(8.0);
-                    if !show_sidebar {
-                        egui::ComboBox::from_id_salt("compact_navigation")
-                            .selected_text(self.page.label())
-                            .width(140.0)
-                            .show_ui(ui, |ui| {
-                                for (group, pages) in navigation_groups() {
-                                    ui.label(RichText::new(i18n::t(group)).small().color(theme::TEXT_MUTED));
-                                    for &p in *pages {
-                                        ui.selectable_value(&mut self.page, p, p.label());
-                                    }
-                                    ui.separator();
-                                }
-                            });
-                    } else {
-                        ui.label(RichText::new(self.page.label()).color(theme::TEXT_MUTED));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // 语言切换：按钮上写的是「另一种语言」，点一下立即切换并落盘。
-                        // 只有这一个控制点 —— 不另设「语言设置」页。
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new(i18n::lang().label()).small())
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::new(1.0_f32, theme::BORDER)),
-                            )
-                            .on_hover_text(i18n::t("切换语言 / Switch language"))
-                            .clicked()
-                        {
-                            let next = i18n::lang().next();
-                            i18n::set_lang(next);
-                            let _ = kernel::store::settings::save_lang(next);
-                            ui.ctx().request_repaint();
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new(i18n::t("刷新")).small())
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE),
-                            )
-                            .clicked()
-                        {
-                            let _ = self.cmd_tx.send(Cmd::Refresh);
-                            match self.page {
-                                Page::Dashboard => {
-                                    self.spawn_usage();
-                                    self.usage_history.force_dashboard(&self.base_url, self.heat_range);
-                                    self.spawn_rtk();
-                                    self.circ.force(&self.base_url, gateway::fetch_circuits);
-                                }
-                                Page::Radar => self.radar.refresh(&self.base_url),
-                                Page::Models => {
-                                    self.spawn_models();
-                                    let base = self.base_url.clone();
-                                    self.en.force(&base, gateway::fetch_enabled_models);
-                                }
-                                Page::Analytics => self.refresh_analytics_tab(),
-                                Page::Logs => self.spawn_logs(true),
-                                Page::Trace if self.trace.tab != 2 => self.spawn_traces(),
-                                Page::Settings => self.spawn_config(),
-                                Page::Strategy => self.spawn_strategy(),
-                                Page::Reliability => self.refresh_reliability_tab(),
-                                Page::Routes => {
-                                    let base = self.base_url.clone();
-                                    self.rt.force(&base, gateway::fetch_routes);
-                                    self.rtg.force(&base, gateway::fetch_groups);
-                                    self.hot.force(&base, gateway::fetch_hot_reload);
-                                    self.circ.force(&base, gateway::fetch_circuits);
-                                }
-                                Page::Metadata => {
-                                    let base = self.base_url.clone();
-                                    self.mdm.force(&base, gateway::fetch_meta_models);
-                                    self.mds.force(&base, gateway::fetch_sync);
-                                    self.mdf.force(&base, gateway::fetch_families);
-                                }
-                                _ => {}
-                            }
-                        }
-                        if self.conn_ok {
-                            theme::dot(ui, theme::GREEN, 4.0);
-                            let ver = self
-                                .snapshot
-                                .as_ref()
-                                .map(|s| s.version.as_str())
-                                .unwrap_or("?");
-                            ui.label(
-                                RichText::new(i18n::tf(
-                                    i18n::t("已连接 v{} · 每 {}s"),
-                                    &[&ver, &self.poll_secs],
-                                ))
-                                .small()
-                                .color(theme::TEXT_MUTED),
-                            );
-                        } else {
-                            let (label, color) = self.connection.label();
-                            theme::dot(ui, color, 4.0);
-                            if ui.link(RichText::new(label).small().color(color)).clicked() {
-                                self.connection.open = true;
-                            }
-                        }
-                    });
-                });
-            });
-
-        // ── 状态栏（底部）──
-        // 类似 Windows 窗口状态栏：左侧连接状态，中间操作提示，右侧页面 / 版本 / 轮询间隔。
-        egui::Panel::bottom("statusbar")
-            .exact_size(26.0)
-            .frame(
-                Frame::new()
-                    .fill(theme::CARD)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                    .inner_margin(Margin::symmetric(16, 4)),
-            )
-            .show_inside(ui, |ui| {
-                ui.horizontal(|ui| {
-                    // 左：连接状态 + 网关地址
-                    if self.conn_ok {
-                        theme::dot(ui, theme::GREEN, 3.5);
-                        ui.label(
-                            RichText::new(i18n::t("已连接"))
-                                .size(11.0)
-                                .color(theme::TEXT_MUTED),
-                        );
-                    } else {
-                        let (label, color) = self.connection.label();
-                        theme::dot(ui, color, 3.5);
-                        ui.label(RichText::new(label).size(11.0).color(color));
-                    }
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(&self.base_url)
-                            .size(11.0)
-                            .monospace()
-                            .color(theme::TEXT_MUTED),
-                    );
-                    ui.add_space(10.0);
-                    ui.label(RichText::new("│").size(11.0).color(theme::BORDER));
-
-                    // 右：页面 · 版本 · 轮询间隔
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(i18n::tf("{} · v{} · 每 {}s", &[&self.page.label(), &self.snapshot
-                                    .as_ref()
-                                    .map(|s| s.version.as_str())
-                                    .unwrap_or("?"), &self.poll_secs]))
-                            .size(11.0)
-                            .color(theme::TEXT_MUTED),
-                        );
-                        ui.add_space(10.0);
-                        // 中：操作状态 / 提示（上一次操作的结果，常驻）
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            match &self.toast {
-                                Some((msg, color, _)) => {
-                                    theme::dot(ui, *color, 3.5);
-                                    ui.add(
-                                        egui::Label::new(RichText::new(msg).size(11.0).color(*color))
-                                            .truncate(),
-                                    );
-                                }
-                                None => {
-                                    ui.label(
-                                        RichText::new(i18n::t("就绪"))
-                                            .size(11.0)
-                                            .color(theme::TEXT_MUTED),
-                                    );
-                                }
-                            }
-                        });
-                    });
-                });
-            });
-
-        // ── 分组导航：宽屏固定侧栏，窄屏仅保留顶部下拉，不挤压数据表 ──
-        if show_sidebar {
-            egui::Panel::left("workspace_navigation")
-                .exact_size(188.0)
-                .frame(Frame::new()
-                    .fill(theme::SIDEBAR)
-                    .stroke(Stroke::new(1.0, theme::BORDER))
-                    .inner_margin(Margin::symmetric(10, 10)))
-                .show_inside(ui, |ui| {
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        for (group, pages) in navigation_groups() {
-                            ui.add_space(6.0);
-                            ui.label(RichText::new(i18n::t(group)).size(11.0).color(theme::TEXT_MUTED));
-                            ui.add_space(3.0);
-                            for &p in *pages {
-                                if nav_item(ui, p, self.page == p) { self.page = p; }
-                            }
-                            ui.add_space(5.0);
-                        }
-                    });
-                });
-        }
+        show_pending_model_save(ui, &self.pending_model_save);
+        show_footer(
+            ui,
+            &self.base_url,
+            self.snapshot.as_ref().map(|s| s.version.as_str()),
+            self.poll_secs,
+            self.toast.as_ref().map(|(msg, color, _)| (msg.as_str(), *color)),
+        );
 
         // A dismissible connection window is independent of page navigation.
         if !self.conn_ok {
@@ -1438,6 +1514,8 @@ impl eframe::App for App {
             ui.add_space(18.0);
             ui.label(i18n::t("尚未取得网关运行数据"));
             if widgets::outline_button(ui, i18n::t("进入设置")).clicked() { self.page = Page::Settings; }
+            #[cfg(windows)]
+            if let Some(receipt) = &mut self.update_paint { receipt.finished_root_ui(&ctx); }
             return;
         }
         // Share the immutable snapshot for a frame instead of deep-copying all keys.
@@ -1515,6 +1593,7 @@ impl eframe::App for App {
                     ui,
                     &snap,
                     &self.base_url.clone(),
+                    self.conn_ok,
                     &self.cmd_tx.clone(),
                     &self.act_tx.clone(),
                     &self.export_tx.clone(),
@@ -1552,12 +1631,13 @@ impl eframe::App for App {
                     models_page::ModelsAction::Toggle(p, m, desired) => {
                         if !self.model_op_busy && !self.kui.picker_applying && !self.models_loading {
                             self.model_op_busy = true;
+                            self.pending_model_save.mutation_started();
                             let tx = self.model_op_tx.clone();
                             let base = self.base_url.clone();
                             let repaint = ctx.clone();
                             std::thread::spawn(move || {
                                 let r = gateway::set_model_enabled(&base, &p, &m, desired)
-                                    .map(|_| i18n::tf("已确认模型放行状态：{} / {} · {}", &[&p, &m, &if desired { i18n::t("已启用") } else { i18n::t("已停用") }]));
+                                    .map(|persistence| (i18n::tf("已确认模型放行状态：{} / {} · {}", &[&p, &m, &if desired { i18n::t("已启用") } else { i18n::t("已停用") }]), persistence));
                                 let _ = tx.send(r);
                                 repaint.request_repaint();
                             });
@@ -1715,7 +1795,7 @@ impl eframe::App for App {
                 }
             }
             Page::Analytics => {
-                let refresh = analytics_page::show(
+                let refresh = theme::graphite::page(ui, |ui| analytics_page::show(
                     ui,
                     &snap,
                     self.analytics.as_ref(),
@@ -1730,13 +1810,20 @@ impl eframe::App for App {
                     self.usage_err.as_deref(),
                     self.usage_loaded_at,
                     &mut self.aui,
-                );
+                ));
                 if refresh {
                     self.refresh_analytics_tab();
                 }
             }
+            Page::LiveFlow => {
+                theme::graphite::page(ui, |ui| {
+                    Frame::new().inner_margin(Margin::symmetric(20, 12)).show(ui, |ui| {
+                        self.live_flow.show(ui, &self.base_url);
+                    });
+                });
+            }
             Page::Trace => {
-                match trace_page::show(ui, &mut self.trace) {
+                match theme::graphite::page(ui, |ui| trace_page::show(ui, &mut self.trace)) {
                     trace_page::TraceAction::None => {}
                     trace_page::TraceAction::Poll => self.spawn_traces(),
                     trace_page::TraceAction::Diagnose(m) => self.spawn_diagnostics(m),
@@ -1791,11 +1878,18 @@ impl eframe::App for App {
                 }
             }
             Page::Settings => {
+                let core_version = kernel::updater::fresh_core_version(
+                    self.snapshot.as_deref().map(|s| s.version.as_str()),
+                    self.conn_ok,
+                    self.last_ok_at.map(|t| t.elapsed()),
+                    Duration::from_secs(self.poll_secs.saturating_add(6)),
+                );
                 let act = settings_page::show(
                     ui,
                     self.snapshot.as_deref(),
                     self.conn_ok,
                     self.conn_err.as_deref(),
+                    core_version,
                     self.config.as_ref(),
                     &self.base_url,
                     &mut self.sui,
@@ -1809,6 +1903,12 @@ impl eframe::App for App {
                             Ok(msg) => (msg, theme::AMBER, Instant::now()),
                             Err(e) => (e, theme::RED, Instant::now()),
                         });
+                    }
+                    settings_page::Action::SetGraphite(dark) => {
+                        match kernel::store::settings::save_graphite(dark) {
+                            Ok(()) => theme::set_graphite(&ctx, dark),
+                            Err(e) => self.toast = Some((e.to_string(), theme::RED, Instant::now())),
+                        }
                     }
                     settings_page::Action::None => {}
                     settings_page::Action::ApplyUrl(u) => {
@@ -1869,12 +1969,14 @@ impl eframe::App for App {
                         });
                     }
                     settings_page::Action::Save => {
-                        let tx = self.act_tx.clone();
+                        let tx = self.manual_save_tx.clone();
                         let base = self.base_url.clone();
+                        let ticket = self.pending_model_save.ticket(self.model_op_busy);
+                        let repaint = ctx.clone();
                         std::thread::spawn(move || {
-                            let r = crate::gateway::save_state(&base)
-                                .map(|_| i18n::t("配置已保存到磁盘").to_string());
-                            let _ = tx.send(r);
+                            let result = crate::gateway::save_state(&base).map(|_| ());
+                            let _ = tx.send(ManualSaveReceipt { ticket, result });
+                            repaint.request_repaint();
                         });
                     }
                     settings_page::Action::FetchRules => self.spawn_rules(),
@@ -1929,6 +2031,9 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
 
+        #[cfg(windows)]
+        if let Some(receipt) = &mut self.update_paint { receipt.finished_root_ui(&ctx); }
+
         // 操作提示统一显示在状态栏（见上），不再弹浮动 toast。
     }
 
@@ -1937,61 +2042,323 @@ impl eframe::App for App {
     }
 }
 
-/// 顶部导航项：激活项黑字 + 2px 下划线；返回是否被点击
-fn navigation_groups() -> &'static [(&'static str, &'static [Page])] {
-    &[
-        ("工作台", &[Page::Dashboard, Page::Playground]),
-        ("资源管理", &[Page::Keys, Page::Models, Page::Radar]),
-        ("路由调度", &[Page::Routes, Page::Strategy]),
-        ("运行诊断", &[Page::Reliability, Page::Logs, Page::Trace]),
-        ("数据分析", &[Page::Analytics, Page::Metadata]),
-        ("系统", &[Page::Settings]),
-    ]
+// The six redesigned destinations are directly accessible in a wide window.
+const OBSERVATION_PAGES: &[Page] = &[Page::Dashboard, Page::LiveFlow, Page::Trace, Page::Analytics];
+const CONTROL_PAGES: &[Page] = &[Page::Keys, Page::Models];
+const UTILITY_GROUPS: &[(&str, &[Page])] = &[
+    ("资源管理", &[Page::Radar, Page::Metadata]),
+    ("路由调度", &[Page::Routes, Page::Strategy]),
+    ("运行诊断", &[Page::Reliability, Page::Logs]),
+    ("工作台", &[Page::Playground]),
+    ("系统", &[Page::Settings]),
+];
+
+fn nav_copy(zh: &'static str, en: &'static str) -> &'static str {
+    if i18n::is_zh() { zh } else { en }
 }
 
-fn nav_item(ui: &mut egui::Ui, page: Page, active: bool) -> bool {
-    use egui_phosphor::regular as ph;
-    let icon = match page {
-        Page::Dashboard => ph::HOUSE,
-        Page::Playground => ph::FLASK,
-        Page::Keys => ph::KEY,
-        Page::Models => ph::STACK,
-        Page::Radar => ph::GRAPH,
-        Page::Routes => ph::GIT_BRANCH,
-        Page::Strategy => ph::SLIDERS_HORIZONTAL,
-        Page::Reliability => ph::SHIELD_CHECK,
-        Page::Logs => ph::LIST,
-        Page::Trace => ph::GRAPH,
-        Page::Analytics => ph::CHART_BAR,
-        Page::Metadata => ph::DATABASE,
-        Page::Settings => ph::GEAR,
-    };
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
-    let fill = if active { theme::PRIMARY } else if response.hovered() || response.has_focus() {
-        Color32::from_rgb(0xD6, 0xE3, 0xF3)
-    } else { Color32::TRANSPARENT };
-    let text = if active { Color32::WHITE } else { theme::TEXT };
-    let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-    p.rect_filled(rect, 6.0, fill);
-    p.text(rect.left_center() + egui::vec2(13.0, 0.0), egui::Align2::LEFT_CENTER,
-        icon, egui::FontId::proportional(16.0), text);
-    p.text(rect.left_center() + egui::vec2(39.0, 0.0), egui::Align2::LEFT_CENTER,
-        page.label(), egui::FontId::proportional(13.5), text);
+fn nav_label(page: Page) -> &'static str {
+    match page {
+        Page::Dashboard => nav_copy("首页用量", "Overview"),
+        Page::LiveFlow => nav_copy("实时双向流", "Live flow"),
+        Page::Trace => i18n::t("请求轨迹"),
+        Page::Analytics => nav_copy("逐日模型 Token", "Daily model tokens"),
+        Page::Keys => nav_copy("Key 管理", "Key management"),
+        Page::Models => nav_copy("模型管理", "Models"),
+        page => page.label(),
+    }
+}
+
+struct ToolbarStatus {
+    label: &'static str,
+    detail: &'static str,
+    color: Color32,
+    age: Option<Duration>,
+    inspectable: bool,
+}
+
+impl ToolbarStatus {
+    fn current(connected: bool, age: Option<Duration>, fresh_for: Duration, notice: &ConnectionNotice) -> Self {
+        use theme::graphite as g;
+        if let Some(age) = age.filter(|_| connected) {
+            let fresh = age < fresh_for;
+            let label = if fresh {
+                nav_copy("网关已连接", "Gateway connected")
+            } else {
+                nav_copy("状态数据延迟", "Status data delayed")
+            };
+            return Self { label, detail: label, color: if fresh { g::GREEN } else { g::AMBER }, age: Some(age), inspectable: false };
+        }
+        let (detail, legacy_color) = notice.label();
+        let label = if matches!(notice.status_http, Some(401 | 403)) {
+            nav_copy("管理鉴权失败", "Authentication error")
+        } else if notice.live == Some(true) {
+            nav_copy("管理状态未确认", "Management unconfirmed")
+        } else if notice.heartbeat_failures >= 2 {
+            nav_copy("网关心跳未响应", "No gateway heartbeat")
+        } else if notice.failures == 0 {
+            nav_copy("连接中", "Connecting")
+        } else {
+            nav_copy("连接未确认", "Connection unconfirmed")
+        };
+        // A public heartbeat must never turn a failed authenticated status green.
+        let color = if legacy_color == theme::RED {
+            g::RED
+        } else if notice.failures == 0 && notice.live.is_none() && notice.heartbeat_failures < 2 {
+            g::BLUE
+        } else {
+            g::AMBER
+        };
+        Self { label, detail, color, age, inspectable: !connected }
+    }
+}
+
+#[derive(Default)]
+struct NavIntent {
+    page: Option<Page>,
+    refresh: bool,
+    change_language: bool,
+    inspect_connection: bool,
+}
+
+fn text_width(ui: &egui::Ui, text: &str, size: f32) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), egui::FontId::proportional(size), Color32::WHITE)
+        .size()
+        .x
+}
+
+fn nav_lane(ui: &mut egui::Ui, id: &'static str, rect: egui::Rect, layout: egui::Layout) -> egui::Ui {
+    let clip = ui.clip_rect().intersect(rect);
+    let mut lane = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(rect).layout(layout));
+    lane.set_clip_rect(clip);
+    lane
+}
+
+fn nav_tab(ui: &mut egui::Ui, page: Page, active: bool) -> bool {
+    let palette = theme::graphite::palette(ui.ctx());
+    let response = ui.add(
+        egui::Button::new(RichText::new(nav_label(page)).size(13.0).color(if active { palette.text } else { palette.text_muted }))
+            .fill(if active { palette.selected } else { Color32::TRANSPARENT })
+            .stroke(Stroke::NONE)
+            .min_size(egui::vec2(0.0, 32.0))
+            .corner_radius(egui::CornerRadius::same(7)),
+    );
+    if active {
+        let y = response.rect.bottom() - 2.0;
+        ui.painter().line_segment(
+            [egui::pos2(response.rect.left() + 7.0, y), egui::pos2(response.rect.right() - 7.0, y)],
+            Stroke::new(2.0, palette.primary),
+        );
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(response.rect, 7.0, Stroke::new(1.0, palette.primary), egui::StrokeKind::Inside);
+    }
     response.clicked()
+}
+
+fn menu_pages(ui: &mut egui::Ui, group: &str, pages: &[Page], active: Page, intent: &mut NavIntent) {
+    ui.label(RichText::new(group).small().color(theme::graphite::palette(ui.ctx()).text_muted));
+    for &p in pages {
+        if ui.selectable_label(active == p, nav_label(p)).clicked() {
+            intent.page = Some(p);
+            ui.close();
+        }
+    }
+    ui.separator();
+}
+
+fn nav_menu(ui: &mut egui::Ui, active: Page, compact: bool, refresh_in_menu: bool, intent: &mut NavIntent) {
+    let is_primary = OBSERVATION_PAGES.contains(&active) || CONTROL_PAGES.contains(&active);
+    let label = if compact || !is_primary { nav_label(active) } else { nav_copy("更多", "More") };
+    ui.menu_button(RichText::new(label).size(13.0), |ui| {
+        if compact {
+            menu_pages(ui, nav_copy("观测", "Observe"), OBSERVATION_PAGES, active, intent);
+            menu_pages(ui, nav_copy("控制面", "Control"), CONTROL_PAGES, active, intent);
+        }
+        for &(group, pages) in UTILITY_GROUPS {
+            menu_pages(ui, i18n::t(group), pages, active, intent);
+        }
+        if refresh_in_menu && ui.button(i18n::t("刷新")).clicked() {
+            intent.refresh = true;
+            ui.close();
+        }
+        if ui.button(i18n::tf("切换语言 / Switch language · {}", &[&i18n::lang().label()])).clicked() {
+            intent.change_language = true;
+            ui.close();
+        }
+    });
+}
+
+fn show_navigation(ui: &mut egui::Ui, active: Page, status: &ToolbarStatus) -> NavIntent {
+    use theme::graphite as g;
+    let palette = g::palette(ui.ctx());
+    egui::Panel::top("navbar")
+        .exact_size(56.0)
+        .frame(Frame::new().fill(palette.card).stroke(Stroke::new(1.0, palette.border))
+            .inner_margin(Margin::symmetric(14, 6)))
+        .show_inside(ui, |ui| g::scope(ui, |ui| {
+            let mut intent = NavIntent::default();
+            let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 42.0), egui::Sense::hover());
+            let refresh_in_menu = row.width() < 660.0;
+            let age_label = status.age.map(|age| i18n::tf("上次成功读取：{} 秒前", &[&age.as_secs()]));
+            let mut headline = status.label.to_owned();
+            if let Some(age) = status.age.filter(|_| row.width() >= 760.0) {
+                headline.push_str(&format!(" · {}s", age.as_secs()));
+            }
+            let detail = if let Some(age_label) = age_label { format!("{}\n{age_label}", status.detail) }
+                else { status.detail.to_owned() };
+            let status_width = text_width(ui, &headline, 12.0) + 44.0
+                + if refresh_in_menu { 0.0 } else { text_width(ui, i18n::t("刷新"), 12.0) + 28.0 };
+            let split = row.right() - status_width.min(row.width() * 0.57);
+            let left_rect = egui::Rect::from_min_max(row.min, egui::pos2(split, row.bottom()));
+            let right_rect = egui::Rect::from_min_max(egui::pos2(split, row.top()), row.max);
+            let mut left = nav_lane(ui, "primary", left_rect, egui::Layout::left_to_right(egui::Align::Center));
+            let brand = "Harbor Console";
+            let observe = nav_copy("观测", "Observe");
+            let control = nav_copy("控制面", "Control");
+            let utility_label = if OBSERVATION_PAGES.contains(&active) || CONTROL_PAGES.contains(&active) {
+                nav_copy("更多", "More")
+            } else { nav_label(active) };
+            let tabs_width: f32 = OBSERVATION_PAGES.iter().chain(CONTROL_PAGES)
+                .map(|&p| text_width(ui, nav_label(p), 13.0) + 25.0).sum();
+            let wide_width = text_width(ui, brand, 15.0) + tabs_width
+                + text_width(ui, observe, 11.0) + text_width(ui, control, 11.0)
+                + text_width(ui, utility_label, 13.0) + 108.0;
+            let compact = left_rect.width() < wide_width;
+            if !compact || left_rect.width() >= text_width(ui, brand, 15.0) + text_width(ui, nav_label(active), 13.0) + 72.0 {
+                left.label(RichText::new(brand).size(15.0).strong().color(palette.text));
+            }
+            if !compact {
+                for (group, pages) in [(observe, OBSERVATION_PAGES), (control, CONTROL_PAGES)] {
+                    left.separator();
+                    left.label(RichText::new(group).size(11.0).color(palette.text_muted));
+                    for &p in pages {
+                        if nav_tab(&mut left, p, p == active) { intent.page = Some(p); }
+                    }
+                }
+            }
+            nav_menu(&mut left, active, compact, refresh_in_menu, &mut intent);
+
+            let mut right = nav_lane(ui, "status", right_rect, egui::Layout::right_to_left(egui::Align::Center));
+            let status_color = g::semantic_color(ui.ctx(), status.color);
+            let label = RichText::new(headline).size(12.0).color(status_color);
+            if status.inspectable {
+                intent.inspect_connection = right.link(label).on_hover_text(detail).clicked();
+            } else {
+                right.add(egui::Label::new(label).truncate()).on_hover_text(detail);
+            }
+            theme::dot(&mut right, status_color, 3.0);
+            if !refresh_in_menu {
+                intent.refresh = right.add(
+                    egui::Button::new(RichText::new(i18n::t("刷新")).size(12.0).color(palette.text_muted))
+                        .fill(Color32::TRANSPARENT)
+                ).clicked();
+            }
+            intent
+        })).inner
+}
+
+fn show_footer(ui: &mut egui::Ui, endpoint: &str, version: Option<&str>, poll_secs: u64, toast: Option<(&str, Color32)>) {
+    use theme::graphite as g;
+    let palette = g::palette(ui.ctx());
+    egui::Panel::bottom("statusbar")
+        .exact_size(28.0)
+        .frame(Frame::new().fill(palette.card).stroke(Stroke::new(1.0, palette.border))
+            .inner_margin(Margin::symmetric(14, 3)))
+        .show_inside(ui, |ui| g::scope(ui, |ui| {
+            let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), egui::Sense::hover());
+            let left_end = row.left() + row.width() * 0.32;
+            let right_start = row.right() - row.width() * 0.25;
+            for (id, min_x, max_x, content, color, rtl, mono) in [
+                ("endpoint", row.left(), left_end - 4.0, endpoint.to_owned(), palette.text_muted, false, true),
+                ("receipt", left_end + 4.0, right_start - 4.0, toast.map_or_else(
+                    || i18n::t("就绪").to_owned(), |(msg, _)| msg.to_owned()),
+                    toast.map_or(palette.text_muted, |(_, c)| g::semantic_color(ui.ctx(), c)), false, false),
+                ("version", right_start + 4.0, row.right(), format!("Core {} · {}s",
+                    version.filter(|v| !v.is_empty()).unwrap_or("—"), poll_secs), palette.text_muted, true, true),
+            ] {
+                if min_x >= max_x { continue; }
+                let rect = egui::Rect::from_min_max(egui::pos2(min_x, row.top()), egui::pos2(max_x, row.bottom()));
+                let layout = if rtl { egui::Layout::right_to_left(egui::Align::Center) }
+                    else { egui::Layout::left_to_right(egui::Align::Center) };
+                let mut lane = nav_lane(ui, id, rect, layout);
+                let ink = RichText::new(&content).size(11.0).color(color);
+                let ink = if mono { ink.monospace() } else { ink };
+                lane.add(egui::Label::new(ink).truncate()).on_hover_text(content);
+            }
+        }));
 }
 
 #[cfg(test)]
 mod navigation_tests {
     use super::*;
+
     #[test]
     fn all_pages_are_reachable_exactly_once() {
         let all = [Page::Dashboard, Page::Models, Page::Routes, Page::Keys,
             Page::Radar, Page::Reliability, Page::Metadata, Page::Analytics,
-            Page::Logs, Page::Playground, Page::Strategy, Page::Trace, Page::Settings];
+            Page::Logs, Page::Playground, Page::Strategy, Page::Trace, Page::LiveFlow, Page::Settings];
         for p in all {
-            assert_eq!(navigation_groups().iter().flat_map(|(_, pages)| pages.iter())
+            assert_eq!(OBSERVATION_PAGES.iter().chain(CONTROL_PAGES)
+                .chain(UTILITY_GROUPS.iter().flat_map(|(_, pages)| pages.iter()))
                 .filter(|&&candidate| candidate == p).count(), 1);
+        }
+    }
+
+    #[test]
+    fn status_requires_authenticated_fresh_snapshot() {
+        use theme::graphite as g;
+        let mut notice = ConnectionNotice::default();
+        let max = Duration::from_secs(9);
+        assert_eq!(ToolbarStatus::current(false, None, max, &notice).color, g::BLUE);
+        assert_eq!(ToolbarStatus::current(true, Some(Duration::from_secs(8)), max, &notice).color, g::GREEN);
+        assert_eq!(ToolbarStatus::current(true, Some(max), max, &notice).color, g::AMBER);
+        notice.live = Some(true);
+        notice.status_http = Some(401);
+        let disconnected = ToolbarStatus::current(false, Some(Duration::ZERO), max, &notice);
+        assert_eq!(disconnected.color, g::AMBER);
+        assert!(disconnected.inspectable);
+    }
+
+    fn fully_visible_text(shape: &egui::Shape, clip: egui::Rect, exact: &str) -> usize {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == exact => {
+                let bounds = text.galley.rect.translate(text.pos.to_vec2());
+                assert!(!text.galley.elided, "truncated toolbar: {exact}");
+                assert!(clip.expand(1.0).contains_rect(bounds), "clipped toolbar: {exact}");
+                1
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().map(|shape| fully_visible_text(shape, clip, exact)).sum(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn actual_toolbar_keeps_active_tab_and_status_visible_in_wide_and_compact_windows() {
+        let ctx = egui::Context::default();
+        let status = ToolbarStatus {
+            label: "Gateway connected",
+            detail: "Gateway connected",
+            color: theme::graphite::GREEN,
+            age: Some(Duration::from_secs(3)),
+            inspectable: false,
+        };
+        for width in [500.0, 860.0, 1280.0, 1600.0] {
+            let frame = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 560.0))),
+                ..Default::default()
+            }, |ui| { show_navigation(ui, Page::Dashboard, &status); });
+            let count = |s| frame.shapes.iter().map(|x| fully_visible_text(&x.shape, x.clip_rect, s)).sum::<usize>();
+            // Both wide tabs and compact picker show the current page exactly once.
+            assert_eq!(count(nav_label(Page::Dashboard)), 1, "at {width} points");
+            let label = if width >= 860.0 { "Gateway connected · 3s" } else { "Gateway connected" };
+            assert_eq!(count(label), 1, "at {width} points");
+            if width >= 1280.0 {
+                for &page in OBSERVATION_PAGES.iter().skip(1).chain(CONTROL_PAGES) {
+                    assert_eq!(count(nav_label(page)), 1, "at {width} points");
+                }
+            }
         }
     }
 }
@@ -2001,7 +2368,7 @@ impl App {
     fn apply_svc(&mut self, a: gwsrv::SvcAction, ctx: &egui::Context) {
         use gwsrv::SvcAction as A;
         let out = match a {
-            A::None => None,
+            A::None | A::InstallCore => None,
             A::Rescan => {
                 self.svc.rescan();
                 let _ = self.cmd_tx.send(Cmd::Refresh);

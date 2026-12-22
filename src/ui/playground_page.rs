@@ -56,6 +56,7 @@ pub struct PlaygroundUi {
     pub dirty: bool,
     pub input: String,
     pub model_search: String,
+    show_model_settings: bool,
     pub err: Option<String>,
     /// 渠道 → 模型清单（按需拉取）
     prov_models: HashMap<String, gateway::ProviderModelsView>,
@@ -84,6 +85,7 @@ impl Default for PlaygroundUi {
             dirty: false,
             input: String::new(),
             model_search: String::new(),
+            show_model_settings: true,
             err: None,
             prov_models: HashMap::new(),
             prov_loading: None,
@@ -172,15 +174,48 @@ pub fn show(ui: &mut Ui, models: &[ModelView], pui: &mut PlaygroundUi, base: &st
             ui.add_space(6.0);
         }
 
-        let body_h = ui.available_height().max(240.0);
-        ui.horizontal_top(|ui| {
-            rail(ui, pui, body_h);
-            ui.add_space(GAP);
-            let center_w = (ui.available_width() - SIDE_W - GAP - ui.spacing().item_spacing.x * 2.0).max(220.0);
-            chat_column(ui, pui, &ctx, base, center_w, body_h);
-            ui.add_space(GAP);
-            side_column(ui, pui, models, body_h);
+        let narrow = ui.available_width() < RAIL_W + SIDE_W + 380.0;
+        let mut show_history = ui.data(|d| d.get_temp::<bool>(egui::Id::new("pg_history_open"))).unwrap_or(false);
+        ui.horizontal_wrapped(|ui| {
+            if ui.selectable_label(pui.show_model_settings, i18n::t("渠道与模型")).clicked() {
+                pui.show_model_settings = !pui.show_model_settings;
+            }
+            if narrow && ui.selectable_label(show_history, i18n::t("历史对话")).clicked() {
+                show_history = !show_history;
+            }
         });
+        ui.data_mut(|d| d.insert_temp(egui::Id::new("pg_history_open"), show_history));
+        let body_h = ui.available_height().max(240.0);
+        if narrow && show_history {
+            rail(ui, pui, body_h);
+        } else {
+            ui.horizontal_top(|ui| {
+                if !narrow {
+                    rail(ui, pui, body_h);
+                    ui.add_space(GAP);
+                }
+                let reserve = if !narrow && pui.show_model_settings { SIDE_W + GAP + ui.spacing().item_spacing.x * 2.0 + 20.0 } else { 0.0 };
+                let center_w = (ui.available_width() - reserve - 8.0).max(1.0);
+                chat_column(ui, pui, &ctx, base, center_w, body_h);
+                if !narrow && pui.show_model_settings {
+                    ui.add_space(GAP);
+                    side_column(ui, pui, models, body_h);
+                }
+            });
+        }
+        if narrow && pui.show_model_settings {
+            let mut open = true;
+            egui::Window::new(i18n::t("渠道与模型"))
+                .id(egui::Id::new("pg_model_settings_window"))
+                .open(&mut open)
+                .default_width(SIDE_W + 24.0)
+                .resizable(true)
+                .show(&ctx, |ui| {
+                    let height = ui.available_height().clamp(160.0, 560.0);
+                    side_column(ui, pui, models, height);
+                });
+            pui.show_model_settings = open;
+        }
     });
 
     save_if_dirty(pui);
@@ -498,8 +533,8 @@ fn chat_column(
                     ui.add_space(6.0);
 
                     // ── 消息 ──
-                    let composer_h = 84.0;
-                    let chat_h = (ui.available_height() - composer_h).max(120.0);
+                    let composer_h = 156.0;
+                    let chat_h = (ui.available_height() - composer_h).max(24.0);
                     let active_id = pui.active.clone().unwrap_or_default();
                     let streaming = pui.stream.is_some();
 
@@ -536,10 +571,10 @@ fn chat_column(
                         let send_w = 78.0;
                         let w = (ui.available_width() - send_w - 8.0).max(120.0);
                         let r = ui.add_sized(
-                            [w, 32.0],
+                            [w, 100.0],
                             TextEdit::multiline(&mut pui.input)
                                 .hint_text(i18n::t("输入消息，Enter 发送，Shift+Enter 换行…"))
-                                .desired_rows(1),
+                                .desired_rows(4),
                         );
                         let enter = r.has_focus()
                             && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
@@ -701,7 +736,7 @@ fn side_column(ui: &mut Ui, pui: &mut PlaygroundUi, models: &[ModelView], body_h
                 .auto_shrink([false, false])
                 .max_height(body_h)
                 .show(ui, |ui| {
-                    ui.set_width(SIDE_W);
+                    ui.set_width((SIDE_W - 16.0).min(ui.available_width()));
                     let providers = provider_list(models);
 
                     card(ui, |ui| {

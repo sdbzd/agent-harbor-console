@@ -26,6 +26,7 @@ impl Svc {
         let (label, color) = if self.busy() {
             (match self.operation.as_ref() {
                 Some(SvcAction::Stop) => i18n::t("停止中…"),
+                Some(SvcAction::InstallCore) => "内核升级中…",
                 Some(SvcAction::Restart) => i18n::t("重启中…"),
                 _ => i18n::t("启动中…"),
             }, AMBER)

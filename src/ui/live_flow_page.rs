@@ -86,6 +86,24 @@ impl Request {
     fn upstream_returning(&self, since_snapshot_ms: u64) -> bool {
         self.active() && event_age_at_display(self.last_upstream_ms, since_snapshot_ms).is_some_and(|ms| ms < RECENT_MS)
     }
+    fn observed_upstream_sse_bytes(&self) -> Option<u64> {
+        // The upstream meter counts nonempty normalized data frames. Old rows
+        // can omit the counter, and its initial zero does not identify transport.
+        self.upstream_bytes.filter(|bytes| *bytes > 0)
+    }
+    fn upstream_sse_label(&self) -> String {
+        self.observed_upstream_sse_bytes()
+            .map_or_else(|| "未观测".into(), |bytes| format!("{bytes} B"))
+    }
+    fn downstream_sse_label(&self) -> String {
+        // A timestamp or counter can provide evidence independently of the
+        // upstream meter. Zero bytes with an observed enqueue is still zero.
+        if self.bytes > 0 || self.chunks > 0 || self.last_response_ms.is_some() {
+            format!("{} B / {} 块", self.bytes, self.chunks)
+        } else {
+            "未观测".into()
+        }
+    }
     fn useful_first_ms(&self) -> Option<u64> {
         self.first_useful_output_ms.filter(|_| self.useful_output_events.is_some_and(|events| events >= 1))
     }
@@ -141,7 +159,9 @@ fn same_attempt_rate(old: &Request, new: &Request, seconds: f64) -> Option<f64> 
     {
         return None;
     }
-    Some(new.upstream_bytes?.checked_sub(old.upstream_bytes?)? as f64 / seconds)
+    // Do not report an untouched request meter as a provider rate.
+    // An unchanged nonzero SSE counter still yields a measured 0 B/s.
+    Some(new.observed_upstream_sse_bytes()?.checked_sub(old.upstream_bytes?)? as f64 / seconds)
 }
 
 // The vertical scroll area can inherit a wide minimum from earlier widgets;
@@ -384,12 +404,12 @@ impl LiveUi {
                 if visible_width(ui) >= 640.0 {
                     ui.horizontal_wrapped(|ui| {
                         ui.colored_label(palette.request, "实线 → 派发");
-                        ui.colored_label(palette.response, "虚线 ← 返回 / 入队");
+                        ui.colored_label(palette.response, "虚线 ← SSE 返回 / 入队");
                         ui.colored_label(palette.failure, "× 派发失败（发生段未记录）");
                     });
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(format!("上游接收 · {}", rate_label(up_rate, fresh)));
-                        ui.label(format!("下游入队 · {}", rate_label(down_rate, fresh)));
+                        ui.label(format!("全局上游 SSE 接收 · {}", rate_label(up_rate, fresh)));
+                        ui.label(format!("全局下游 SSE 入队 · {}", rate_label(down_rate, fresh)));
                     });
                     if let Some(provider) = paint_rails(
                         ui, &groups, self.provider.as_deref(), active, returning, fresh, self.motion, palette,
@@ -400,11 +420,11 @@ impl LiveUi {
                 } else {
                     ui.label(format!("请求入口 → Harbor → 渠道 · {active} 活跃"));
                     ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(palette.response, "渠道 → Harbor · 上游返回");
+                        ui.colored_label(palette.response, "渠道 → Harbor · 全局 SSE 接收");
                         ui.label(format!("{upstream} 条 · {}", rate_label(up_rate, fresh)));
                     });
                     ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(palette.request, "Harbor → 请求入口 · 下游入队");
+                        ui.colored_label(palette.request, "Harbor → 请求入口 · 全局 SSE 入队");
                         ui.label(format!("{returning} 条 · {}", rate_label(down_rate, fresh)));
                     });
                 }
@@ -430,7 +450,7 @@ impl LiveUi {
                 let first_output = p95_ms(s.requests.iter().filter_map(Request::useful_first_ms).collect());
                 let max_gap = s.requests.iter().filter_map(Request::useful_gap_ms).max();
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("样本首数据 P95 {}", output_ms(first_data)));
+                    ui.label(format!("样本下游 SSE 首数据 P95 {}", output_ms(first_data)));
                     ui.label(format!("样本网关首条有效输出 P95 {}", output_ms(first_output)));
                     ui.label(format!("样本最长有效输出间隔 {}", output_ms(max_gap)));
                 });
@@ -444,7 +464,8 @@ impl LiveUi {
                         ui.label(format!("区间取消 {}", v.cancelled));
                     });
                 }
-                ui.small("速率按内核计数差值计算；请求速率是短区间折算，成功率不含取消。有效输出是网关观测，不是客户端收包或 Token 计量。");
+                ui.small("全局字节速率是内核归一化的上游 SSE 数据帧和下游 SSE 入队计数差值，不随渠道筛选。渠道速率仅在活跃样本均可归因时显示。");
+                ui.small("SSE 字节和有效输出不是总流量、客户端收包或 Token 计量。未观测不代表未发送。请求速率是短区间折算，成功率不含取消。");
             });
             if self.graph_only { self.exact = ExactSelection::default(); return; }
             ui.add_space(8.0);
@@ -470,7 +491,7 @@ impl LiveUi {
                         if resp.on_hover_text(&r.id).clicked() { *selected=Some(r.id.clone()); }
                         let provider = r.attempts.iter().rev().find(|a| a.index > 0)
                             .map(|a| a.provider.as_str()).unwrap_or("未记录派发");
-                        ui.colored_label(color, format!("{provider} · 入队 {} B / {} 块", r.bytes, r.chunks));
+                        ui.colored_label(color, format!("{provider} · 本请求 SSE 入队 {}", r.downstream_sse_label()));
                         ui.separator();
                     }
                 });
@@ -483,8 +504,8 @@ impl LiveUi {
                 let Some(r)=selected.as_ref().and_then(|id|s.requests.iter().find(|r|&r.id==id)) else {ui.small("选择请求查看执行链");return;};
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(r.label(since_snapshot_ms)).strong());
-                    let up = r.upstream_bytes.map_or_else(|| "未测得".into(), |bytes| format!("{bytes} B"));
-                    ui.small(format!("{:.1}s · 上游接收 {up} / 下游入队 {} B", r.elapsed_ms as f64 / 1000.0, r.bytes));
+                    ui.small(format!("{:.1}s · 上游 SSE 接收 {} / 下游 SSE 入队 {}",
+                        r.elapsed_ms as f64 / 1000.0, r.upstream_sse_label(), r.downstream_sse_label()));
                 });
                 show_useful_output(ui, r);
                 ui.label(egui::RichText::new(&r.id).small().monospace())
@@ -520,7 +541,7 @@ impl LiveUi {
                         None => {}
                     }
                 }
-                let age_label = if fresh { "最近下游响应" } else { "快照内最近下游响应" };
+                let age_label = if fresh { "最近下游 SSE 入队" } else { "快照内最近下游 SSE 入队" };
                 let age = event_age_at_display(r.last_response_ms, since_snapshot_ms);
                 ui.small(format!("{age_label}：{}",age.map(|ms|format!("{:.1}s 前",ms as f64/1000.0)).unwrap_or_else(||"尚无记录".into())));
                 let current_index = r.active_attempt().map(|a| a.index);
@@ -744,7 +765,7 @@ fn paint_rails(
         rail(&painter, bus - 5.0, wire_left, rect.top() + 39.0,
             if fresh { colors.response } else { colors.muted }, true, None);
         painter.text(Pos2::new(bus + 8.0, rect.top() + 39.0), egui::Align2::LEFT_CENTER,
-            format!("{enqueue_count} 条有近期下游入队"), font.clone(), colors.muted);
+            format!("{enqueue_count} 条有近期 SSE 入队"), font.clone(), colors.muted);
     }
     painter.hline(rect.left()..=rect.right(), cutoff, Stroke::new(1.0, colors.border));
     if rows.is_empty() {
@@ -769,7 +790,7 @@ fn paint_rails(
         let is_selected = selected == Some(name.as_str());
         let highlight = is_selected || response.hovered();
         if response.clicked() { chosen = Some(name.clone()); }
-        response.on_hover_text(format!("筛选渠道 {name} · {}", rate_label(row.rate, fresh)));
+        response.on_hover_text(format!("筛选渠道 {name} · 活跃样本上游 SSE · {}", rate_label(row.rate, fresh)));
         if highlight {
             painter.rect_filled(rr, 8.0, colors.selected.gamma_multiply(0.92));
             painter.rect_stroke(rr, 8.0, Stroke::new(1.0, colors.request), egui::StrokeKind::Inside);
@@ -779,7 +800,7 @@ fn paint_rails(
         let longest_name = if rect.width() >= 950.0 { 26 } else { 18 };
         let label = crate::widgets::short(name, longest_name);
         painter.text(Pos2::new(inner_left, top + 15.0), egui::Align2::LEFT_CENTER, label, font.clone(), fg);
-        let counts = format!("{} 活跃 · {}", row.active, rate_label(row.rate, fresh));
+        let counts = format!("{} 活跃 · 上游 SSE {}", row.active, rate_label(row.rate, fresh));
         painter.text(Pos2::new(inner_right, top + 15.0), egui::Align2::RIGHT_CENTER,
             counts, egui::FontId::monospace(12.0), colors.muted);
         if row.failures > 0 {
@@ -881,6 +902,12 @@ mod tests {
         new.sample_ms=3000; new.started+=4; new.finished+=3; new.failed+=1; new.upstream_bytes+=1000;
         let v=interval(&old,&new).unwrap();
         assert_eq!(v.started,4); assert_eq!(v.finished,3); assert_eq!(v.upstream_bps,500.0);
+        assert_eq!(v.downstream_bps,0.0);
+        // Valid aggregate zero is measured with or without retained request rows.
+        let idle = Counters { sample_ms: 3000, upstream_bytes: 0, downstream_bytes: 0, ..old.clone() };
+        let idle_old = Counters { sample_ms: 1000, ..idle.clone() };
+        let idle_interval = interval(&idle_old, &idle).unwrap();
+        assert_eq!((idle_interval.upstream_bps, idle_interval.downstream_bps), (0.0, 0.0));
         new.instance="b".into(); assert!(interval(&old,&new).is_none());
         new.instance="a".into(); new.started=0; assert!(interval(&old,&new).is_none());
     }
@@ -892,6 +919,81 @@ mod tests {
         });
         row.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         serde_json::from_value(row).unwrap()
+    }
+
+    #[test]
+    fn sse_provider_rate_distinguishes_unobserved_and_measured_zero() {
+        let waiting = request_with(serde_json::json!({
+            "status": "waiting", "upstream_bytes": 0, "last_upstream_ms": null,
+            "attempts":[{"provider":"local","model":"m","status":"waiting","index":1}]
+        }));
+        let observed = request_with(serde_json::json!({
+            "status": "waiting", "upstream_bytes": 100, "last_upstream_ms": 0,
+            "attempts":[{"provider":"local","model":"m","status":"upstream_ready","index":1}]
+        }));
+        let mut legacy = waiting.clone();
+        legacy.upstream_bytes = None;
+        assert_eq!(same_attempt_rate(&legacy, &observed, 2.0), None);
+        assert_eq!(same_attempt_rate(&waiting, &waiting, 2.0), None);
+        assert_eq!(same_attempt_rate(&waiting, &observed, 2.0), Some(50.0));
+        assert_eq!(same_attempt_rate(&observed, &observed, 2.0), Some(0.0));
+        let rates = BTreeMap::from([(observed.id.clone(), 0.0)]);
+        let groups = channel_rows(std::slice::from_ref(&observed), &rates, 0, true);
+        assert_eq!(groups["local"].rate, Some(0.0));
+        let stale_groups = channel_rows(std::slice::from_ref(&observed), &rates, 0, false);
+        assert_eq!(stale_groups["local"].rate, None);
+        let mut unobserved = waiting;
+        unobserved.id = "another".into();
+        let mixed = channel_rows(&[observed, unobserved], &rates, 0, true);
+        assert_eq!(mixed["local"].active, 2);
+        assert_eq!(mixed["local"].rate, None);
+    }
+
+    #[test]
+    fn sse_request_meter_renders_unobserved_sides_independently() {
+        fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(items) => items.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        // Test.4 successful unmetered JSON and pre-first-frame SSE have the
+        // same empty meter. Leave protocol unspecified in both cases.
+        for (status, upstream, downstream, bytes, chunks, paused, up, down) in [
+            ("finished", Some(0), None, 0, 0, false, "未观测", "未观测"),
+            ("waiting", Some(0), None, 0, 0, false, "未观测", "未观测"),
+            ("waiting", Some(100), None, 0, 0, false, "100 B", "未观测"),
+            ("finished", None, Some(0), 80, 2, true, "未观测", "80 B / 2 块"),
+            ("responding", Some(100), Some(0), 0, 1, false, "100 B", "0 B / 1 块"),
+        ] {
+            let request = request_with(serde_json::json!({
+                "status":status, "upstream_bytes":upstream, "last_response_ms":downstream,
+                "first_data_ms":downstream,
+                "bytes":bytes, "chunks":chunks,
+                "attempts":[{"provider":"local","model":"m","status":status,"index":1}]
+            }));
+            let base = "http://127.0.0.1:1";
+            let now = Instant::now();
+            let mut view = LiveUi {
+                base: base.into(), started: Some(now), received: Some(now), paused,
+                snapshot: Some(Snapshot { available: true, counters: None, dropped: 0,
+                    requests: vec![request] }), ..Default::default()
+            };
+            let ctx = egui::Context::default();
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO,
+                egui::vec2(1024.0, 800.0))), ..Default::default() };
+            let output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| view.show(ui, base));
+            });
+            let mut rendered = Vec::new();
+            for clipped in &output.shapes { texts(&clipped.shape, &mut rendered); }
+            assert!(rendered.iter().any(|s| s == &format!("local · 本请求 SSE 入队 {down}")), "{rendered:?}");
+            assert!(rendered.iter().any(|s| s.contains(&format!("上游 SSE 接收 {up} / 下游 SSE 入队 {down}"))), "{rendered:?}");
+            if paused {
+                assert!(rendered.iter().any(|s| s.starts_with("快照内最近下游 SSE 入队：")), "{rendered:?}");
+            }
+        }
     }
 
     #[test]
@@ -1028,8 +1130,8 @@ mod tests {
             for clipped in &output.shapes { texts(&clipped.shape, &mut result); }
             result
         }
-        let incoming = "渠道 → Harbor · 上游返回";
-        let outgoing = "Harbor → 请求入口 · 下游入队";
+        let incoming = "渠道 → Harbor · 全局 SSE 接收";
+        let outgoing = "Harbor → 请求入口 · 全局 SSE 入队";
         let narrow = paint(334.0, false, true);
         assert!(narrow.iter().any(|x| x == incoming) && narrow.iter().any(|x| x == outgoing), "{narrow:?}");
         assert!(narrow.iter().any(|x| x == "1 条 · 231 B/s") && narrow.iter().any(|x| x == "1 条 · 0 B/s"), "{narrow:?}");
@@ -1040,6 +1142,8 @@ mod tests {
         assert!(!stale.iter().any(|x| x == "1 条 · 231 B/s"));
         let wide = paint(1024.0, false, true);
         assert!(wide.iter().any(|x| x == "请求入口 1") && !wide.iter().any(|x| x == incoming), "{wide:?}");
+        assert!(wide.iter().any(|x| x == "全局上游 SSE 接收 · 231 B/s"));
+        assert!(wide.iter().any(|x| x == "全局下游 SSE 入队 · 0 B/s"));
     }
 
     #[test]

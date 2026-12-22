@@ -21,6 +21,13 @@ pub enum SvcAction {
     None, Start, Stop, Restart, Rescan, SetDir(String), InstallCore,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreInstallMode {
+    Drain,
+    /// An explicit Test-channel operator action only. Never used by the automatic updater.
+    Force,
+}
+
 pub fn candidates(dir: &Path) -> Vec<PathBuf> {
     [
         EXE_NAME,
@@ -227,11 +234,22 @@ impl Svc {
         { None }
     }
 
-    #[cfg(windows)]
     pub fn begin_core_install(
         &mut self, candidate: crate::kernel::updater::Candidate, archive: PathBuf, current: String,
     ) -> Result<(), String> {
-        if !self.can_install_core() || !crate::kernel::updater::core_install_eligible(&candidate, Some(&current)) {
+        self.begin_core_install_mode(candidate, archive, current, CoreInstallMode::Drain)
+    }
+
+    #[cfg(windows)]
+    pub fn begin_core_install_mode(
+        &mut self, candidate: crate::kernel::updater::Candidate, archive: PathBuf, current: String,
+        mode: CoreInstallMode,
+    ) -> Result<(), String> {
+        use crate::kernel::updater::{core_install_eligible, Channel};
+        if mode == CoreInstallMode::Force && !Channel::Test.accepts(&candidate.release) {
+            return Err("强杀替换仅用于测试通道。".into());
+        }
+        if !self.can_install_core() || !core_install_eligible(&candidate, Some(&current)) {
             return Err("内核需由本 Console 启动、支持排空协议，而且候选包必须是同通道较新版本。".into());
         }
         let port = self.port;
@@ -241,7 +259,7 @@ impl Svc {
         std::thread::Builder::new().name("harbor-owned-core-install".into()).spawn(move || {
             let Ok(mut child) = own.recv() else { return; };
             let before = child.as_ref().map(|c| c.id());
-            let result = owned_core::install(&mut child, &candidate, &archive, &current, port);
+            let result = owned_core::install(&mut child, &candidate, &archive, &current, port, mode);
             let launched = child.as_ref().is_some_and(|c| Some(c.id()) != before);
             let _ = tx.send(Operation { child, result, launched });
         }).map_err(|e| e.to_string())?;
@@ -257,8 +275,8 @@ impl Svc {
     }
 
     #[cfg(not(windows))]
-    pub fn begin_core_install(
-        &mut self, _: crate::kernel::updater::Candidate, _: PathBuf, _: String,
+    pub fn begin_core_install_mode(
+        &mut self, _: crate::kernel::updater::Candidate, _: PathBuf, _: String, _: CoreInstallMode,
     ) -> Result<(), String> { Err("Windows only".into()) }
 
     pub fn set_target(&mut self, base_url: &str) {

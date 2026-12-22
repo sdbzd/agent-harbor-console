@@ -1,4 +1,5 @@
 use crate::kernel::updater::{self, AutoCoreAttempt, AutoCoreTarget, Candidate, Channel, Component, Preferences, Release};
+use crate::gwsrv::CoreInstallMode;
 use egui::Ui;
 use std::{path::PathBuf, sync::mpsc, time::{Duration, Instant}};
 
@@ -345,7 +346,7 @@ impl UpdateUi {
         ui.label(format!("Harbor 当前版本：{}", core_version.unwrap_or("未确认")));
         if svc.as_ref().is_some_and(|s| s.core_install_busy()) {
             ui.spinner();
-            ui.label("正在验证内核更新包并等待现有请求结束。请勿退出 Console。");
+            ui.label("正在校验更新包并处理内核替换。请勿退出 Console。");
         }
         let mut stage = None;
         let mut load_history = None;
@@ -459,15 +460,23 @@ impl UpdateUi {
                     let can_install = eligible && svc.as_ref().is_some_and(|s| s.can_install_core());
                     if can_install {
                         ui.checkbox(&mut self.confirm_install, "确认更新本机 Core（先等待现有请求结束，保留配置和数据库）");
-                        if ui.add_enabled(!busy && self.confirm_install, egui::Button::new("安装并重启 Core")).clicked() {
-                            if let (Some(s), Some(current)) = (svc.as_deref_mut(), core_version) {
-                                match s.begin_core_install(candidate.clone(), path.clone(), current.to_owned()) {
-                                    Ok(()) => {
-                                        self.confirm_install = false;
-                                        self.message = Some("内核安装已开始。结果将在服务状态栏显示。".into());
-                                    }
-                                    Err(e) => self.message = Some(e),
+                        let mode = ui.horizontal_wrapped(|ui| {
+                            let drain = ui.add_enabled(!busy && self.confirm_install,
+                                egui::Button::new("安装并重启 Core")).clicked();
+                            let force = channel == Channel::Test && Channel::Test.accepts(&candidate.release) &&
+                                ui.add_enabled(!busy, egui::Button::new("强杀并替换（中断请求）"))
+                                    .on_hover_text("重新校验后，只结束本 Console 启动的 Core。正在进行的请求会中断；此操作不会自动触发。")
+                                    .clicked();
+                            if force { Some(CoreInstallMode::Force) }
+                            else if drain { Some(CoreInstallMode::Drain) } else { None }
+                        }).inner;
+                        if let (Some(mode), Some(s), Some(current)) = (mode, svc.as_deref_mut(), core_version) {
+                            match s.begin_core_install_mode(candidate.clone(), path.clone(), current.to_owned(), mode) {
+                                Ok(()) => {
+                                    self.confirm_install = false;
+                                    self.message = Some("内核安装已开始。结果将在服务状态栏显示。".into());
                                 }
+                                Err(e) => self.message = Some(e),
                             }
                         }
                     } else if !svc.as_ref().is_some_and(|s| s.core_install_busy()) {

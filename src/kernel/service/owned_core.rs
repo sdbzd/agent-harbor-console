@@ -1,5 +1,5 @@
 //! Windows-only Core replacement over the Console-owned child's private pipe.
-use super::{candidates, port_from_config, port_open, EXE_NAME};
+use super::{candidates, port_from_config, port_open, CoreInstallMode, EXE_NAME};
 use crate::kernel::updater::{windows_powershell, Candidate};
 use std::{
     fs::{self, File, OpenOptions},
@@ -17,6 +17,7 @@ use std::{
 const NO_WINDOW: u32 = 0x0800_0000;
 const DRAIN_WINDOW: Duration = Duration::from_secs(20); // Core's v1 lease is 30s.
 const EXIT_WINDOW: Duration = Duration::from_secs(30);
+const FORCE_EXIT_WINDOW: Duration = Duration::from_secs(5);
 const READY_WINDOW: Duration = Duration::from_secs(25);
 const ACK_WINDOW: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(120);
@@ -406,6 +407,21 @@ fn drain(c: &mut OwnedChild) -> Result<(), DrainError> {
     Ok(())
 }
 
+/// Only terminate the process represented by the existing owned OS handle.
+fn force_stop(c: &mut OwnedChild, port: u16) -> Result<(), DrainError> {
+    if !c.can_drain() || c.try_wait().map_err(|e| DrainError::safe(e.to_string()))?.is_some() {
+        return Err(DrainError::safe("Owned Core is no longer live; force replacement not attempted"));
+    }
+    listener_owned(c.id(), port).map_err(DrainError::safe)?;
+    if c.try_wait().map_err(|e| DrainError::safe(e.to_string()))?.is_some() {
+        return Err(DrainError::safe("Owned Core exited before force replacement"));
+    }
+    // Kill on the original process handle, never by process name or a reopened PID.
+    c.kill().map_err(|e| DrainError::uncertain(format!("Could not terminate owned Core: {e}")))?;
+    wait_exit(c, FORCE_EXIT_WINDOW).map_err(DrainError::uncertain)?;
+    Ok(())
+}
+
 fn listen_ready(port: u16) -> bool {
     let wait = Duration::from_millis(450);
     let Ok(mut conn) = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), wait) else { return false; };
@@ -481,6 +497,7 @@ fn stop_failed_candidate(child: &mut OwnedChild) -> Result<(), String> {
 
 pub(super) fn install(
     child: &mut Option<OwnedChild>, candidate: &Candidate, archive: &Path, current_version: &str, port: u16,
+    mode: CoreInstallMode,
 ) -> Result<String, String> {
     let running = child.as_mut().filter(|c| c.can_drain())
         .ok_or("Core is external, older, or not owned by this Console; download only")?;
@@ -502,12 +519,24 @@ pub(super) fn install(
     }
     check_version(&stage.incoming, &stage.root, &candidate.release.tag_name)?;
 
-    if let Err(error) = drain(running) {
-        // A blocked or failed commit is never permission to replace. If a
-        // command could have committed but we didn't see its outcome, wait
-        // for the original child to exit and restart its verified image.
+    let stopped = match mode {
+        CoreInstallMode::Drain => drain(running),
+        CoreInstallMode::Force => {
+            // Refuse to interrupt traffic if either verified file or the deployment changed during staging.
+            clean_file(&exe)?;
+            clean_file(&stage.incoming)?;
+            if file_sha(&exe)? != old_sha || file_sha(&stage.incoming)? != new_sha || port_from_config(&dir) != port {
+                return Err("Core deployment or staged package changed; force replacement not attempted".into());
+            }
+            force_stop(running, port)
+        }
+    };
+    if let Err(error) = stopped {
+        // Ambiguous termination is never permission to replace. Restart only
+        // the verified old image if the exact child exits, or keep watching
+        // that handle for recovery without waiting indefinitely.
         let reason = error.message;
-        let exited = if error.maybe_committed {
+        let exited = if error.maybe_committed && mode == CoreInstallMode::Drain {
             wait_exit(running, EXIT_WINDOW).is_ok()
         } else { running.try_wait().ok().flatten().is_some() };
         if exited {
@@ -645,6 +674,7 @@ try {
         let config = format!("server:\n  host: 127.0.0.1\n  port: {port}\n");
         fs::write(root.root.join("config.yaml"), &config).unwrap();
         fs::write(root.root.join("runtime.db"), b"fixture-db").unwrap();
+        fs::write(root.root.join("keys.yaml"), b"synthetic-keys").unwrap();
         let source = root.root.join("owned_fixture.rs");
         fs::write(&source, include_str!("../../../tests/fixtures/owned_core_fixture.rs.txt")).unwrap();
 
@@ -707,14 +737,19 @@ try {
         let target = root.root.join(EXE_NAME);
         let newer = files.root.join("newer.exe");
         let bad = files.root.join("broken-start.exe");
+        let forced = files.root.join("forced-replacement.exe");
         compile(&source, &target, "1.0.0-test.1", false);
         compile(&source, &newer, "1.0.0-test.2", false);
         compile(&source, &bad, "1.0.0-test.3", true);
+        compile(&source, &forced, "1.0.0-test.4", false);
         let old_sha = file_sha(&target).unwrap();
         let new_sha = file_sha(&newer).unwrap();
         let (zip, candidate) = package(&files.root, &newer, "v1.0.0-test.2");
         let (bad_zip, bad_candidate) = package(&files.root, &bad, "v1.0.0-test.3");
+        let (forced_zip, forced_candidate) = package(&files.root, &forced, "v1.0.0-test.4");
         let mut app = Running(Svc::new(&root.root));
+        assert!(app.0.begin_core_install_mode(candidate.clone(), zip.clone(), "1.0.0-test.1".into(),
+            CoreInstallMode::Force).is_err()); // No owned handle: never acquire a process by name or PID.
         drop(held);
         app.0.begin(SvcAction::Start).unwrap();
         poll(&mut app.0).unwrap();
@@ -723,7 +758,7 @@ try {
         let mut corrupt = candidate.clone();
         corrupt.sha256 = "0".repeat(64);
         corrupt.asset.digest = Some(format!("sha256:{}", corrupt.sha256));
-        app.0.begin_core_install(corrupt, zip.clone(), "1.0.0-test.1".into()).unwrap();
+        app.0.begin_core_install_mode(corrupt, zip.clone(), "1.0.0-test.1".into(), CoreInstallMode::Force).unwrap();
         assert!(poll(&mut app.0).unwrap_err().contains("SHA-256 mismatch"));
         assert_eq!(app.0.child.as_ref().unwrap().id(), original_pid);
         assert_eq!(file_sha(&target).unwrap(), old_sha);
@@ -740,11 +775,25 @@ try {
         assert!(poll(&mut app.0).unwrap().contains("v1.0.0-test.2"));
         assert_eq!(file_sha(&target).unwrap(), new_sha);
 
-        app.0.begin_core_install(bad_candidate, bad_zip, "1.0.0-test.2".into()).unwrap();
-        assert!(poll(&mut app.0).unwrap_err().contains("previous Core restored and healthy"));
+        // The marker makes a drain path abort on a missing commit reply. Force must
+        // not use that pipe command, and must still roll back a failed new process.
+        fs::write(&marker, b"fixture only").unwrap();
+        let drain_installed_pid = app.0.child.as_ref().unwrap().id();
+        app.0.begin_core_install_mode(bad_candidate, bad_zip, "1.0.0-test.2".into(), CoreInstallMode::Force).unwrap();
+        let err = poll(&mut app.0).unwrap_err();
+        assert!(err.contains("Updated Core exited") && err.contains("previous Core restored and healthy"), "{err}");
+        assert_ne!(app.0.child.as_ref().unwrap().id(), drain_installed_pid);
         assert_eq!(file_sha(&target).unwrap(), new_sha);
+
+        let restored_pid = app.0.child.as_ref().unwrap().id();
+        app.0.begin_core_install_mode(forced_candidate, forced_zip, "1.0.0-test.2".into(), CoreInstallMode::Force)
+            .unwrap();
+        assert!(poll(&mut app.0).unwrap().contains("v1.0.0-test.4"));
+        assert_ne!(app.0.child.as_ref().unwrap().id(), restored_pid);
+        assert_eq!(file_sha(&target).unwrap(), file_sha(&forced).unwrap());
         assert_eq!(fs::read_to_string(root.root.join("config.yaml")).unwrap(), config);
         assert_eq!(fs::read(root.root.join("runtime.db")).unwrap(), b"fixture-db");
+        assert_eq!(fs::read(root.root.join("keys.yaml")).unwrap(), b"synthetic-keys");
     }
 
     #[test]

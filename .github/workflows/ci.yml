@@ -36,7 +36,15 @@ jobs:
             $smokeOnlyChild = $stageParent -ceq $paired -and $stageChanges.Count -eq 1 -and $stageChanges[0] -ceq '.github/workflows/ci.yml'
           }
           $forceCandidateParent = 'e0d05f34df9098a2c239f4a010987a5696f31afb'
-          if ($actualParent -ceq $forceCandidateParent -and $env:EXPECTED_PR -ceq '36') {
+          $firstForceCandidate = 'fd88d6b6ebef5bb2c9fcbd34d79b353656f4b1fa'
+          $forceTestRepair = $false
+          if ($actualParent -ceq $firstForceCandidate) {
+            $forceStageParent = (git rev-parse "$actualParent^").Trim()
+            $forceFixDelta = @(git diff --name-only $actualParent $head)
+            $expectedFixPaths = @('.github/workflows/ci.yml', 'src/kernel/service/owned_core.rs')
+            $forceTestRepair = $forceStageParent -ceq $forceCandidateParent -and $forceFixDelta.Count -eq $expectedFixPaths.Count -and !(Compare-Object $forceFixDelta $expectedFixPaths -CaseSensitive)
+          }
+          if (($actualParent -ceq $forceCandidateParent -or $forceTestRepair) -and $env:EXPECTED_PR -ceq '36') {
             $changed = @(git diff --name-only $forceCandidateParent $head)
             $expectedPaths = @('.github/workflows/ci.yml', 'src/kernel/service.rs', 'src/kernel/service/owned_core.rs', 'src/ui/updater_page.rs')
             if ($changed.Count -ne $expectedPaths.Count -or (Compare-Object $changed $expectedPaths -CaseSensitive)) {

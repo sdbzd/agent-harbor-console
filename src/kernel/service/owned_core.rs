@@ -769,7 +769,7 @@ try {
         assert!(poll(&mut app.0).unwrap_err().contains("previous Core restored and healthy"));
         assert_ne!(app.0.child.as_ref().unwrap().id(), original_pid);
         assert_eq!(file_sha(&target).unwrap(), old_sha);
-        fs::remove_file(marker).unwrap();
+        fs::remove_file(&marker).unwrap();
 
         app.0.begin_core_install(candidate, zip, "1.0.0-test.1".into()).unwrap();
         assert!(poll(&mut app.0).unwrap().contains("v1.0.0-test.2"));

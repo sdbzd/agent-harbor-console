@@ -396,8 +396,9 @@ impl UpdateUi {
                     if *component == Component::Core {
                         ui.label(if current.is_some() {
                             "检测到同通道较新版本"
-                        } else if channel == Channel::Stable && updater::core_test_to_stable_eligible(&candidate, core_version) {
-                            "检测到可手动从测试版升级的正式版"
+                        } else if updater::core_cross_channel_eligible(&candidate, core_version, channel) {
+                            if channel == Channel::Stable { "检测到可手动从测试版升级的正式版" }
+                            else { "检测到可手动从正式版升级的较新测试版" }
                         } else {
                             "可下载；当前版本未确认或与所选通道不同，不能比较新旧"
                         });
@@ -497,23 +498,26 @@ impl UpdateUi {
                         }
                     }
                 } else {
-                    let eligible = updater::core_install_eligible(candidate, core_version);
+                    let eligible = channel.accepts(&candidate.release) && updater::core_install_eligible(candidate, core_version);
                     let can_install = eligible && svc.as_ref().is_some_and(|s| s.can_install_core());
-                    let promote = channel == Channel::Stable &&
-                        updater::core_test_to_stable_eligible(candidate, core_version);
-                    if promote {
+                    let cross_channel = updater::core_cross_channel_eligible(candidate, core_version, channel);
+                    if cross_channel {
                         // A separate action, never a remembered checkbox or automatic intent.
                         self.confirm_install = false;
+                        let destination = channel_name(channel);
+                        if channel == Channel::Test {
+                            ui.label("测试版可能不稳定。此次手动切换不会新增自动升级授权。");
+                        }
                         if let Some(s) = svc.as_ref().filter(|s| s.local) {
                             ui.small(format!("目标：{}，127.0.0.1:{}；{} → {}", s.dir.display(),
                                 s.port, core_version.unwrap_or("未确认"), candidate.release.tag_name));
                         }
                         if svc.as_ref().is_some_and(|s| s.can_install_core()) {
-                            ui.small("正式版升级将等待现有请求结束。安装器不覆盖配置和数据库；新版本可能迁移数据，启动失败时仅恢复已校验的旧程序，不回滚数据。");
-                            if ui.add_enabled(!busy, egui::Button::new("升级到正式版（等待请求结束）")).clicked() {
+                            ui.small("跨通道升级将等待现有请求结束。安装器不覆盖配置和数据库；新版本可能迁移数据，启动失败时仅恢复已校验的旧程序，不回滚数据。");
+                            if ui.add_enabled(!busy, egui::Button::new(format!("升级到{destination}（等待请求结束）"))).clicked() {
                                 if let (Some(s), Some(current)) = (svc.as_deref_mut(), core_version) {
-                                    self.message = Some(match s.begin_core_stable_promotion(candidate.clone(), path.clone(), current.to_owned()) {
-                                        Ok(()) => "已开始升级正式版，结果见服务状态。".into(),
+                                    self.message = Some(match s.begin_core_cross_channel(candidate.clone(), path.clone(), current.to_owned(), channel) {
+                                        Ok(()) => format!("已开始升级{destination}，结果见服务状态。"),
                                         Err(e) => e,
                                     });
                                 }
@@ -522,12 +526,12 @@ impl UpdateUi {
                             ui.label("当前本机 Core 不受此 Console 私有控制。此操作会中断请求，不会自动触发。");
                             ui.small("点击即授权强杀所选 EXE 与独占端口对应的进程；以所选目录重启。若原进程使用其他目录，请勿点击。");
                             ui.small("安装器不覆盖配置和数据库；新版本可能迁移数据，启动失败时仅恢复已校验的旧程序，不回滚数据。");
-                            if ui.add_enabled(!busy, egui::Button::new("强杀并升级到正式版（中断请求）"))
+                            if ui.add_enabled(!busy, egui::Button::new(format!("强杀并升级到{destination}（中断请求）")))
                                 .on_hover_text("只有已确认进程、配置和两个安装文件才会替换；启动失败时仅恢复已校验的旧程序，不回滚数据。").clicked()
                             {
                                 if let (Some(s), Some(current)) = (svc.as_deref_mut(), core_version) {
-                                    self.message = Some(match s.begin_detached_core_stable_promotion(candidate.clone(), path.clone(), current.to_owned()) {
-                                        Ok(()) => "已开始校验并处理正式版强杀升级，结果见服务状态。".into(),
+                                    self.message = Some(match s.begin_detached_core_cross_channel(candidate.clone(), path.clone(), current.to_owned(), channel) {
+                                        Ok(()) => format!("已开始校验并处理{destination}强杀升级，结果见服务状态。"),
                                         Err(e) => e,
                                     });
                                 }
@@ -581,7 +585,7 @@ impl UpdateUi {
                             }
                         } else {
                             ui.label(if !eligible {
-                                "仅下载：须确认当前运行版本，且更新包必须是同通道较新版本。"
+                                "仅下载：须确认当前运行版本，且须满足所选通道的较新版本规则。"
                             } else if cfg!(windows) && svc.as_ref().is_some_and(|s| healthy_detached_core(s)) {
                                 "仅下载：运行中的本机 Core 不受当前 Console 私有控制。"
                             } else {
@@ -756,6 +760,57 @@ mod tests {
                 egui::CentralPanel::default().show_inside(root, |root| update.show(root, version, Some(&mut svc)));
             });
             assert!(!frame.shapes.iter().any(|x| has_text(&x.shape, "强杀并升级到正式版（中断请求）")));
+            assert!(!svc.busy() && !svc.has_child());
+        }
+        // Newer Test migration must also be explicit, visible only for the
+        // selected Test channel and never schedule an automatic cross-channel.
+        svc.local = true;
+        let tag = "v0.3.3-test.1";
+        let name = format!("agent-harbor-{tag}-windows-x64-portable.zip");
+        let asset = Asset {
+            name: name.clone(), size: 1,
+            browser_download_url: format!("https://github.com/sdbzd/agent-harbor/releases/download/{tag}/{name}"),
+            digest: Some(format!("sha256:{}", "a".repeat(64))),
+        };
+        let release = Release {
+            tag_name: tag.into(), published_at: Some("2026-12-23T00:00:00Z".into()),
+            target_commitish: "fixture".into(), prerelease: true, draft: false,
+            assets: vec![asset.clone()], body: None,
+        };
+        update.prefs.channel = Some(Channel::Test);
+        update.prefs.auto_core_test = None;
+        update.results = vec![(Component::Core, Ok(vec![release.clone()]))];
+        update.staged = Some(root.join(name));
+        update.staged_candidate = Some(Candidate { component: Component::Core, release, asset, sha256: "a".repeat(64) });
+        let stable_current = Some("0.3.2");
+        update.tick_core_auto(&ctx, stable_current, &mut svc);
+        for width in [1600.0, 900.0] {
+            let frame = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1100.0))),
+                ..Default::default()
+            }, |root| {
+                egui::CentralPanel::default().show_inside(root, |root| update.show(root, stable_current, Some(&mut svc)));
+            });
+            let visible = |text: &str| frame.shapes.iter().any(|x| has_text(&x.shape, text));
+            assert!(visible("强杀并升级到测试版（中断请求）"));
+            assert!(visible("测试版可能不稳定"));
+            assert!(!visible("强杀并替换（中断请求）") && !visible("升级到测试版（等待请求结束）"));
+        }
+        assert!(update.auto.is_none() && update.prefs.auto_core_test.is_none());
+        for (local, version, selected) in [
+            (false, stable_current, Channel::Test),
+            (true, Some("0.3.3"), Channel::Test),
+            (true, stable_current, Channel::Stable),
+        ] {
+            svc.local = local;
+            update.prefs.channel = Some(selected);
+            let frame = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1100.0))),
+                ..Default::default()
+            }, |root| {
+                egui::CentralPanel::default().show_inside(root, |root| update.show(root, version, Some(&mut svc)));
+            });
+            assert!(!frame.shapes.iter().any(|x| has_text(&x.shape, "强杀并升级到测试版（中断请求）")));
             assert!(!svc.busy() && !svc.has_child());
         }
         assert!(!root.exists());

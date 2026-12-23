@@ -24,7 +24,7 @@ pub enum SvcAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoreInstallMode {
     Drain,
-    /// Explicit Test operations only (including separate detached Test → Stable promotion).
+    /// Explicit Test operations and separately authorized detached cross-channel replacement.
     /// Never used by the automatic updater.
     Force,
 }
@@ -33,17 +33,17 @@ pub enum CoreInstallMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CoreInstallIntent {
     SameChannel,
-    ManualTestToStable,
+    ManualCrossChannel(crate::kernel::updater::Channel),
 }
 
 #[cfg(windows)]
 impl CoreInstallIntent {
     fn permits(self, candidate: &crate::kernel::updater::Candidate, current: &str, mode: CoreInstallMode) -> bool {
-        use crate::kernel::updater::{core_install_eligible, core_test_to_stable_eligible, Channel};
+        use crate::kernel::updater::{core_install_eligible, core_cross_channel_eligible, Channel};
         match self {
             Self::SameChannel => core_install_eligible(candidate, Some(current)) &&
                 (mode != CoreInstallMode::Force || Channel::Test.accepts(&candidate.release)),
-            Self::ManualTestToStable => core_test_to_stable_eligible(candidate, Some(current)),
+            Self::ManualCrossChannel(selected) => core_cross_channel_eligible(candidate, Some(current), selected),
         }
     }
 }
@@ -290,17 +290,19 @@ impl Svc {
         self.begin_owned_core_install(candidate, archive, current, mode, CoreInstallIntent::SameChannel)
     }
 
-    /// Dedicated explicit manual Test → Stable promotion. Owned child drains.
+    /// Dedicated explicit manual Test ↔ Stable replacement. Owned child drains.
     #[cfg(windows)]
-    pub fn begin_core_stable_promotion(
+    pub fn begin_core_cross_channel(
         &mut self, candidate: crate::kernel::updater::Candidate, archive: PathBuf, current: String,
+        selected: crate::kernel::updater::Channel,
     ) -> Result<(), String> {
         self.begin_owned_core_install(candidate, archive, current, CoreInstallMode::Drain,
-            CoreInstallIntent::ManualTestToStable)
+            CoreInstallIntent::ManualCrossChannel(selected))
     }
     #[cfg(not(windows))]
-    pub fn begin_core_stable_promotion(
+    pub fn begin_core_cross_channel(
         &mut self, _: crate::kernel::updater::Candidate, _: PathBuf, _: String,
+        _: crate::kernel::updater::Channel,
     ) -> Result<(), String> { Err("Windows only".into()) }
 
     #[cfg(windows)]
@@ -308,8 +310,8 @@ impl Svc {
         &mut self, candidate: crate::kernel::updater::Candidate, archive: PathBuf, current: String,
         mode: CoreInstallMode, intent: CoreInstallIntent,
     ) -> Result<(), String> {
-        if intent == CoreInstallIntent::ManualTestToStable && mode != CoreInstallMode::Drain {
-            return Err("本 Console 持有的内核须等待请求结束后升级正式版。".into());
+        if matches!(intent, CoreInstallIntent::ManualCrossChannel(_)) && mode != CoreInstallMode::Drain {
+            return Err("本 Console 持有的内核须等待请求结束后跨通道升级。".into());
         }
         if !self.can_install_core() || !intent.permits(&candidate, &current, mode) {
             return Err("本机内核未受 Console 私有控制，或候选包不满足已授权的版本升级规则。".into());
@@ -349,18 +351,20 @@ impl Svc {
         self.begin_detached_core_install_intent(candidate, archive, current, CoreInstallIntent::SameChannel)
     }
 
-    /// Dedicated explicit Test → Stable promotion after prior Console ownership
+    /// Dedicated explicit Test ↔ Stable replacement after prior Console ownership
     /// was lost. The operator click authorizes interruption of only the exact
     /// matching local process. Never called by automatic work.
     #[cfg(windows)]
-    pub fn begin_detached_core_stable_promotion(
+    pub fn begin_detached_core_cross_channel(
         &mut self, candidate: crate::kernel::updater::Candidate, archive: PathBuf, current: String,
+        selected: crate::kernel::updater::Channel,
     ) -> Result<(), String> {
-        self.begin_detached_core_install_intent(candidate, archive, current, CoreInstallIntent::ManualTestToStable)
+        self.begin_detached_core_install_intent(candidate, archive, current, CoreInstallIntent::ManualCrossChannel(selected))
     }
     #[cfg(not(windows))]
-    pub fn begin_detached_core_stable_promotion(
+    pub fn begin_detached_core_cross_channel(
         &mut self, _: crate::kernel::updater::Candidate, _: PathBuf, _: String,
+        _: crate::kernel::updater::Channel,
     ) -> Result<(), String> { Err("Windows only".into()) }
 
     #[cfg(windows)]

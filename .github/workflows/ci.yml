@@ -14,7 +14,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' && github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' && '3' || '1' }}
+          fetch-depth: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' && '4' || '1' }}
       - name: Bind a validated integration tree to its staged Test release identity
         if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' }}
         shell: pwsh
@@ -36,13 +36,14 @@ jobs:
             $smokeOnlyChild = $stageParent -ceq $paired -and $stageChanges.Count -eq 1 -and $stageChanges[0] -ceq '.github/workflows/ci.yml'
           }
           $test3CandidateParent = '67340d4a6103e10be0c0991f26f64ed91c2c38b4'
-          if ($actualParent -ceq 'd62c6b23c975b3ca1df233a08d7638b74580f895' -and $env:EXPECTED_PR -ceq '36') {
+          if ($actualParent -ceq 'ac7ba3529c5ab0b984389d55bdd9df4339480024' -and $env:EXPECTED_PR -ceq '36') {
             $expectedBlobs = @{
               'src/kernel/service.rs' = 'bfe92c7ec65820216c83a69eaedf376caeb24856'
-              'src/kernel/service/owned_core.rs' = '7bdbf6c97da51fce45823dddd682ee250ce9ec6c'
+              'src/kernel/service/owned_core.rs' = '306fbf4c8e9a12ef0ff812032ec6fd969136f477'
               'src/ui/updater_page.rs' = '6491d60fc38fa2e89e19292cc5401d600bde451b'
             }
-            if ((git rev-parse "$actualParent^").Trim() -cne '9da075c9bfe6ab05453c140f554dbe6ae5d866cb') { throw 'Unexpected Test.4 previous candidate parent' }
+            if ((git rev-parse "$actualParent^").Trim() -cne 'd62c6b23c975b3ca1df233a08d7638b74580f895' -or
+                (git rev-parse "$actualParent^^").Trim() -cne '9da075c9bfe6ab05453c140f554dbe6ae5d866cb') { throw 'Unexpected Test.4 prior candidate ancestry' }
             $changed = @(git diff --name-only $actualParent $head)
             $expectedPaths = @('.github/workflows/ci.yml', 'src/kernel/service/owned_core.rs')
             if ($changed.Count -ne $expectedPaths.Count -or (Compare-Object $changed $expectedPaths -CaseSensitive)) { throw 'Unexpected Test.4 fixture correction paths' }
@@ -60,7 +61,8 @@ jobs:
             }
             "HARBOR_BUILD_TAG=v0.1.2-test.4" | Add-Content -LiteralPath $env:GITHUB_ENV
             "HARBOR_PACKAGE_SOURCE=$head" | Add-Content -LiteralPath $env:GITHUB_ENV
-            'Full Windows checks/tests and exact Test.4 build; no release publication.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+            "HARBOR_DETACHED_DIAGNOSTIC_ONLY=1" | Add-Content -LiteralPath $env:GITHUB_ENV
+            'Diagnostic-only Windows synthetic detached Force test; no release executable build, artifact or publication.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
           } elseif ($actualParent -ceq $test3CandidateParent -and $env:EXPECTED_PR -ceq '36') {
             $changed = @(git diff --name-only $test3CandidateParent $head)
             if ($changed.Count -ne 1 -or $changed[0] -cne '.github/workflows/ci.yml') {
@@ -105,18 +107,22 @@ jobs:
             "HARBOR_PACKAGE_SOURCE=$head" | Add-Content -LiteralPath $env:GITHUB_ENV
           }
       - run: rustup update stable
-      - if: env.HARBOR_PAIRED_CONSOLE_FAST_STAGE != '1'
+      - name: Diagnose exact isolated Windows detached Force test
+        if: env.HARBOR_DETACHED_DIAGNOSTIC_ONLY == '1'
+        run: cargo +stable test --locked --bin fag-console kernel::service::owned_core::tests::detached_manual_force_keeps_ownership_separate_and_checks_before_stop -- --exact --nocapture --test-threads=1
+      - if: env.HARBOR_PAIRED_CONSOLE_FAST_STAGE != '1' && env.HARBOR_DETACHED_DIAGNOSTIC_ONLY != '1'
         run: cargo +stable check --locked --all-targets
-      - if: env.HARBOR_PAIRED_CONSOLE_FAST_STAGE != '1'
+      - if: env.HARBOR_PAIRED_CONSOLE_FAST_STAGE != '1' && env.HARBOR_DETACHED_DIAGNOSTIC_ONLY != '1'
         run: cargo +stable test --locked --all-targets
       - name: Build Windows portable executable
+        if: env.HARBOR_DETACHED_DIAGNOSTIC_ONLY != '1'
         shell: pwsh
         run: |
           if ($env:HARBOR_PACKAGE_SOURCE) { $env:GITHUB_SHA = $env:HARBOR_PACKAGE_SOURCE }
           cargo +stable build --locked --release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke exact Windows Console release executable without opening a GUI
-        if: ${{ env.HARBOR_PAIRED_CONSOLE_FAST_STAGE == '1' || env.HARBOR_BUILD_TAG == 'v0.1.2-test.3' || env.HARBOR_BUILD_TAG == 'v0.1.2-test.4' }}
+        if: ${{ env.HARBOR_DETACHED_DIAGNOSTIC_ONLY != '1' && (env.HARBOR_PAIRED_CONSOLE_FAST_STAGE == '1' || env.HARBOR_BUILD_TAG == 'v0.1.2-test.3' || env.HARBOR_BUILD_TAG == 'v0.1.2-test.4') }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -143,6 +149,7 @@ jobs:
             $child.Dispose()
           }
       - name: Stage portable package
+        if: env.HARBOR_DETACHED_DIAGNOSTIC_ONLY != '1'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -170,6 +177,7 @@ jobs:
             $env:HARBOR_BUILD_TAG | Set-Content -Encoding ascii dist/TAG.txt
           }
       - uses: actions/upload-artifact@v4
+        if: env.HARBOR_DETACHED_DIAGNOSTIC_ONLY != '1'
         with:
           name: ${{ env.HARBOR_PACKAGE_SOURCE && format('harbor-console-{0}-windows-x64-staging', env.HARBOR_BUILD_TAG) || 'agent-harbor-console-windows-x64' }}
           path: dist/

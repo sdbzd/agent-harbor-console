@@ -1797,12 +1797,20 @@ finally { $zip.Dispose() }
             }
             panic!("detached synthetic Gateway did not return to observed ready state");
         }
-        fn poll(svc: &mut Svc, expect_owned: bool) -> Result<String, String> {
+        fn poll(svc: &mut Svc, expect_owned: bool, case: &str) -> Result<String, String> {
+            // The just-started operation clears msg, then scan consumes its
+            // worker channel. Keep the full fixture-only receipt in CI logs.
+            assert_eq!(svc.operation, Some(SvcAction::InstallCore), "{case}: missing operation");
+            assert!(svc.op_rx.is_some() && svc.msg.is_none(), "{case}: stale operation receipt");
+            eprintln!("{case}: submitted (port={}, pending_tcp_probe={})", svc.port, svc.probe_rx.is_some());
             let until = Instant::now() + Duration::from_secs(140);
             while Instant::now() < until {
                 svc.scan(false);
                 if !svc.busy() {
+                    assert!(svc.op_rx.is_none(), "{case}: worker not consumed");
                     let result = svc.msg.take().expect("completed detached operation receipt");
+                    eprintln!("{case}: worker result={result:?}; running={}, api_ok={}, pending_tcp_probe={}",
+                        svc.running, svc.api_ok, svc.probe_rx.is_some());
                     if expect_owned {
                         let ready = Instant::now() + Duration::from_secs(12);
                         while Instant::now() < ready {
@@ -1854,7 +1862,8 @@ finally { $zip.Dispose() }
         corrupt.asset.digest = Some(format!("sha256:{}", corrupt.sha256));
         wait_detached_ready(&mut app.0, old_pid, &corrupt, "1.0.0-test.1");
         app.0.begin_detached_core_install(corrupt, zip.clone(), "1.0.0-test.1".into()).unwrap();
-        assert!(poll(&mut app.0, false).unwrap_err().contains("SHA-256 mismatch"));
+        let err = poll(&mut app.0, false, "archive hash refusal").unwrap_err();
+        assert!(err.contains("SHA-256 mismatch"), "archive hash refusal: {err:?}");
         assert!(prior.0.try_wait().unwrap().is_none());
         listener_owned(old_pid, port).unwrap();
         assert_eq!(file_sha(&target).unwrap(), old_sha);
@@ -1862,7 +1871,8 @@ finally { $zip.Dispose() }
         fs::write(root.root.join("config.yaml"), config.replace("127.0.0.1", "0.0.0.0")).unwrap();
         wait_detached_ready(&mut app.0, old_pid, &candidate, "1.0.0-test.1");
         app.0.begin_detached_core_install(candidate.clone(), zip.clone(), "1.0.0-test.1".into()).unwrap();
-        assert!(poll(&mut app.0, false).unwrap_err().contains("explicit 127.0.0.1"));
+        let err = poll(&mut app.0, false, "non-loopback config refusal").unwrap_err();
+        assert!(err.contains("explicit 127.0.0.1"), "non-loopback config refusal: {err:?}");
         assert!(prior.0.try_wait().unwrap().is_none());
         listener_owned(old_pid, port).unwrap();
         assert_eq!(file_sha(&target).unwrap(), old_sha);
@@ -1873,7 +1883,8 @@ finally { $zip.Dispose() }
         let writer = OpenOptions::new().write(true).share_mode(7).open(root.root.join("config.yaml")).unwrap();
         wait_detached_ready(&mut app.0, old_pid, &candidate, "1.0.0-test.1");
         app.0.begin_detached_core_install(candidate.clone(), zip.clone(), "1.0.0-test.1".into()).unwrap();
-        assert!(poll(&mut app.0, false).unwrap_err().contains("Cannot safely pin"));
+        let err = poll(&mut app.0, false, "concurrent config writer refusal").unwrap_err();
+        assert!(err.contains("Cannot safely pin"), "concurrent config writer refusal: {err:?}");
         assert!(prior.0.try_wait().unwrap().is_none());
         drop(writer);
 
@@ -1882,7 +1893,8 @@ finally { $zip.Dispose() }
         wait_detached_ready(&mut app.0, old_pid, &candidate, "1.0.0-test.1");
         job.inject(detached_test_jobs::Injection::Refuse);
         app.0.begin_detached_core_install(candidate.clone(), zip.clone(), "1.0.0-test.1".into()).unwrap();
-        assert!(poll(&mut app.0, false).unwrap_err().contains("TerminateProcess refused"));
+        let err = poll(&mut app.0, false, "bound termination refusal").unwrap_err();
+        assert!(err.contains("TerminateProcess refused"), "bound termination refusal: {err:?}");
         assert!(prior.0.try_wait().unwrap().is_none());
         listener_owned(old_pid, port).unwrap();
         assert_eq!(file_sha(&target).unwrap(), old_sha);
@@ -1891,7 +1903,8 @@ finally { $zip.Dispose() }
         // and retains a verified backup; no preparatory restart or second kill.
         wait_detached_ready(&mut app.0, old_pid, &candidate, "1.0.0-test.1");
         app.0.begin_detached_core_install(candidate, zip, "1.0.0-test.1".into()).unwrap();
-        assert!(poll(&mut app.0, true).unwrap().contains("v1.0.0-test.2"));
+        let result = poll(&mut app.0, true, "manual verified replacement").unwrap();
+        assert!(result.contains("v1.0.0-test.2"), "manual verified replacement: {result:?}");
         assert!(prior.0.try_wait().unwrap().is_some());
         let installed = app.0.child.as_ref().unwrap().id();
         assert_ne!(old_pid, installed);
@@ -1910,7 +1923,7 @@ finally { $zip.Dispose() }
         wait_detached_ready(&mut app.0, installed, &bad_candidate, "1.0.0-test.2");
         assert!(app.0.can_offer_detached_force() && app.0.owned_core_target().is_none());
         app.0.begin_detached_core_install(bad_candidate.clone(), bad_zip.clone(), "1.0.0-test.2".into()).unwrap();
-        let err = poll(&mut app.0, true).unwrap_err();
+        let err = poll(&mut app.0, true, "failed candidate startup and rollback").unwrap_err();
         assert!(err.contains("Updated Core exited") && err.contains("previous Core restored and healthy"), "{err}");
         assert!(second.0.try_wait().unwrap().is_some());
         assert_ne!(app.0.child.as_ref().unwrap().id(), installed);
@@ -1929,7 +1942,7 @@ finally { $zip.Dispose() }
         wait_detached_ready(&mut app.0, recovered_pid, &bad_candidate, "1.0.0-test.2");
         job.inject(detached_test_jobs::Injection::WaitTimeout);
         app.0.begin_detached_core_install(bad_candidate, bad_zip, "1.0.0-test.2".into()).unwrap();
-        let late = poll(&mut app.0, true).unwrap_err();
+        let late = poll(&mut app.0, true, "uncertain wait and old-only recovery").unwrap_err();
         assert!(late.contains("exit not confirmed before timeout") && late.contains("previous Core restored and healthy"), "{late}");
         assert!(third.0.try_wait().unwrap().is_some());
         assert_ne!(app.0.child.as_ref().unwrap().id(), recovered_pid);

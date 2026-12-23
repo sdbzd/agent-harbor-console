@@ -271,6 +271,85 @@ mod pending_model_save_tests {
     }
 }
 
+/// A Dashboard usage receipt cannot attest post-recovery freshness if its
+/// worker was already running when a valid management snapshot recovered.
+#[derive(Default)]
+struct UsageReceiptGate {
+    discard_inflight: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum UsageReceiptAction {
+    Apply,
+    Discard,
+    RefreshQueued,
+}
+
+impl UsageReceiptGate {
+    fn on_reconnect(&mut self, loading: bool) {
+        self.discard_inflight |= loading;
+    }
+
+    fn finish(&mut self, queued_refresh: bool) -> UsageReceiptAction {
+        let superseded = std::mem::take(&mut self.discard_inflight);
+        if queued_refresh {
+            UsageReceiptAction::RefreshQueued
+        } else if superseded {
+            UsageReceiptAction::Discard
+        } else {
+            UsageReceiptAction::Apply
+        }
+    }
+}
+
+#[cfg(test)]
+mod dashboard_usage_receipt_tests {
+    use super::*;
+
+    #[test]
+    fn dashboard_reconnect_discards_old_value_or_error_and_preserves_age() {
+        for receipt in [Ok(99u64), Err("pre-recovery timeout")] {
+            let mut gate = UsageReceiptGate::default();
+            let mut value = Some(1);
+            let mut loaded_at = Some(10);
+            let mut err = Some("last observed error");
+            gate.on_reconnect(true);
+            gate.on_reconnect(true);
+            let action = gate.finish(false);
+            // This is the same decision at App's receipt boundary; the old
+            // value/error would otherwise get applied to the displayed cache.
+            if action == UsageReceiptAction::Apply {
+                match receipt {
+                    Ok(v) => { value = Some(v); loaded_at = Some(100); err = None; }
+                    Err(e) => err = Some(e),
+                }
+            }
+            assert_eq!(action, UsageReceiptAction::Discard);
+            assert_eq!((value, loaded_at, err), (Some(1), Some(10), Some("last observed error")));
+            // The next post-recovery read, if the Dashboard is visible, can apply.
+            assert_eq!(gate.finish(false), UsageReceiptAction::Apply);
+        }
+    }
+
+    #[test]
+    fn dashboard_queued_range_refresh_supersedes_old_result_only_once() {
+        let mut gate = UsageReceiptGate::default();
+        gate.on_reconnect(true);
+        // A user already queued a range change or explicit refresh. Launch
+        // that one request; do not discard its successful eventual result.
+        assert_eq!(gate.finish(true), UsageReceiptAction::RefreshQueued);
+        assert_eq!(gate.finish(false), UsageReceiptAction::Apply);
+        // Existing non-recovery coalescing remains the same.
+        assert_eq!(gate.finish(true), UsageReceiptAction::RefreshQueued);
+        gate.on_reconnect(false);
+        assert_eq!(gate.finish(false), UsageReceiptAction::Apply);
+        // Address change resets the gate and disconnects the old receiver.
+        gate.on_reconnect(true);
+        gate = UsageReceiptGate::default();
+        assert_eq!(gate.finish(false), UsageReceiptAction::Apply);
+    }
+}
+
 struct App {
     #[cfg(windows)]
     update_paint: Option<update_paint::PaintReceipt>,
@@ -324,6 +403,7 @@ struct App {
     usage_loaded_at: Option<Instant>,
     usage_loading: bool,
     usage_pending: bool,
+    usage_receipt_gate: UsageReceiptGate,
     usage_history: gateway::UsageHistory,
     fetch_attempts: HashMap<&'static str, Instant>,
     /// RTK 压缩累计统计（GET /admin/keys → rtk_totals）。harbor 0.3.0 起
@@ -526,6 +606,7 @@ impl App {
             usage_loaded_at: None,
             usage_loading: false,
             usage_pending: false,
+            usage_receipt_gate: UsageReceiptGate::default(),
             usage_history: gateway::UsageHistory::new(repaint.clone()),
             fetch_attempts: HashMap::new(),
             rtk: Fetcher::with_repaint(repaint.clone()),
@@ -828,6 +909,7 @@ impl App {
     /// values, pending mutations, or the user's paused log/trace selections.
     fn refresh_after_reconnect(&mut self) {
         self.fetch_attempts.clear();
+        self.usage_receipt_gate.on_reconnect(self.usage_loading);
         self.usage_history.retry_now();
         self.models_refreshed_at = None;
         self.fb.last_attempt = None;
@@ -921,6 +1003,7 @@ impl App {
         self.usage_loaded_at = None;
         self.usage_loading = false;
         self.usage_pending = false;
+        self.usage_receipt_gate = UsageReceiptGate::default();
         self.usage_history.clear();
         self.fetch_attempts.clear();
         self.logs.reset();
@@ -1261,9 +1344,18 @@ impl eframe::App for App {
         }
         while let Ok(r) = self.usage_rx.try_recv() {
             self.usage_loading = false;
-            if self.usage_pending {
-                self.spawn_usage();
-                continue;
+            match self.usage_receipt_gate.finish(self.usage_pending) {
+                UsageReceiptAction::RefreshQueued => {
+                    self.spawn_usage();
+                    continue;
+                }
+                UsageReceiptAction::Discard => {
+                    // Recovery already made the read due. Leave the last
+                    // confirmed data/error/age unchanged; visible Dashboard
+                    // polling will start the next read, not a hidden page.
+                    continue;
+                }
+                UsageReceiptAction::Apply => {}
             }
             match r {
                 Ok(v) => {

@@ -193,6 +193,9 @@ pub struct Fetcher<T> {
     pending: Option<(String, fn(&str) -> Result<T, String>)>,
     repaint: Option<Repaint>,
     last_finished: Option<Instant>,
+    /// A request already running when management connectivity recovered is
+    /// not evidence of a post-recovery reading.
+    discard_inflight_on_retry: bool,
     pub value: Option<T>,
     pub loading: bool,
     pub err: Option<String>,
@@ -202,8 +205,8 @@ pub struct Fetcher<T> {
 impl<T> Default for Fetcher<T> {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { tx, rx, pending: None, repaint: None, last_finished: None, value: None,
-            loading: false, err: None, loaded_at: None }
+        Self { tx, rx, pending: None, repaint: None, last_finished: None, discard_inflight_on_retry: false,
+            value: None, loading: false, err: None, loaded_at: None }
     }
 }
 
@@ -262,12 +265,22 @@ impl<T: Send + 'static> Fetcher<T> {
     pub fn poll(&mut self) -> bool {
         let Ok(result) = self.rx.try_recv() else { return false; };
         self.loading = false;
-        self.last_finished = Some(Instant::now());
+        let superseded = std::mem::take(&mut self.discard_inflight_on_retry);
         if let Some((base, f)) = self.pending.take() {
             // A newer explicit request supersedes the older result.
+            // It starts after recovery if a retry was also requested.
+            self.last_finished = Some(Instant::now());
             self.load(&base, f);
             return true;
         }
+        if superseded {
+            // Preserve the last successful data, age and error as-is.  Do
+            // not attest freshness or restart backoff from a pre-recovery
+            // response. The next visible ensure will start one fresh read.
+            self.last_finished = None;
+            return true;
+        }
+        self.last_finished = Some(Instant::now());
         match result {
             Ok(v) => {
                 self.value = Some(v);
@@ -281,7 +294,11 @@ impl<T: Send + 'static> Fetcher<T> {
 
     /// Allow the next visible page to refresh immediately after reconnection,
     /// without throwing away the last good data or duplicating active workers.
-    pub fn retry_now(&mut self) { self.last_finished = None; }
+    /// A pre-recovery in-flight result must not restart the interval.
+    pub fn retry_now(&mut self) {
+        self.last_finished = None;
+        self.discard_inflight_on_retry |= self.loading;
+    }
 
     pub fn clear(&mut self) {
         // Disconnect in-flight senders rather than just resetting the visible fields.
@@ -461,6 +478,8 @@ mod tests {
     fn old_generation_cannot_overwrite_new_target() {
         let mut f = Fetcher::<u32>::default();
         let old = f.tx.clone();
+        f.loading = true;
+        f.retry_now();
         f.clear();
         assert!(old.send(Ok(99)).is_err());
         assert!(!f.poll());
@@ -479,6 +498,66 @@ mod tests {
         assert_eq!(f.loaded_at, loaded_at);
         assert_eq!(f.err.as_deref(), Some("offline"));
         assert!(!f.ensure("test", sample));
+    }
+
+    #[test]
+    fn reconnect_discards_pre_recovery_receipts_without_refreshing_their_age() {
+        for stale_result in [Ok(99), Err("pre-recovery error".to_owned())] {
+            let mut f = Fetcher::<u32>::default();
+            f.tx.send(Ok(1)).unwrap();
+            assert!(f.poll());
+            let old_age = f.loaded_at;
+            f.err = Some("last real error".into());
+            f.loading = true;
+            f.retry_now();
+            // Repeated recovery observations still discard just one result.
+            f.retry_now();
+            assert!(!f.ensure_every("isolated", sample, Duration::from_secs(300)));
+            f.tx.send(stale_result).unwrap();
+            assert!(f.poll());
+            assert_eq!(f.value, Some(1));
+            assert_eq!(f.loaded_at, old_age);
+            assert_eq!(f.err.as_deref(), Some("last real error"));
+            assert!(f.last_finished.is_none());
+            assert!(!f.loading); // hidden page does not start a worker by itself
+            assert!(f.ensure_every("isolated", sample, Duration::from_secs(300)));
+            assert!(!f.ensure_every("isolated", sample, Duration::from_secs(300)));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !f.poll() {
+                assert!(Instant::now() < deadline, "fresh isolated response not received");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(f.value, Some(7));
+            assert!(f.loaded_at >= old_age);
+            assert!(f.err.is_none());
+        }
+    }
+
+    #[test]
+    fn reconnect_with_pending_force_starts_only_the_post_recovery_read() {
+        let mut f = Fetcher::<u32>::default();
+        f.tx.send(Ok(1)).unwrap();
+        assert!(f.poll());
+        let old_age = f.loaded_at;
+        f.loading = true;
+        f.force("isolated", sample);
+        f.retry_now();
+        f.tx.send(Ok(99)).unwrap();
+        assert!(f.poll());
+        // The queued explicit read now owns the sole worker; no duplicate
+        // automatic read or discard of its eventual valid result.
+        assert!(f.pending.is_none());
+        assert_eq!(f.value, Some(1));
+        assert_eq!(f.loaded_at, old_age);
+        assert!(!f.ensure_every("isolated", sample, Duration::from_secs(300)));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !f.poll() {
+            assert!(Instant::now() < deadline, "queued isolated response not received");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(f.value, Some(7));
+        assert!(f.err.is_none());
+        assert!(!f.ensure_every("isolated", sample, Duration::from_secs(300)));
     }
 
     #[test]

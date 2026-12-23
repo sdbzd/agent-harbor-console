@@ -24,8 +24,28 @@ pub enum SvcAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoreInstallMode {
     Drain,
-    /// An explicit Test-channel operator action only. Never used by the automatic updater.
+    /// Explicit Test operations only (including separate detached Test → Stable promotion).
+    /// Never used by the automatic updater.
     Force,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoreInstallIntent {
+    SameChannel,
+    ManualTestToStable,
+}
+
+#[cfg(windows)]
+impl CoreInstallIntent {
+    fn permits(self, candidate: &crate::kernel::updater::Candidate, current: &str, mode: CoreInstallMode) -> bool {
+        use crate::kernel::updater::{core_install_eligible, core_test_to_stable_eligible, Channel};
+        match self {
+            Self::SameChannel => core_install_eligible(candidate, Some(current)) &&
+                (mode != CoreInstallMode::Force || Channel::Test.accepts(&candidate.release)),
+            Self::ManualTestToStable => core_test_to_stable_eligible(candidate, Some(current)),
+        }
+    }
 }
 
 pub fn candidates(dir: &Path) -> Vec<PathBuf> {
@@ -267,12 +287,32 @@ impl Svc {
         &mut self, candidate: crate::kernel::updater::Candidate, archive: PathBuf, current: String,
         mode: CoreInstallMode,
     ) -> Result<(), String> {
-        use crate::kernel::updater::{core_install_eligible, Channel};
-        if mode == CoreInstallMode::Force && !Channel::Test.accepts(&candidate.release) {
-            return Err("强杀替换仅用于测试通道。".into());
+        self.begin_owned_core_install(candidate, archive, current, mode, CoreInstallIntent::SameChannel)
+    }
+
+    /// Dedicated explicit manual Test → Stable promotion. Owned child drains.
+    #[cfg(windows)]
+    pub fn begin_core_stable_promotion(
+        &mut self, candidate: crate::kernel::updater::Candidate, archive: PathBuf, current: String,
+    ) -> Result<(), String> {
+        self.begin_owned_core_install(candidate, archive, current, CoreInstallMode::Drain,
+            CoreInstallIntent::ManualTestToStable)
+    }
+    #[cfg(not(windows))]
+    pub fn begin_core_stable_promotion(
+        &mut self, _: crate::kernel::updater::Candidate, _: PathBuf, _: String,
+    ) -> Result<(), String> { Err("Windows only".into()) }
+
+    #[cfg(windows)]
+    fn begin_owned_core_install(
+        &mut self, candidate: crate::kernel::updater::Candidate, archive: PathBuf, current: String,
+        mode: CoreInstallMode, intent: CoreInstallIntent,
+    ) -> Result<(), String> {
+        if intent == CoreInstallIntent::ManualTestToStable && mode != CoreInstallMode::Drain {
+            return Err("本 Console 持有的内核须等待请求结束后升级正式版。".into());
         }
-        if !self.can_install_core() || !core_install_eligible(&candidate, Some(&current)) {
-            return Err("内核需由本 Console 启动、支持排空协议，而且候选包必须是同通道较新版本。".into());
+        if !self.can_install_core() || !intent.permits(&candidate, &current, mode) {
+            return Err("本机内核未受 Console 私有控制，或候选包不满足已授权的版本升级规则。".into());
         }
         let port = self.port;
         let (tx, rx) = mpsc::channel();
@@ -281,7 +321,7 @@ impl Svc {
         std::thread::Builder::new().name("harbor-owned-core-install".into()).spawn(move || {
             let Ok(mut child) = own.recv() else { return; };
             let before = child.as_ref().map(|c| c.id());
-            let result = owned_core::install(&mut child, &candidate, &archive, &current, port, mode);
+            let result = owned_core::install(&mut child, &candidate, &archive, &current, port, mode, intent);
             let launched = child.as_ref().is_some_and(|c| Some(c.id()) != before);
             let _ = tx.send(Operation { child, result, launched, #[cfg(windows)] detached_recovery: None });
         }).map_err(|e| e.to_string())?;
@@ -306,10 +346,30 @@ impl Svc {
     pub fn begin_detached_core_install(
         &mut self, candidate: crate::kernel::updater::Candidate, archive: PathBuf, current: String,
     ) -> Result<(), String> {
-        use crate::kernel::updater::{core_install_eligible, Channel};
-        if !self.can_offer_detached_force() || !Channel::Test.accepts(&candidate.release) ||
-            !core_install_eligible(&candidate, Some(&current))
-        { return Err("当前本机 Core 或已校验的较新 Test 包不满足手动强杀条件。".into()); }
+        self.begin_detached_core_install_intent(candidate, archive, current, CoreInstallIntent::SameChannel)
+    }
+
+    /// Dedicated explicit Test → Stable promotion after prior Console ownership
+    /// was lost. The operator click authorizes interruption of only the exact
+    /// matching local process. Never called by automatic work.
+    #[cfg(windows)]
+    pub fn begin_detached_core_stable_promotion(
+        &mut self, candidate: crate::kernel::updater::Candidate, archive: PathBuf, current: String,
+    ) -> Result<(), String> {
+        self.begin_detached_core_install_intent(candidate, archive, current, CoreInstallIntent::ManualTestToStable)
+    }
+    #[cfg(not(windows))]
+    pub fn begin_detached_core_stable_promotion(
+        &mut self, _: crate::kernel::updater::Candidate, _: PathBuf, _: String,
+    ) -> Result<(), String> { Err("Windows only".into()) }
+
+    #[cfg(windows)]
+    fn begin_detached_core_install_intent(
+        &mut self, candidate: crate::kernel::updater::Candidate, archive: PathBuf, current: String,
+        intent: CoreInstallIntent,
+    ) -> Result<(), String> {
+        if !self.can_offer_detached_force() || !intent.permits(&candidate, &current, CoreInstallMode::Force)
+        { return Err("当前本机 Core 或已校验较新版本不满足明确手动强杀条件。".into()); }
         let exe = self.exe.clone().ok_or("No selected Core executable")?;
         let dir = self.dir.clone();
         let port = self.port;
@@ -318,7 +378,7 @@ impl Svc {
             let mut child = None;
             let mut detached_recovery = None;
             let result = owned_core::install_detached(&mut child, &mut detached_recovery,
-                &exe, &dir, &candidate, &archive, &current, port);
+                &exe, &dir, &candidate, &archive, &current, port, intent);
             let launched = child.is_some();
             let _ = tx.send(Operation { child, result, launched, detached_recovery });
         }).map_err(|e| e.to_string())?;

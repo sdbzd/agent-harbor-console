@@ -30,33 +30,33 @@ jobs:
               $head -cnotmatch '^[0-9a-f]{40}$' -or $head -cne $env:EXPECTED_HEAD -or
               $env:EXPECTED_PR -cne '36' -or $env:EXPECTED_BASE_REF -cne 'stage/daily-usage-console-test-011-1' -or
               $env:EXPECTED_BASE_SHA -cne '0e2d681c3e6776332e45ff17ffed5d4c646c2383') {
-            throw 'Unexpected Test.8 repository or exact PR identity'
+            throw 'Unexpected Test.9 repository or exact PR identity'
           }
-          $actualParent = 'c5f1359ac9a7a183f53ea6decb94c9353bc780ab'
+          $actualParent = 'e10ba89bd1b26492577b5f23b4f0e87d6004554f'
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
           if ($parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $actualParent -or
-              (git rev-parse "$actualParent^{tree}").Trim() -cne 'aed89ec6fd1fddf0a3ed8368f342996475ccc251') {
-            throw 'Unexpected Test.8 parent or published Test.7 tree'
+              (git rev-parse "$actualParent^{tree}").Trim() -cne 'beaaef0b61dcd2a0b80fe15b854b4facec4da990') {
+            throw 'Unexpected Test.9 parent or published Test.8 tree'
           }
           $previousMerge = @((git rev-list --parents -n 1 $actualParent).Trim() -split '\s+')
           if ($previousMerge.Count -ne 3 -or $previousMerge[0] -cne $actualParent -or
-              $previousMerge[1] -cne '9e7e725db88d2ec63f4ade9d9f53f9d633cbb6ec' -or
-              $previousMerge[2] -cne 'bf68785c560940769acef6ee10d1f460fff7a20c') {
-            throw 'Unexpected tested Test.7 source ancestry'
+              $previousMerge[1] -cne 'c5f1359ac9a7a183f53ea6decb94c9353bc780ab' -or
+              $previousMerge[2] -cne '02ab56c942c8739308089b9dacdc725b9dda46b2') {
+            throw 'Unexpected tested Test.8 source ancestry'
           }
           $expectedBlobs = @{
-            'src/kernel/gateway/fetcher.rs' = 'fab87a8ceab90175aeb9f2ee944984d5c7a7bcbf'
-            'src/main.rs' = '6dcdc57bdcc7039b1e19dbd410e6a3c2cc794d15'
+            'src/ui/trace_page.rs' = 'b35668194062d6c743b6a5514898dd6ae30bcf3d'
+            'src/main.rs' = '8302632d4594aa6cbf201aab763e3a52a3868153'
           }
           $changed = @(git diff --name-only --no-renames $actualParent $head)
           $expectedPaths = @('.github/workflows/ci.yml') + @($expectedBlobs.Keys)
           if ($changed.Count -ne $expectedPaths.Count -or (Compare-Object $changed $expectedPaths -CaseSensitive)) {
-            throw 'Unexpected Test.8 candidate paths'
+            throw 'Unexpected Test.9 candidate paths'
           }
           foreach ($item in $expectedBlobs.GetEnumerator()) {
             $entry = (git ls-tree HEAD -- $item.Key).Trim()
             if ($entry -cne "100644 blob $($item.Value)`t$($item.Key)") {
-              throw "Unexpected independently reviewed Test.8 source: $($item.Key)"
+              throw "Unexpected independently reviewed Test.9 source: $($item.Key)"
             }
           }
           if ((git ls-tree HEAD -- '.github/workflows/ci.yml').Trim() -cnotmatch '^100644 blob [0-9a-f]{40}\t\.github/workflows/ci\.yml$' -or
@@ -65,11 +65,11 @@ jobs:
               (git rev-parse 'HEAD:build.rs').Trim() -cne 'e490745c5231b0b1c4fe29ade9b78c40e78bf013' -or
               (git rev-parse 'HEAD:src/build_identity.rs').Trim() -cne 'f2301ee1a08b1c5ae26405ac65707a36cf5a9089' -or
               (git rev-parse 'HEAD:tests/fixtures/owned_core_fixture.rs.txt').Trim() -cne '3d2ec421cf1a9cda894f32c18ade04f9beede645') {
-            throw 'Test.8 changed audited package, dependency lock, identity or HTTP fixture'
+            throw 'Test.9 changed audited package, dependency lock, identity or HTTP fixture'
           }
-          "HARBOR_BUILD_TAG=v0.1.2-test.8" | Add-Content -LiteralPath $env:GITHUB_ENV
+          "HARBOR_BUILD_TAG=v0.1.2-test.9" | Add-Content -LiteralPath $env:GITHUB_ENV
           "HARBOR_PACKAGE_SOURCE=$head" | Add-Content -LiteralPath $env:GITHUB_ENV
-          'Full Windows locked checks/tests and exact unpublished Test.8 build; discard pre-reconnect data receipts in Fetcher and Dashboard while retaining last confirmed data age; no hidden refresh or duplicate dispatch.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          'Full Windows locked checks/tests and exact unpublished Test.9 build; clear unrelated pinned trace evidence on a new aggregate scope and discard pre-recovery trace receipts while preserving last confirmed data age; no hidden refresh or duplicate dispatch.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
       - run: rustup update stable
       - run: cargo +stable check --locked --all-targets
       - run: cargo +stable test --locked --all-targets
@@ -80,7 +80,7 @@ jobs:
           cargo +stable build --locked --release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke exact Windows Console release executable without opening a GUI
-        if: ${{ env.HARBOR_BUILD_TAG == 'v0.1.2-test.8' }}
+        if: ${{ env.HARBOR_BUILD_TAG == 'v0.1.2-test.9' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -119,7 +119,7 @@ jobs:
             ForEach-Object { "$($_.Hash.ToLowerInvariant())  fag-console.exe" } |
             Set-Content -Encoding ascii dist/SHA256SUMS.txt
           if ($env:HARBOR_PACKAGE_SOURCE) {
-            if ($env:HARBOR_BUILD_TAG -cne 'v0.1.2-test.8') { throw 'Unexpected Test channel version' }
+            if ($env:HARBOR_BUILD_TAG -cne 'v0.1.2-test.9') { throw 'Unexpected Test channel version' }
             $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath 'dist/fag-console.exe').Path)
             if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4d -or $bytes[1] -ne 0x5a) { throw 'Console is not a PE executable' }
             $pe = [BitConverter]::ToInt32($bytes, 60)

@@ -350,6 +350,147 @@ mod dashboard_usage_receipt_tests {
     }
 }
 
+/// The recent trace worker is serialized by begin(): each successful begin
+/// produces exactly one spawn_read receipt (including spawn/panic errors).
+/// An address change replaces the receiver and resets this gate; within one
+/// receiver, a superseded flag therefore identifies exactly the sole pending
+/// worker. Like the Dashboard gate, repeated recovery is idempotent.
+#[derive(Default)]
+struct TraceReceiptGate {
+    discard_inflight: bool,
+}
+
+type TraceReadResult = Result<(Vec<trace_page::RequestTrace>, usize), String>;
+
+impl TraceReceiptGate {
+    fn begin(&mut self, trace: &mut trace_page::TraceState) -> bool {
+        if trace.loading { return false; }
+        trace.loading = true;
+        trace.last_poll = Some(Instant::now());
+        true
+    }
+
+    fn on_reconnect(&mut self, trace: &mut trace_page::TraceState) {
+        self.discard_inflight |= trace.loading;
+        // Retry via the existing visible/unpaused polling path once the old
+        // worker drains. Do not spawn a concurrent or hidden-page read.
+        trace.last_poll = None;
+    }
+
+    fn finish(&mut self, trace: &mut trace_page::TraceState, result: TraceReadResult) {
+        if !trace.loading { return; }
+        trace.loading = false;
+        if std::mem::take(&mut self.discard_inflight) {
+            // A read started before recovery cannot attest current freshness,
+            // whether its old receipt contains data or an error.
+            return;
+        }
+        match result {
+            Ok((traces, total)) => trace.apply_traces(traces, total),
+            Err(e) => trace.err = Some(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod trace_reconnect_receipt_tests {
+    use super::*;
+
+    fn sample(id: &str) -> TraceReadResult {
+        Ok((vec![trace_page::RequestTrace {
+            request_id: id.into(),
+            ..Default::default()
+        }], 1))
+    }
+
+    #[test]
+    fn trace_reconnect_discards_old_value_or_error_at_actual_receipt_boundary() {
+        for stale in [sample("pre-recovery"), Err("pre-recovery timeout".into())] {
+            let mut trace = trace_page::TraceState::default();
+            let mut gate = TraceReceiptGate::default();
+            assert!(gate.begin(&mut trace));
+            gate.finish(&mut trace, sample("last-good"));
+            assert!(gate.begin(&mut trace));
+            gate.finish(&mut trace, Err("last observed error".into()));
+            let age = trace.last_success;
+            let prior_selected = trace.expanded.clone();
+
+            assert!(gate.begin(&mut trace));
+            gate.on_reconnect(&mut trace);
+            gate.on_reconnect(&mut trace); // Multiple recoveries, same worker.
+            assert!(trace.loading);
+            assert!(trace.last_poll.is_none());
+            assert!(!gate.begin(&mut trace)); // No duplicate/manual in-flight read.
+            gate.finish(&mut trace, stale);
+            assert!(!trace.loading);
+            assert!(trace.last_poll.is_none()); // Existing scheduler is now due.
+            assert_eq!(trace.last_success, age);
+            assert_eq!(trace.err.as_deref(), Some("last observed error"));
+            assert_eq!(trace.total, 1);
+            assert_eq!(trace.traces[0].request_id, "last-good");
+            assert_eq!(trace.expanded, prior_selected);
+
+            assert!(gate.begin(&mut trace)); // Existing post-recovery read.
+            assert!(trace.last_poll.is_some());
+            gate.finish(&mut trace, sample("fresh"));
+            assert!(trace.err.is_none());
+            assert_eq!(trace.traces[0].request_id, "fresh");
+            assert_eq!(trace.expanded, prior_selected); // Existing pin unchanged.
+        }
+    }
+
+    #[test]
+    fn trace_reconnect_never_starts_hidden_or_paused_work_and_target_reset_isolated() {
+        let mut trace = trace_page::TraceState::default();
+        let mut gate = TraceReceiptGate::default();
+        trace.paused = true;
+        trace.tab = 2;
+        gate.on_reconnect(&mut trace);
+        assert!(trace.paused);
+        assert_eq!(trace.tab, 2);
+        assert!(!trace.loading);
+        assert!(!gate.discard_inflight);
+        assert!(trace.last_poll.is_none());
+
+        // Recovery with no worker must not poison the next user-directed
+        // poll on an allowed tab while paused.
+        trace.tab = 1;
+        assert!(gate.begin(&mut trace));
+        gate.finish(&mut trace, sample("paused-manual"));
+        assert_eq!(trace.traces[0].request_id, "paused-manual");
+        let age = trace.last_success;
+        assert!(age.is_some());
+
+        // A pending manual read also drains without scheduling work itself.
+        assert!(gate.begin(&mut trace));
+        gate.on_reconnect(&mut trace);
+        gate.finish(&mut trace, sample("old"));
+        assert!(trace.paused);
+        assert_eq!(trace.tab, 1);
+        assert!(!trace.loading);
+        assert_eq!(trace.traces[0].request_id, "paused-manual");
+        assert_eq!(trace.last_success, age);
+        assert!(!gate.discard_inflight);
+
+        // invalidate() replaces the channel, state and gate together.
+        let (old_tx, old_rx) = std::sync::mpsc::channel::<TraceReadResult>();
+        assert!(gate.begin(&mut trace));
+        gate.on_reconnect(&mut trace);
+        drop(old_rx);
+        trace = trace_page::TraceState::default();
+        gate = TraceReceiptGate::default();
+        let (new_tx, new_rx) = std::sync::mpsc::channel::<TraceReadResult>();
+        assert!(old_tx.send(sample("old-target")).is_err());
+        assert!(new_rx.try_recv().is_err());
+        assert!(gate.begin(&mut trace));
+        new_tx.send(sample("new-target")).unwrap_or_else(|_| panic!("new target receiver dropped"));
+        gate.finish(&mut trace, new_rx.try_recv().unwrap_or_else(|_| panic!("missing new target receipt")));
+        assert_eq!(trace.traces[0].request_id, "new-target");
+        assert!(!trace.loading);
+        assert!(!trace.paused);
+    }
+}
+
 struct App {
     #[cfg(windows)]
     update_paint: Option<update_paint::PaintReceipt>,
@@ -415,8 +556,9 @@ struct App {
     heat_range: gateway::HeatRange,
     // ── 日志页（增量游标，GET /admin/logs）──
     logs_tx: Sender<Result<gateway::LogsView, String>>,
-    trace_rx: Receiver<Result<(Vec<trace_page::RequestTrace>, usize), String>>,
-    trace_tx: Sender<Result<(Vec<trace_page::RequestTrace>, usize), String>>,
+    trace_rx: Receiver<TraceReadResult>,
+    trace_tx: Sender<TraceReadResult>,
+    trace_receipt_gate: TraceReceiptGate,
     logs_rx: Receiver<Result<gateway::LogsView, String>>,
     logs: logs_page::LogsState,
     trace: trace_page::TraceState,
@@ -615,6 +757,7 @@ impl App {
             logs_tx,
             trace_rx,
             trace_tx,
+            trace_receipt_gate: TraceReceiptGate::default(),
             logs_rx,
             logs: logs_page::LogsState::default(),
             trace: trace_page::TraceState::default(),
@@ -842,11 +985,9 @@ impl App {
     }
 
     fn spawn_traces(&mut self) {
-        if self.trace.loading {
+        if !self.trace_receipt_gate.begin(&mut self.trace) {
             return;
         }
-        self.trace.loading = true;
-        self.trace.last_poll = Some(std::time::Instant::now());
         let tx = self.trace_tx.clone();
         let base = self.base_url.clone();
         self.spawn_read(tx, move || gateway::fetch_traces(&base, trace_page::TRACE_LIMIT));
@@ -914,7 +1055,7 @@ impl App {
         self.models_refreshed_at = None;
         self.fb.last_attempt = None;
         self.logs.last_attempt = None;
-        self.trace.last_poll = None;
+        self.trace_receipt_gate.on_reconnect(&mut self.trace);
         self.en.retry_now();
         self.tasks.retry_now();
         self.rtk.retry_now();
@@ -964,6 +1105,7 @@ impl App {
         self.last_ok_at = None;
         self.rtk.clear();
         self.trace = trace_page::TraceState::default();
+        self.trace_receipt_gate = TraceReceiptGate::default();
         self.live_flow = ui::live_flow_page::LiveUi::default();
         self.fb = strategy_page::FallbacksState::default();
         self.en.clear();
@@ -1387,13 +1529,7 @@ impl eframe::App for App {
             }
         }
         while let Ok(r) = self.trace_rx.try_recv() {
-            self.trace.loading = false;
-            match r {
-                Ok((traces, total)) => {
-                    self.trace.apply_traces(traces, total);
-                }
-                Err(e) => self.trace.err = Some(e),
-            }
+            self.trace_receipt_gate.finish(&mut self.trace, r);
         }
 
         // ── Fetcher 数据落地 ──

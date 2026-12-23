@@ -2,7 +2,7 @@
 //! 数据源：/admin/metadata/usage/*、/admin/metadata/tasks、/admin/metadata、/admin/status
 
 use crate::kernel::i18n;
-use crate::gateway::{AnalyticsView, ModelUsageDay, Snapshot, TaskView, UsageView};
+use crate::gateway::{AnalyticsView, ModelUsageDay, Snapshot, TaskView};
 use crate::theme::*;
 use crate::widgets::{ago, data_table, fmt_latency, fmt_num, fmt_uptime, short};
 use super::trace_page::observation_skin::{
@@ -25,11 +25,8 @@ pub fn show(
     snap: &Snapshot,
     analytics: Option<&AnalyticsView>,
     tasks: Option<&Vec<TaskView>>,
-    usage: Option<&UsageView>,
     history: &crate::gateway::UsageHistory,
     loading: bool,
-    usage_err: Option<&str>,
-    usage_loaded_at: Option<std::time::Instant>,
     aui: &mut AnalyticsUi,
 ) -> bool {
     let mut refresh = false;
@@ -59,10 +56,10 @@ pub fn show(
             aui.tab = segmented(ui, &[i18n::t("用量"), i18n::t("任务分布"), i18n::t("模型失败"), i18n::t("元数据统计")], aui.tab);
             ui.add_space(10.0);
             if aui.tab == 0 {
-                if let Some(t) = usage_loaded_at {
+                if let Some(t) = history.analytics_lifetime.loaded_at {
                     muted(ui, &i18n::tf("上次成功读取：{} 秒前", &[&t.elapsed().as_secs()]));
                 }
-                if let Some(e) = usage_err {
+                if let Some(e) = history.analytics_lifetime.err.as_deref() {
                     ui.colored_label(skin::color(ui, AMBER), i18n::tf("用量读取失败：{}", &[&e]));
                 }
             }
@@ -72,7 +69,7 @@ pub fn show(
                     egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
                 )
                 .show(ui, |ui| match aui.tab {
-                    0 => tab_usage(ui, usage, history, aui),
+                    0 => tab_usage(ui, history, aui),
                     1 => tab_tasks(ui, tasks, aui),
                     2 => tab_models(ui, analytics),
                     _ => tab_meta(ui, snap, analytics),
@@ -85,7 +82,6 @@ pub fn show(
 
 fn tab_usage(
     ui: &mut Ui,
-    usage: Option<&UsageView>,
     history: &crate::gateway::UsageHistory,
     aui: &mut AnalyticsUi,
 ) {
@@ -96,16 +92,15 @@ fn tab_usage(
     // 重启归零）配「累计 token」（`model_usage` 的**全生命周期**，365 天），
     // 于是「累计请求 29 次」和「累计 token 349,000」并排出现 —— 用户一眼就该看出不可能。
     // 现在四张全部取 `model_usage` 全生命周期（`life`），口径一致。
-    // The exact calendar-day endpoint does not contain lifetime counters.
-    let usage = usage.filter(|view| view.range != crate::gateway::DashboardRange::Day);
-    let life = usage.map(|u| &u.life);
+    // Analytics lifetime is independent of the Dashboard's selected range.
+    let life = history.analytics_lifetime.value.as_ref();
     let total = life.map(|l| l.requests).unwrap_or(0);
     let total_display = life.map(|l| fmt_num(l.requests)).unwrap_or_else(|| "—".to_string());
     let errors_display = life.map(|l| fmt_num(l.errors)).unwrap_or_else(|| "—".to_string());
     let errors = life.map(|l| l.errors).unwrap_or(0);
     let rate = life.map(|l| l.success_rate()).unwrap_or(0.0);
-    let life_tokens = usage
-        .map(|u| fmt_num(u.life.tokens()))
+    let life_tokens = life
+        .map(|u| fmt_num(u.tokens()))
         .unwrap_or_else(|| "—".to_string());
     stat_grid(ui, &[
         (i18n::t("累计请求"), total_display, i18n::t("次").into(), TEXT),
@@ -710,6 +705,10 @@ mod daily_model_render_tests {
     }
 
     fn render(data: ModelUsageWeek, state: &mut AnalyticsUi) -> Vec<String> {
+        render_lifetime(data, state, None)
+    }
+
+    fn render_lifetime(data: ModelUsageWeek, state: &mut AnalyticsUi, lifetime: Option<crate::gateway::LifeView>) -> Vec<String> {
         fn text_from_shape(shape: &egui::Shape, out: &mut Vec<String>) {
             match shape {
                 egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
@@ -720,16 +719,35 @@ mod daily_model_render_tests {
         let mut history = crate::gateway::UsageHistory::new(crate::kernel::repaint::repaint_fn(|| {}));
         history.model_week = Fetcher::default();
         history.model_week.value = Some(data);
+        history.analytics_lifetime.value = lifetime;
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1150.0, 800.0))),
             ..Default::default()
         };
         let frame = egui::Context::default().run_ui(input, |ui| {
-            show(ui, &Snapshot::default(), None, None, None, &history, false, None, None, state);
+            show(ui, &Snapshot::default(), None, None, &history, false, state);
         });
         let mut words = Vec::new();
         for shape in &frame.shapes { text_from_shape(&shape.shape, &mut words); }
         words
+    }
+
+    #[test]
+    fn analytics_lifetime_renders_known_values_and_not_unknown_as_zero() {
+        let mut state = AnalyticsUi::default();
+        let unknown = render(ModelUsageWeek::default(), &mut state);
+        assert!(unknown.iter().any(|word| word == i18n::t("累计请求")), "{unknown:?}");
+        assert!(unknown.iter().any(|word| word == "—"), "{unknown:?}");
+        let known = render_lifetime(ModelUsageWeek::default(), &mut state, Some(crate::gateway::LifeView {
+            requests: 100, success: 94, errors: 6, prompt_tokens: 1200, completion_tokens: 300,
+            ..Default::default()
+        }));
+        for expected in ["100", "94.0%", "6", "1,500"] {
+            assert!(known.iter().any(|word| word == expected), "{expected}: {known:?}");
+        }
+        let zero = render_lifetime(ModelUsageWeek::default(), &mut state, Some(crate::gateway::LifeView::default()));
+        assert!(zero.iter().filter(|word| word.as_str() == "0").count() >= 3, "{zero:?}");
+        assert!(zero.iter().any(|word| word == "—"), "{zero:?}"); // no requests means no success rate
     }
 
     #[test]

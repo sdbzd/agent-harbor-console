@@ -88,6 +88,12 @@ impl TraceState {
         self.key = scope.key;
         self.failed_attempts_only = scope.failed_only;
         self.tab = 0;
+        // A topology aggregate identifies a scope, not an exact request.
+        // Do not carry unrelated pinned evidence into its filtered list or
+        // auto-select the first unfiltered row from a delayed sample.
+        self.expanded = None;
+        self.selected_cache = None;
+        self.initialized = true;
     }
 
     fn remember_selection(&mut self) {
@@ -751,6 +757,61 @@ mod trace_tests {
         assert!(!matches(&tr, 0, Some("p2"), None, false, "429"));
         assert!(matches(&tr, 0, Some("p1"), None, true, "req-1"));
         assert!(matches(&RequestTrace::default(), 5, None, None, false, ""));
+    }
+
+    #[test]
+    fn aggregate_scope_waits_for_explicit_request_even_after_rolling_receipts() {
+        let mut st = TraceState::default();
+        let other = RequestTrace { request_id: "req-other".into(), success: true, attempts: vec![
+            AttemptNode { attempt_index: 1, provider: "other".into(), key_id: "k0".into(), success: true,
+                dispatched: Some(true), ..Default::default() },
+        ] };
+        let scoped = RequestTrace { request_id: "req-scoped".into(), attempts: vec![
+            AttemptNode { attempt_index: 1, provider: "chosen".into(), key_id: "k1".into(), success: false,
+                dispatched: Some(true), ..Default::default() },
+        ], ..Default::default() };
+        // Ordinary entry still defaults to the first observed request.
+        st.apply_traces(vec![other.clone(), scoped.clone()], 2);
+        assert_eq!(st.expanded.as_deref(), Some("req-other"));
+        assert_eq!(st.selected_cache.as_ref().unwrap().request_id, "req-other");
+
+        st.tab = 1;
+        st.apply_scope(TrafficScope { provider: "chosen".into(), key: Some("k1".into()), failed_only: true });
+        assert_eq!(st.tab, 0);
+        assert_eq!(st.provider.as_deref(), Some("chosen"));
+        assert_eq!(st.key.as_deref(), Some("k1"));
+        assert!(st.failed_attempts_only);
+        assert!(st.expanded.is_none());
+        assert!(st.selected_cache.is_none());
+        assert!(st.selected_detail(st.expanded.as_deref()).is_none());
+        assert!(!matches(&other, st.filter, st.provider.as_deref(), st.key.as_deref(), st.failed_attempts_only, ""));
+        assert!(matches(&scoped, st.filter, st.provider.as_deref(), st.key.as_deref(), st.failed_attempts_only, ""));
+
+        // An older rolling receipt may exclude the scoped row entirely.
+        st.apply_traces(vec![other.clone()], 1);
+        assert!(st.expanded.is_none());
+        assert!(st.selected_cache.is_none());
+        assert_eq!(st.provider.as_deref(), Some("chosen"));
+        st.apply_traces(vec![scoped.clone()], 1);
+        assert!(st.expanded.is_none()); // No implicit single-request claim.
+
+        // A real user selection remains pinned across rolling eviction and
+        // ordinary filter clearing exactly as before.
+        st.expanded = Some("req-scoped".into());
+        st.remember_selection();
+        st.apply_traces(vec![other], 1);
+        assert_eq!(st.selected_detail(st.expanded.as_deref()).unwrap().request_id, "req-scoped");
+        st.clear_filters();
+        assert_eq!(st.expanded.as_deref(), Some("req-scoped"));
+
+        // A repeated/empty aggregate jump is new list intent, not a request.
+        st.apply_scope(TrafficScope { provider: "chosen".into(), key: None, failed_only: false });
+        st.apply_traces(Vec::new(), 0);
+        assert!(st.selected_detail(st.expanded.as_deref()).is_none());
+        st.apply_traces(vec![scoped], 1);
+        assert!(st.expanded.is_none());
+        assert_eq!(st.provider.as_deref(), Some("chosen"));
+        assert!(st.key.is_none());
     }
 
     #[test]

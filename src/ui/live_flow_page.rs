@@ -266,10 +266,23 @@ impl ExactSelection {
     }
 }
 
+/// Time at which the worker finished receiving and decoding its response.
+/// The UI can remain hidden long after this receipt was queued.
+struct SnapshotReceipt {
+    completed_at: Instant,
+    result: Result<Snapshot, String>,
+}
+
+impl SnapshotReceipt {
+    fn completed(result: Result<Snapshot, String>) -> Self {
+        Self { completed_at: Instant::now(), result }
+    }
+}
+
 #[derive(Default)]
 pub struct LiveUi {
     snapshot: Option<Snapshot>,
-    worker: Option<mpsc::Receiver<Result<Snapshot, String>>>,
+    worker: Option<mpsc::Receiver<SnapshotReceipt>>,
     worker_invalidated: bool,
     // Keep the last drawing, but do not treat a pre-pause sample as current.
     awaiting_resumed_snapshot: bool,
@@ -308,8 +321,7 @@ impl LiveUi {
                     self.worker = None;
                     self.worker_invalidated = false;
                 }
-                Ok(Ok(s)) if s.available => {
-                    let now = Instant::now();
+                Ok(SnapshotReceipt { completed_at, result: Ok(s) }) if s.available => {
                     self.rates.clear();
                     let previous = (!self.awaiting_resumed_snapshot).then_some(self.snapshot.as_ref()).flatten();
                     if let (Some(old), Some(at)) = (previous, self.previous_at) {
@@ -317,7 +329,7 @@ impl LiveUi {
                             (Some(a), Some(b)) if a.instance == b.instance => {
                                 b.sample_ms.checked_sub(a.sample_ms).map(|ms| ms as f64 / 1000.0)
                             }
-                            (None, None) => Some(now.duration_since(at).as_secs_f64()),
+                            (None, None) => completed_at.checked_duration_since(at).map(|d| d.as_secs_f64()),
                             _ => None,
                         };
                         if let Some(seconds) = seconds.filter(|v| (0.5..=6.0).contains(v)) {
@@ -331,11 +343,11 @@ impl LiveUi {
                     }
                     self.interval = previous.and_then(|old| interval(old.counters.as_ref()?, s.counters.as_ref()?));
                     self.awaiting_resumed_snapshot = false;
-                    self.previous_at = Some(now);
-                    self.snapshot = Some(s); self.received = Some(now); self.error = None; self.worker = None;
+                    self.previous_at = Some(completed_at);
+                    self.snapshot = Some(s); self.received = Some(completed_at); self.error = None; self.worker = None;
                 }
-                Ok(Ok(_)) => { self.error = Some("监控快照暂不可用".into()); self.worker = None; }
-                Ok(Err(e)) => { self.error = Some(e); self.worker = None; }
+                Ok(SnapshotReceipt { result: Ok(_), .. }) => { self.error = Some("监控快照暂不可用".into()); self.worker = None; }
+                Ok(SnapshotReceipt { result: Err(e), .. }) => { self.error = Some(e); self.worker = None; }
                 Err(mpsc::TryRecvError::Disconnected) => { self.worker = None; self.error = Some("监控任务结束".into()); }
                 _ => {}
             }
@@ -347,7 +359,8 @@ impl LiveUi {
             let base = base.to_owned();
             let ctx = ctx.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(crate::gateway::fetch_live_flow(&base));
+                let result = crate::gateway::fetch_live_flow(&base);
+                let _ = tx.send(SnapshotReceipt::completed(result));
                 ctx.request_repaint();
             });
         }
@@ -1300,7 +1313,7 @@ mod tests {
         let pos = first.shapes.iter().find_map(|s| find_pause(&s.shape)).expect("drawn pause checkbox");
         paint(&ctx, &mut ui, pointer(pos, true));
         assert!(!ui.paused);
-        tx.send(Ok(snap(9))).unwrap();
+        tx.send(SnapshotReceipt::completed(Ok(snap(9)))).unwrap();
         let frozen = paint(&ctx, &mut ui, pointer(pos, false));
         assert!(ui.paused, "release must activate the actual Pause checkbox");
         let mut strings = Vec::new();
@@ -1321,7 +1334,7 @@ mod tests {
         assert_eq!(ui.received, Some(received));
         let (tx, rx) = mpsc::channel();
         ui.worker = Some(rx);
-        tx.send(Err("mock fetch error".into())).unwrap();
+        tx.send(SnapshotReceipt::completed(Err("mock fetch error".into()))).unwrap();
         let failed = paint(&ctx, &mut ui, vec![]);
         strings.clear();
         for clipped in &failed.shapes { texts(&clipped.shape, &mut strings); }
@@ -1330,13 +1343,99 @@ mod tests {
         assert_eq!(ui.snapshot.as_ref().unwrap().dropped, 7);
         let (tx, rx) = mpsc::channel();
         ui.worker = Some(rx);
-        tx.send(Ok(snap(11))).unwrap();
+        tx.send(SnapshotReceipt::completed(Ok(snap(11)))).unwrap();
         let resumed = paint(&ctx, &mut ui, vec![]);
         strings.clear();
         for clipped in &resumed.shapes { texts(&clipped.shape, &mut strings); }
         assert!(!strings.iter().any(|x| x == frozen_label), "{strings:?}");
         assert!(!ui.awaiting_resumed_snapshot);
         assert_eq!(ui.snapshot.as_ref().unwrap().dropped, 11, "new work after resume should publish");
+    }
+
+    #[test]
+    fn queued_live_snapshot_uses_worker_completion_age_and_preserves_exact_gate() {
+        const ID: &str = "flow-01234567-89ab-cdef-0123-456789abcdef";
+        const BASE: &str = "http://127.0.0.1:1";
+        const STALE: &str = "实时数据暂不可用 · 显示最后快照";
+        const EXACT: &str = "查看精确请求轨迹";
+        fn snapshot(bytes: u64, dropped: u64) -> Snapshot {
+            Snapshot { available: true, counters: None, dropped,
+                requests: vec![request_with(serde_json::json!({
+                    "id": ID, "status": "responding", "upstream_bytes": bytes,
+                    "last_response_ms": 0, "last_upstream_ms": 0,
+                    "attempts": [{"provider":"p","model":"m","status":"upstream_ready","index":1}],
+                }))] }
+        }
+        fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(inner) => inner.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        fn paint(ctx: &egui::Context, view: &mut LiveUi) -> Vec<String> {
+            // Isolate the actual poll/paint path; never dispatch HTTP here.
+            view.started = Some(Instant::now());
+            let out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1024.0, 1000.0))),
+                ..Default::default()
+            }, |ui| { egui::CentralPanel::default().show_inside(ui, |ui| view.show(ui, BASE)); });
+            let mut strings = Vec::new();
+            for clipped in &out.shapes { texts(&clipped.shape, &mut strings); }
+            strings
+        }
+        fn queue(view: &mut LiveUi, completed_at: Instant, result: Result<Snapshot, String>) {
+            let (tx, rx) = mpsc::channel();
+            view.worker = Some(rx);
+            tx.send(SnapshotReceipt { completed_at, result }).unwrap_or_else(|_| panic!("snapshot receiver dropped"));
+        }
+        let ctx = egui::Context::default();
+        let now = Instant::now();
+        let first = now.checked_sub(Duration::from_secs(32)).unwrap();
+        let queued = now.checked_sub(Duration::from_secs(30)).unwrap();
+        let mut view = LiveUi {
+            base: BASE.into(), received: Some(first), previous_at: Some(first),
+            snapshot: Some(snapshot(100, 1)), selected: Some(ID.into()), motion: true,
+            ..Default::default()
+        };
+        view.exact.id = Some(ID.into());
+        view.exact.result = Some(Ok(None));
+        queue(&mut view, queued, Ok(snapshot(200, 2)));
+        let old = paint(&ctx, &mut view);
+        assert_eq!(view.received, Some(queued));
+        assert_eq!(view.previous_at, Some(queued));
+        assert_eq!(view.snapshot.as_ref().unwrap().dropped, 2);
+        // Legacy rate uses the actual two-second receipt interval, not the
+        // 32-second UI drain delay. Although measured then, it is now stale.
+        assert_eq!(view.rates.get(ID), Some(&50.0));
+        assert!(old.iter().any(|t| t == STALE), "{old:?}");
+        assert!(old.iter().any(|t| t.contains("速率已过期")), "{old:?}");
+        assert!(!old.iter().any(|t| t == EXACT), "{old:?}");
+        assert!(view.exact.id.is_none() && view.exact.result.is_none());
+        assert!(view.worker.is_none());
+
+        // A genuinely current receipt is usable; its old-to-new interval is
+        // too long, so don't invent a zero or carry over the stale rate.
+        let fresh_at = Instant::now();
+        let current = fresh_at.checked_sub(Duration::from_secs(2)).unwrap();
+        queue(&mut view, current, Ok(snapshot(300, 3)));
+        let fresh = paint(&ctx, &mut view);
+        assert_eq!(view.received, Some(current));
+        assert!(view.rates.is_empty());
+        assert!(!fresh.iter().any(|t| t == STALE));
+        assert!(fresh.iter().any(|t| t == EXACT), "{fresh:?}");
+        queue(&mut view, fresh_at, Ok(snapshot(300, 4)));
+        let _ = paint(&ctx, &mut view);
+        assert_eq!(view.rates.get(ID), Some(&0.0)); // Measured zero remains zero.
+
+        // Errors keep the last valid sample/time and never mark it fresh.
+        queue(&mut view, fresh_at, Err("queued fetch error".into()));
+        let failed = paint(&ctx, &mut view);
+        assert_eq!(view.received, Some(fresh_at));
+        assert_eq!(view.snapshot.as_ref().unwrap().dropped, 4);
+        assert_eq!(view.error.as_deref(), Some("queued fetch error"));
+        assert!(failed.iter().any(|t| t == STALE));
+        assert!(!failed.iter().any(|t| t == EXACT));
     }
 
     #[test]
@@ -1373,7 +1472,7 @@ mod tests {
         ui.poll(&ctx, base);
         assert!(ui.worker_invalidated && ui.worker.is_some());
         ui.paused = false;
-        tx.send(Ok(snap(9))).unwrap();
+        tx.send(SnapshotReceipt::completed(Ok(snap(9)))).unwrap();
         ui.poll(&ctx, base);
         assert_eq!(ui.snapshot.as_ref().unwrap().dropped, 7);
         assert_eq!(ui.received, Some(now));
@@ -1382,13 +1481,13 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         ui.worker = Some(rx);
         ui.paused = true;
-        tx.send(Err("stale error".into())).unwrap();
+        tx.send(SnapshotReceipt::completed(Err("stale error".into()))).unwrap();
         ui.poll(&ctx, base);
         assert!(ui.error.is_none() && ui.worker.is_none());
         let (tx, rx) = mpsc::channel();
         ui.worker = Some(rx);
         ui.paused = false;
-        tx.send(Ok(snap(11))).unwrap();
+        tx.send(SnapshotReceipt::completed(Ok(snap(11)))).unwrap();
         ui.poll(&ctx, base);
         assert_eq!(ui.snapshot.as_ref().unwrap().dropped, 11);
     }

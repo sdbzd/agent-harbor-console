@@ -604,6 +604,8 @@ mod detached_process {
             bound.verify(exe, port)?;
             Ok(bound)
         }
+        #[cfg(test)]
+        pub(super) fn test_pid(&self) -> u32 { self.identity.pid }
         pub(super) fn exited(&self) -> Result<bool, String> {
             match unsafe { WaitForSingleObject(self.raw(), 0) } {
                 WAIT_OBJECT_0 => Ok(true),
@@ -1772,6 +1774,29 @@ finally { $zip.Dispose() }
         impl Drop for Running {
             fn drop(&mut self) { if let Some(c) = self.0.child.as_mut() { let _ = stop_failed_candidate(c); } }
         }
+        // Operation completion resets the production's asynchronous port/API
+        // observations. Wait for both to be observed again before the next
+        // manual action, never manually assigning ready flags.
+        fn wait_detached_ready(svc: &mut Svc, expected_pid: u32, candidate: &Candidate, current: &str) {
+            use crate::kernel::updater::{core_install_eligible, Channel};
+            assert!(Channel::Test.accepts(&candidate.release));
+            assert!(core_install_eligible(candidate, Some(current)));
+            let until = Instant::now() + Duration::from_secs(12);
+            while Instant::now() < until {
+                svc.scan(false);
+                let healthy = listen_ready(svc.port);
+                svc.observe_api(healthy);
+                if healthy && svc.can_offer_detached_force() {
+                    let exe = svc.exe.as_ref().unwrap().canonicalize().unwrap();
+                    let bound = detached_process::Binding::acquire(&exe, svc.port)
+                        .expect("exclusive selected synthetic listener");
+                    assert_eq!(bound.test_pid(), expected_pid);
+                    return;
+                }
+                thread::sleep(POLL);
+            }
+            panic!("detached synthetic Gateway did not return to observed ready state");
+        }
         fn poll(svc: &mut Svc, expect_owned: bool) -> Result<String, String> {
             let until = Instant::now() + Duration::from_secs(140);
             while Instant::now() < until {
@@ -1788,8 +1813,7 @@ finally { $zip.Dispose() }
                         }
                         panic!("detached installer did not obtain a new private Ready: {result:?}");
                     }
-                    if listen_ready(svc.port) { svc.running = true; svc.observe_api(true); }
-                    return result;
+                    return result; // next explicit click must await actual readiness
                 }
                 thread::sleep(POLL);
             }
@@ -1818,8 +1842,7 @@ finally { $zip.Dispose() }
         assert!(listen_ready(port));
         job.require_pinned_starts();
         let mut app = Running(Svc::new(&root.root));
-        app.0.running = true;
-        app.0.observe_api(true);
+        wait_detached_ready(&mut app.0, old_pid, &candidate, "1.0.0-test.1");
         assert!(app.0.can_offer_detached_force());
         assert!(app.0.owned_core_target().is_none() && !app.0.can_install_core());
         assert!(app.0.begin_core_install_mode(candidate.clone(), zip.clone(), "1.0.0-test.1".into(),
@@ -1829,6 +1852,7 @@ finally { $zip.Dispose() }
         let mut corrupt = candidate.clone();
         corrupt.sha256 = "0".repeat(64);
         corrupt.asset.digest = Some(format!("sha256:{}", corrupt.sha256));
+        wait_detached_ready(&mut app.0, old_pid, &corrupt, "1.0.0-test.1");
         app.0.begin_detached_core_install(corrupt, zip.clone(), "1.0.0-test.1".into()).unwrap();
         assert!(poll(&mut app.0, false).unwrap_err().contains("SHA-256 mismatch"));
         assert!(prior.0.try_wait().unwrap().is_none());
@@ -1836,6 +1860,7 @@ finally { $zip.Dispose() }
         assert_eq!(file_sha(&target).unwrap(), old_sha);
 
         fs::write(root.root.join("config.yaml"), config.replace("127.0.0.1", "0.0.0.0")).unwrap();
+        wait_detached_ready(&mut app.0, old_pid, &candidate, "1.0.0-test.1");
         app.0.begin_detached_core_install(candidate.clone(), zip.clone(), "1.0.0-test.1".into()).unwrap();
         assert!(poll(&mut app.0, false).unwrap_err().contains("explicit 127.0.0.1"));
         assert!(prior.0.try_wait().unwrap().is_none());
@@ -1846,6 +1871,7 @@ finally { $zip.Dispose() }
         // Existing writer/share conflict must refuse before terminating.
         use std::os::windows::fs::OpenOptionsExt;
         let writer = OpenOptions::new().write(true).share_mode(7).open(root.root.join("config.yaml")).unwrap();
+        wait_detached_ready(&mut app.0, old_pid, &candidate, "1.0.0-test.1");
         app.0.begin_detached_core_install(candidate.clone(), zip.clone(), "1.0.0-test.1".into()).unwrap();
         assert!(poll(&mut app.0, false).unwrap_err().contains("Cannot safely pin"));
         assert!(prior.0.try_wait().unwrap().is_none());
@@ -1853,6 +1879,7 @@ finally { $zip.Dispose() }
 
         // Inject actual TerminateProcess-refused result into the bound-handle
         // operation, exercising the real refusal branch while the old child is live.
+        wait_detached_ready(&mut app.0, old_pid, &candidate, "1.0.0-test.1");
         job.inject(detached_test_jobs::Injection::Refuse);
         app.0.begin_detached_core_install(candidate.clone(), zip.clone(), "1.0.0-test.1".into()).unwrap();
         assert!(poll(&mut app.0, false).unwrap_err().contains("TerminateProcess refused"));
@@ -1862,6 +1889,7 @@ finally { $zip.Dispose() }
 
         // One explicit manual action replaces, creates a truly owned child
         // and retains a verified backup; no preparatory restart or second kill.
+        wait_detached_ready(&mut app.0, old_pid, &candidate, "1.0.0-test.1");
         app.0.begin_detached_core_install(candidate, zip, "1.0.0-test.1".into()).unwrap();
         assert!(poll(&mut app.0, true).unwrap().contains("v1.0.0-test.2"));
         assert!(prior.0.try_wait().unwrap().is_some());
@@ -1879,8 +1907,7 @@ finally { $zip.Dispose() }
         // exact verified previous bytes and restarts as a real owned child.
         let mut second = Retained(app.0.child.take().unwrap());
         second.0.control = None;
-        app.0.running = listen_ready(port);
-        app.0.observe_api(true);
+        wait_detached_ready(&mut app.0, installed, &bad_candidate, "1.0.0-test.2");
         assert!(app.0.can_offer_detached_force() && app.0.owned_core_target().is_none());
         app.0.begin_detached_core_install(bad_candidate.clone(), bad_zip.clone(), "1.0.0-test.2".into()).unwrap();
         let err = poll(&mut app.0, true).unwrap_err();
@@ -1899,8 +1926,7 @@ finally { $zip.Dispose() }
         let mut third = Retained(app.0.child.take().unwrap());
         let recovered_pid = third.0.id();
         third.0.control = None;
-        app.0.running = listen_ready(port);
-        app.0.observe_api(true);
+        wait_detached_ready(&mut app.0, recovered_pid, &bad_candidate, "1.0.0-test.2");
         job.inject(detached_test_jobs::Injection::WaitTimeout);
         app.0.begin_detached_core_install(bad_candidate, bad_zip, "1.0.0-test.2".into()).unwrap();
         let late = poll(&mut app.0, true).unwrap_err();

@@ -36,15 +36,19 @@ jobs:
             $smokeOnlyChild = $stageParent -ceq $paired -and $stageChanges.Count -eq 1 -and $stageChanges[0] -ceq '.github/workflows/ci.yml'
           }
           $test3CandidateParent = '67340d4a6103e10be0c0991f26f64ed91c2c38b4'
-          if ($actualParent -ceq '9da075c9bfe6ab05453c140f554dbe6ae5d866cb' -and $env:EXPECTED_PR -ceq '36') {
+          if ($actualParent -ceq 'd62c6b23c975b3ca1df233a08d7638b74580f895' -and $env:EXPECTED_PR -ceq '36') {
             $expectedBlobs = @{
               'src/kernel/service.rs' = 'bfe92c7ec65820216c83a69eaedf376caeb24856'
-              'src/kernel/service/owned_core.rs' = 'a33f688d5ef8bf42a9b460fb2d3fd8d9815a7cc1'
+              'src/kernel/service/owned_core.rs' = '7bdbf6c97da51fce45823dddd682ee250ce9ec6c'
               'src/ui/updater_page.rs' = '6491d60fc38fa2e89e19292cc5401d600bde451b'
             }
+            if ((git rev-parse "$actualParent^").Trim() -cne '9da075c9bfe6ab05453c140f554dbe6ae5d866cb') { throw 'Unexpected Test.4 previous candidate parent' }
             $changed = @(git diff --name-only $actualParent $head)
-            $expectedPaths = @('.github/workflows/ci.yml') + @($expectedBlobs.Keys)
-            if ($changed.Count -ne $expectedPaths.Count -or (Compare-Object $changed $expectedPaths -CaseSensitive)) { throw 'Unexpected Test.4 candidate paths' }
+            $expectedPaths = @('.github/workflows/ci.yml', 'src/kernel/service/owned_core.rs')
+            if ($changed.Count -ne $expectedPaths.Count -or (Compare-Object $changed $expectedPaths -CaseSensitive)) { throw 'Unexpected Test.4 fixture correction paths' }
+            $fullChanged = @(git diff --name-only '9da075c9bfe6ab05453c140f554dbe6ae5d866cb' $head)
+            $fullExpected = @('.github/workflows/ci.yml') + @($expectedBlobs.Keys)
+            if ($fullChanged.Count -ne $fullExpected.Count -or (Compare-Object $fullChanged $fullExpected -CaseSensitive)) { throw 'Unexpected full Test.4 candidate paths' }
             foreach ($item in $expectedBlobs.GetEnumerator()) {
               if ((git rev-parse "HEAD:$($item.Key)").Trim() -cne $item.Value) {
                 throw 'Test.4 changed a reviewed runtime source'

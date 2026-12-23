@@ -172,6 +172,8 @@ struct Operation {
     child: Option<ManagedChild>,
     result: Result<String, String>,
     launched: bool,
+    #[cfg(windows)]
+    detached_recovery: Option<owned_core::DetachedRecovery>,
 }
 
 pub struct Svc {
@@ -190,6 +192,8 @@ pub struct Svc {
     probe_rx: Option<mpsc::Receiver<bool>>,
     op_rx: Option<mpsc::Receiver<Operation>>,
     child: Option<ManagedChild>,
+    #[cfg(windows)]
+    detached_recovery: Option<owned_core::DetachedRecovery>,
     pub operation: Option<SvcAction>,
     pub last_exit: Option<String>,
 }
@@ -202,16 +206,24 @@ impl Svc {
         Self { dir, exe, port, local: true, running: false, api_ok: false,
             checked: false, starting: None, msg: None, dir_draft: String::new(),
             scanned: None, probe_rx: None, op_rx: None, child: None,
+            #[cfg(windows)]
+            detached_recovery: None,
             operation: None, last_exit: None }
     }
 
-    pub fn busy(&self) -> bool { self.operation.is_some() }
+    pub fn busy(&self) -> bool { self.operation.is_some() || self.detached_recovery_pending() }
     pub fn has_child(&self) -> bool { self.child.is_some() }
 
-    pub fn core_install_busy(&self) -> bool { self.operation == Some(SvcAction::InstallCore) }
+    pub fn detached_recovery_pending(&self) -> bool {
+        #[cfg(windows)] { self.detached_recovery.is_some() }
+        #[cfg(not(windows))] { false }
+    }
+    pub fn core_install_busy(&self) -> bool {
+        self.operation == Some(SvcAction::InstallCore) || self.detached_recovery_pending()
+    }
     pub fn core_recovery_pending(&self) -> bool {
         #[cfg(windows)]
-        { self.child.as_ref().is_some_and(|c| c.pending_recovery.is_some()) }
+        { self.detached_recovery_pending() || self.child.as_ref().is_some_and(|c| c.pending_recovery.is_some()) }
         #[cfg(not(windows))]
         { false }
     }
@@ -219,6 +231,16 @@ impl Svc {
     pub fn can_install_core(&self) -> bool {
         #[cfg(windows)]
         { self.local && self.api_ok && !self.busy() && self.child.as_ref().is_some_and(ManagedChild::can_drain) }
+        #[cfg(not(windows))]
+        { false }
+    }
+
+    // Advisory only; the explicit detached worker independently verifies
+    // the selected local path, actual process HANDLE and exclusive listener.
+    pub fn can_offer_detached_force(&self) -> bool {
+        #[cfg(windows)]
+        { self.local && self.running && self.api_ok && self.child.is_none() &&
+            self.exe.is_some() && !self.busy() && self.starting.is_none() }
         #[cfg(not(windows))]
         { false }
     }
@@ -261,7 +283,7 @@ impl Svc {
             let before = child.as_ref().map(|c| c.id());
             let result = owned_core::install(&mut child, &candidate, &archive, &current, port, mode);
             let launched = child.as_ref().is_some_and(|c| Some(c.id()) != before);
-            let _ = tx.send(Operation { child, result, launched });
+            let _ = tx.send(Operation { child, result, launched, #[cfg(windows)] detached_recovery: None });
         }).map_err(|e| e.to_string())?;
         if let Err(e) = take.send(self.child.take()) {
             self.child = e.0;
@@ -279,7 +301,49 @@ impl Svc {
         &mut self, _: crate::kernel::updater::Candidate, _: PathBuf, _: String, _: CoreInstallMode,
     ) -> Result<(), String> { Err("Windows only".into()) }
 
+    /// One explicit Test-channel click. Never called by automatic work.
+    #[cfg(windows)]
+    pub fn begin_detached_core_install(
+        &mut self, candidate: crate::kernel::updater::Candidate, archive: PathBuf, current: String,
+    ) -> Result<(), String> {
+        use crate::kernel::updater::{core_install_eligible, Channel};
+        if !self.can_offer_detached_force() || !Channel::Test.accepts(&candidate.release) ||
+            !core_install_eligible(&candidate, Some(&current))
+        { return Err("当前本机 Core 或已校验的较新 Test 包不满足手动强杀条件。".into()); }
+        let exe = self.exe.clone().ok_or("No selected Core executable")?;
+        let dir = self.dir.clone();
+        let port = self.port;
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new().name("harbor-detached-core-install".into()).spawn(move || {
+            let mut child = None;
+            let mut detached_recovery = None;
+            let result = owned_core::install_detached(&mut child, &mut detached_recovery,
+                &exe, &dir, &candidate, &archive, &current, port);
+            let launched = child.is_some();
+            let _ = tx.send(Operation { child, result, launched, detached_recovery });
+        }).map_err(|e| e.to_string())?;
+        self.op_rx = Some(rx);
+        self.operation = Some(SvcAction::InstallCore);
+        self.msg = None;
+        self.last_exit = None;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    pub fn begin_detached_core_install(
+        &mut self, _: crate::kernel::updater::Candidate, _: PathBuf, _: String,
+    ) -> Result<(), String> { Err("Windows only".into()) }
+
+    /// Explicit cancellation of waiting, not termination, restart or replacement.
+    pub fn abandon_detached_recovery(&mut self) {
+        #[cfg(windows)]
+        if self.detached_recovery.take().is_some() {
+            self.reset_probe();
+            self.msg = Some(Err("已停止等待原 Core 退出；没有替换文件。若进程随后退出，请核实本机状态并手动启动。".into()));
+        }
+    }
+
     pub fn set_target(&mut self, base_url: &str) {
+        if self.core_install_busy() { return; }
         let local = is_local(base_url);
         let port = port_of(base_url, &self.dir);
         if self.local != local || self.port != port {
@@ -294,6 +358,7 @@ impl Svc {
     }
 
     pub fn set_dir(&mut self, dir: PathBuf) {
+        if self.core_install_busy() { return; }
         self.dir = dir;
         self.exe = discover(&self.dir);
         self.child = None;
@@ -353,7 +418,7 @@ impl Svc {
                     Ok("Selected gateway process stopped; port released".into())
                 }
             })();
-            let _ = tx.send(Operation { child, result, launched });
+            let _ = tx.send(Operation { child, result, launched, #[cfg(windows)] detached_recovery: None });
         });
         self.op_rx = Some(rx);
         self.operation = Some(action);
@@ -369,6 +434,8 @@ impl Svc {
                     self.op_rx = None;
                     self.operation = None;
                     self.child = op.child;
+                    #[cfg(windows)]
+                    { self.detached_recovery = op.detached_recovery; }
                     self.starting = op.launched.then(Instant::now);
                     self.reset_probe();
                     self.msg = Some(op.result);
@@ -380,6 +447,43 @@ impl Svc {
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
+        }
+        #[cfg(windows)]
+        if let Some(pending) = self.detached_recovery.as_ref() {
+            // A late exit can only recover the verified original image; a
+            // retained handle (never a newly opened PID) decides readiness.
+            if self.last_exit.as_deref().is_some_and(|e| e.starts_with("原版本恢复任务未启动")) {
+                return; // Do not loop on a failed worker launch; operator can abandon waiting.
+            }
+            match pending.exited() {
+                Ok(true) => {
+                    let (tx, rx) = mpsc::channel();
+                    let (take, work) = mpsc::sync_channel::<owned_core::DetachedRecovery>(1);
+                    let worker = std::thread::Builder::new().name("harbor-detached-core-recovery".into()).spawn(move || {
+                        if let Ok(pending) = work.recv() {
+                            let (child, message) = pending.recover();
+                            let launched = child.is_some();
+                            let _ = tx.send(Operation { child, launched, result: Err(message), detached_recovery: None });
+                        }
+                    });
+                    match worker {
+                        Ok(_) => {
+                            if let Err(e) = take.send(self.detached_recovery.take().unwrap()) {
+                                self.detached_recovery = Some(e.0);
+                                self.last_exit = Some("原版本恢复任务未启动；仍保留进程 HANDLE 与部署锁。".into());
+                            } else {
+                                self.op_rx = Some(rx);
+                                self.operation = Some(SvcAction::InstallCore);
+                                self.msg = Some(Err("原 Core 已退出，正在恢复已校验的原版本，不安装新包。".into()));
+                            }
+                        }
+                        Err(e) => self.last_exit = Some(format!("原版本恢复任务未启动：{e}")),
+                    }
+                }
+                Ok(false) => (),
+                Err(e) => self.last_exit = Some(format!("仍无法确认原 Core 退出：{e}")),
+            }
+            return;
         }
         if let Some(child) = self.child.as_mut() {
             #[cfg(windows)]
@@ -396,7 +500,7 @@ impl Svc {
                         std::thread::spawn(move || {
                             let (child, message) = restore.recover();
                             let launched = child.is_some();
-                            let _ = tx.send(Operation { child, launched, result: Err(message) });
+                            let _ = tx.send(Operation { child, launched, result: Err(message), detached_recovery: None });
                         });
                         return;
                     }

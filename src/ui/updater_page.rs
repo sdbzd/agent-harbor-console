@@ -53,6 +53,28 @@ fn check_failure(component: Component) -> &'static str {
         Component::Core => "未能读取 Harbor Core 的 GitHub Release。请检查到 GitHub 的网络连接后重试。",
     }
 }
+// This is presentation-only. It does not acquire ownership or alter automatic
+// scheduling, installation eligibility, preferences, or service operations.
+fn healthy_detached_core(svc: &crate::gwsrv::Svc) -> bool {
+    svc.can_offer_detached_force()
+}
+
+fn auto_core_pause_notice(
+    saved: Option<&AutoCoreTarget>,
+    owned: Option<&AutoCoreTarget>,
+    healthy_detached: bool,
+) -> Option<&'static str> {
+    let saved = saved?;
+    match owned {
+        Some(owned) if owned == saved => None,
+        Some(_) => Some("已授权 · 暂停：当前 Core 不属于已授权的部署。"),
+        None if healthy_detached => Some(
+            "已授权 · 暂停：当前 Console 未持有运行中 Core 的私有控制；不会自动停止内核。"
+        ),
+        None => Some("已授权 · 暂停：Core 未就绪或当前测试版本未确认。"),
+    }
+}
+
 const AUTO_CORE_CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 enum AutoWork {
     Check(AutoCoreTarget, mpsc::Receiver<Result<Vec<Release>, String>>),
@@ -311,7 +333,7 @@ impl UpdateUi {
             if ui.add_enabled(enabled || target.is_some(), egui::Checkbox::new(
                 &mut enabled, "自动检查并升级由本 Console 启动的 Core 测试版",
             )).changed() {
-                self.prefs.auto_core_test = if enabled { target } else { None };
+                self.prefs.auto_core_test = if enabled { target.clone() } else { None };
                 self.next_auto_check = None;
                 if !enabled { self.auto = None; }
                 self.message = Some(if enabled {
@@ -327,6 +349,13 @@ impl UpdateUi {
                         format!("本次会话已关闭，但无法保存；请处理设置文件后再重开 Console：{e}")
                     });
                 }
+            }
+            if let Some(notice) = auto_core_pause_notice(
+                self.prefs.auto_core_test.as_ref(),
+                target.as_ref(),
+                svc.as_ref().is_some_and(|s| healthy_detached_core(s)),
+            ) {
+                ui.label(notice);
             }
             ui.small("仅此部署、仅 Console 打开时约每 30 分钟检查；先校验，再等待请求结束。同一版本自动尝试一次。");
         }
@@ -344,7 +373,14 @@ impl UpdateUi {
             ui.small(format!("Console 构建提交：{sha}"));
         }
         ui.label(format!("Harbor 当前版本：{}", core_version.unwrap_or("未确认")));
-        if svc.as_ref().is_some_and(|s| s.core_install_busy()) {
+        if svc.as_ref().is_some_and(|s| s.detached_recovery_pending()) {
+            ui.label("原 Core 退出未确认；未替换文件、自动升级暂停。确认原进程退出后仅恢复已校验的原版本。");
+            ui.small("如停止等待，原进程可能稍后退出；需要手动检查服务状态。");
+            if let Some(detail) = svc.as_ref().and_then(|s| s.last_exit.as_ref()) { ui.small(detail); }
+            if ui.button("停止等待（不替换、不重启）").clicked() {
+                if let Some(s) = svc.as_deref_mut() { s.abandon_detached_recovery(); }
+            }
+        } else if svc.as_ref().is_some_and(|s| s.core_install_busy()) {
             ui.spinner();
             ui.label("正在校验更新包并处理内核替换。请勿退出 Console。");
         }
@@ -449,6 +485,9 @@ impl UpdateUi {
             if let Some(candidate) = &self.staged_candidate {
                 if candidate.component == Component::Console {
                     ui.checkbox(&mut self.confirm_install, "确认退出 Console 并安装已校验版本（保留内核运行）");
+                    if svc.as_ref().is_some_and(|s| s.has_child()) {
+                        ui.small("内核继续运行，但新 Console 不继承其私有控制；若已开启自动内核升级，将暂停。");
+                    }
                     if ui.add_enabled(!busy && self.confirm_install, egui::Button::new("安装并重启 Console")).clicked() {
                         match updater::install_console(candidate, path) {
                             Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
@@ -481,11 +520,39 @@ impl UpdateUi {
                         }
                     } else if !svc.as_ref().is_some_and(|s| s.core_install_busy()) {
                         self.confirm_install = false;
-                        ui.label(if !eligible {
-                            "仅下载：须确认当前运行版本，且更新包必须是同通道较新版本。"
+                        let detached_offer = eligible && channel == Channel::Test &&
+                            Channel::Test.accepts(&candidate.release) &&
+                            svc.as_ref().is_some_and(|s| s.can_offer_detached_force());
+                        if detached_offer {
+                            ui.label("当前本机 Core 未受此 Console 私有控制；仅支持显式 Test 强杀替换，自动升级仍暂停。");
+                            if let Some(s) = svc.as_ref() {
+                                ui.small(format!("目标：{}，127.0.0.1:{}；{} → {}", s.dir.display(),
+                                    s.port, core_version.unwrap_or("未确认"), candidate.release.tag_name));
+                            }
+                            ui.small("点击即授权停止匹配所选 EXE 与独占端口的进程，并以所选目录的配置重启；若原进程使用其他目录，请勿点击。");
+                            if ui.add_enabled(!busy, egui::Button::new("强杀并替换（中断请求）"))
+                                .on_hover_text("先锁定配置及已校验文件，再验证原进程 HANDLE；无法安全确认则拒绝，不会自动触发。")
+                                .clicked()
+                            {
+                                if let (Some(s), Some(current)) = (svc.as_deref_mut(), core_version) {
+                                    match s.begin_detached_core_install(candidate.clone(), path.clone(), current.to_owned()) {
+                                        Ok(()) => self.message = Some("已开始校验并处理显式强杀替换，结果见服务状态。".into()),
+                                        Err(e) => self.message = Some(e),
+                                    }
+                                }
+                            }
                         } else {
-                            "仅下载：外部启动或不支持排空协议的 Core 不会被 Console 停止。"
-                        });
+                            ui.label(if !eligible {
+                                "仅下载：须确认当前运行版本，且更新包必须是同通道较新版本。"
+                            } else if cfg!(windows) && svc.as_ref().is_some_and(|s| healthy_detached_core(s)) {
+                                "仅下载：运行中的本机 Core 不受当前 Console 私有控制。"
+                            } else {
+                                "仅下载：外部启动或不支持排空协议的 Core 不会被 Console 停止。"
+                            });
+                            if eligible && cfg!(windows) && svc.as_ref().is_some_and(|s| healthy_detached_core(s)) {
+                                ui.small("如确认为所选本机部署，可在「后端服务」手动重启后端（会中断请求），恢复控制后再安装。");
+                            }
+                        }
                     }
                 }
             }
@@ -516,6 +583,93 @@ mod tests {
         let mut rows = rows.into_inner().unwrap();
         rows.sort_by_key(|(component, _)| *component == Component::Core);
         rows
+    }
+
+    #[test]
+    fn saved_auto_scope_notice_distinguishes_detach_mismatch_and_unready() {
+        let saved = AutoCoreTarget { dir: PathBuf::from("fixture-a"), port: 12345 };
+        let other = AutoCoreTarget { dir: PathBuf::from("fixture-b"), port: 12346 };
+        assert_eq!(auto_core_pause_notice(None, None, true), None);
+        assert_eq!(auto_core_pause_notice(Some(&saved), Some(&saved), false), None);
+        assert!(auto_core_pause_notice(Some(&saved), Some(&other), false).unwrap().contains("不属于已授权"));
+        assert!(auto_core_pause_notice(Some(&saved), None, true).unwrap().contains("未持有"));
+        assert!(auto_core_pause_notice(Some(&saved), None, false).unwrap().contains("未就绪"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn healthy_detached_core_shows_pause_and_manual_force_without_auto_rights() {
+        // The directory is intentionally not created. No spawned process,
+        // preference write, network request or service action in this UI fixture.
+        let root = std::env::temp_dir().join(format!("harbor-ui-paused-fixture-{}", std::process::id()));
+        assert!(!root.exists());
+        let scope = AutoCoreTarget { dir: root.clone(), port: 12345 };
+        let mut svc = crate::gwsrv::Svc::new(root.clone());
+        svc.port = scope.port;
+        svc.exe = Some(root.join("free-agent-gateway.exe"));
+        svc.local = true;
+        svc.running = true;
+        svc.api_ok = true;
+        assert!(healthy_detached_core(&svc));
+        assert!(!svc.can_install_core());
+        assert!(svc.owned_core_target().is_none());
+
+        let tag = "v0.3.2-test.9";
+        let name = format!("agent-harbor-{tag}-windows-x64-portable.zip");
+        let asset = Asset {
+            name: name.clone(), size: 1,
+            browser_download_url: format!("https://github.com/sdbzd/agent-harbor/releases/download/{tag}/{name}"),
+            digest: Some(format!("sha256:{}", "a".repeat(64))),
+        };
+        let release = Release {
+            tag_name: tag.into(), published_at: None, target_commitish: "fixture".into(),
+            prerelease: true, draft: false, assets: vec![asset.clone()], body: None,
+        };
+        let candidate = Candidate { component: Component::Core, release: release.clone(), asset, sha256: "a".repeat(64) };
+        let current = Some("0.3.2-test.8");
+        assert!(updater::core_install_eligible(&candidate, current));
+        let mut update = UpdateUi {
+            prefs: Preferences { channel: Some(Channel::Test), auto_core_test: Some(scope.clone()), ..Preferences::default() },
+            checks: None, results: vec![(Component::Core, Ok(vec![release]))], history: Default::default(),
+            staging: None, staged: Some(root.join(name)), staged_candidate: Some(candidate),
+            confirm_install: false, message: None, auto: None, next_auto_check: None,
+        };
+        let ctx = egui::Context::default();
+        update.tick_core_auto(&ctx, current, &mut svc);
+        assert!(update.auto.is_none() && update.next_auto_check.is_none());
+        fn has_text(shape: &egui::Shape, text: &str) -> bool {
+            match shape {
+                egui::Shape::Text(t) => t.galley.text().contains(text),
+                egui::Shape::Vec(xs) => xs.iter().any(|x| has_text(x, text)),
+                _ => false,
+            }
+        }
+        for width in [1600.0, 900.0] {
+            let frame = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1100.0))),
+                ..Default::default()
+            }, |root| {
+                egui::CentralPanel::default().show_inside(root, |root| update.show(root, current, Some(&mut svc)));
+            });
+            let visible = |text: &str| frame.shapes.iter().any(|x| has_text(&x.shape, text));
+            assert!(visible("已授权 · 暂停"));
+            assert!(visible("仅支持显式 Test 强杀替换"));
+            assert!(visible("强杀并替换（中断请求）"));
+            assert!(!visible("安装并重启 Core"));
+        }
+        assert_eq!(update.prefs.auto_core_test.as_ref(), Some(&scope));
+        assert!(update.auto.is_none() && update.next_auto_check.is_none());
+        assert!(!svc.has_child() && !svc.busy());
+        svc.local = false;
+        let frame = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1100.0))),
+            ..Default::default()
+        }, |root| {
+            egui::CentralPanel::default().show_inside(root, |root| update.show(root, current, Some(&mut svc)));
+        });
+        assert!(!frame.shapes.iter().any(|x| has_text(&x.shape, "强杀并替换（中断请求）")));
+        assert!(!svc.can_offer_detached_force() && !svc.can_install_core());
+        assert!(!root.exists());
     }
 
     #[test]

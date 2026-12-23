@@ -1,6 +1,37 @@
 // Standalone synthetic executable built by the Windows installer acceptance test.
 // It never talks to any service except its own disposable 127.0.0.1 listener.
-use std::{io::{BufRead, Read, Write}, net::TcpListener, time::Duration};
+use std::{io::{BufRead, Read, Write}, net::{TcpListener, TcpStream}, time::{Duration, Instant}};
+
+// Only a synthetic HTTP health listener. Bound incomplete connections in
+// time and bytes, and do not let one open TCP probe block another request.
+fn serve_health(mut conn: TcpStream) {
+    let until = Instant::now() + Duration::from_secs(3);
+    let mut request = [0u8; 4096];
+    let mut used = 0;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() || used == request.len() { return; }
+        if conn.set_read_timeout(Some(left)).is_err() { return; }
+        match conn.read(&mut request[used..]) {
+            Ok(0) => return, // empty TCP reachability probe
+            Ok(n) => {
+                used += n;
+                // A TCP read is not an HTTP request boundary. In particular,
+                // Console write! may emit the port and its surrounding text
+                // separately. Reply only after the full header; closing on a
+                // prefix can reset the client connection on Windows.
+                if request[..used].windows(4).any(|w| w == b"\r\n\r\n") { break; }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        }
+    }
+    let data = "{\"status\":\"ok\"}";
+    let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", data.len());
+    if conn.set_write_timeout(Some(Duration::from_millis(500))).is_ok() {
+        let _ = conn.write_all(response.as_bytes());
+    }
+}
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
@@ -15,13 +46,8 @@ fn main() {
     let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
     let begin = format!("OWNED_DRAIN {}", std::env::var("HARBOR_OWNED_DRAIN_NONCE").unwrap());
     std::thread::spawn(move || {
-        while let Ok((mut conn,_)) = listener.accept() {
-            conn.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
-            let mut request = [0u8; 512];
-            if conn.read(&mut request).unwrap_or(0) > 0 {
-                let data = "{\"status\":\"ok\"}";
-                let _ = write!(conn,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",data.len());
-            }
+        while let Ok((conn,_)) = listener.accept() {
+            std::thread::spawn(move || serve_health(conn));
         }
     });
     eprintln!("{begin} ready {}", std::process::id());

@@ -232,8 +232,8 @@ pub fn current_for_channel(component: Component, channel: Channel, core_version:
     version.filter(|v| version_key(v).is_some_and(|(lane, _)| lane == channel))
 }
 
-/// Direct replacement, unlike downloads, requires a fresh same-channel version
-/// to avoid an implicit downgrade when the selected release channel changes.
+/// Ordinary replacement, unlike downloads, requires a fresh same-channel version.
+/// Explicit Test → Stable promotion uses a different capability below.
 pub fn core_install_eligible(candidate: &Candidate, current: Option<&str>) -> bool {
     let Some((channel, current)) = current.and_then(version_key) else { return false; };
     candidate.component == Component::Core &&
@@ -245,6 +245,24 @@ pub fn core_install_eligible(candidate: &Candidate, current: Option<&str>) -> bo
         candidate.asset.browser_download_url == format!(
             "https://github.com/sdbzd/agent-harbor/releases/download/{}/{}",
             candidate.release.tag_name, candidate.asset.name)
+}
+
+/// Explicit manual promotion only: a Test installation may move to a published
+/// newer Stable build. Do not use this for automatic updates or Console self-update.
+pub fn core_test_to_stable_eligible(candidate: &Candidate, current: Option<&str>) -> bool {
+    let Some((Channel::Test, current)) = current.and_then(version_key) else { return false; };
+    if candidate.component != Component::Core ||
+        !Channel::Stable.key(&candidate.release).is_some_and(|key| key > current) ||
+        !candidate.release.published_at.as_deref().is_some_and(|date| !date.is_empty())
+    { return false; }
+    // Revalidate the exact selected release asset, not a substituted Candidate.
+    let Some((asset, digest)) = verified_release_asset(Component::Core, &candidate.release) else { return false; };
+    asset.name == candidate.asset.name &&
+        asset.size == candidate.asset.size &&
+        asset.browser_download_url == candidate.asset.browser_download_url &&
+        asset.digest == candidate.asset.digest &&
+        digest == candidate.sha256 &&
+        candidate.release.assets.iter().filter(|a| a.name == asset.name).count() == 1
 }
 
 pub fn auto_core_test_eligible(
@@ -650,6 +668,42 @@ mod core_discovery_tests {
         let mut altered = candidate;
         altered.sha256 = "0".repeat(64);
         assert!(!core_install_eligible(&altered, Some("2.0.0-test.10")));
+    }
+
+    #[test]
+    fn explicit_test_to_stable_is_strictly_newer_verified_and_never_auto() {
+        let mut stable = release("v0.3.2");
+        stable.published_at = Some("2026-12-23T00:00:00Z".into());
+        let candidate = select_newer(Component::Core, &[stable], Channel::Stable, None).unwrap();
+        assert!(core_test_to_stable_eligible(&candidate, Some("0.3.2-test.9")));
+        assert!(core_test_to_stable_eligible(&candidate, Some("v0.3.1-test.99")));
+        for current in [None, Some("garbage"), Some("0.3.3-test.1"),
+            Some("0.3.2"), Some("0.3.2-preview.9"), Some("0.3.2-rc.1")] {
+            assert!(!core_test_to_stable_eligible(&candidate, current), "{current:?}");
+        }
+        assert!(!core_install_eligible(&candidate, Some("0.3.2-test.9")));
+        let test = select_newer(Component::Core, &[release("v0.3.3-test.1")], Channel::Test, None).unwrap();
+        assert!(!core_test_to_stable_eligible(&test, Some("0.3.2")));
+        let target = AutoCoreTarget { dir: PathBuf::from("fixture"), port: 4321 };
+        let prefs = Preferences { channel: Some(Channel::Test), auto_core_test: Some(target.clone()), ..Preferences::default() };
+        assert!(!auto_core_test_eligible(&prefs, &target, &candidate, Some("0.3.2-test.9")));
+        for tamper in 0..10 {
+            let mut bad = candidate.clone();
+            match tamper {
+                0 => bad.component = Component::Console,
+                1 => bad.release.draft = true,
+                2 => bad.release.prerelease = true,
+                3 => bad.release.published_at = None,
+                4 => bad.sha256 = "b".repeat(64),
+                5 => bad.asset.size += 1,
+                6 => bad.asset.browser_download_url = "https://example.invalid/asset.zip".into(),
+                7 => bad.asset.digest = None,
+                8 => bad.release.assets.clear(),
+                9 => bad.release.assets.push(bad.asset.clone()),
+                _ => unreachable!(),
+            }
+            assert!(!core_test_to_stable_eligible(&bad, Some("0.3.2-test.9")), "tamper {tamper}");
+        }
     }
 
     #[test]

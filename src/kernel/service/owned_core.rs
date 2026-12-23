@@ -1,5 +1,5 @@
 //! Windows-only Core replacement over the Console-owned child's private pipe.
-use super::{candidates, port_from_config, port_open, CoreInstallMode, EXE_NAME};
+use super::{candidates, port_from_config, port_open, CoreInstallIntent, CoreInstallMode, EXE_NAME};
 use crate::kernel::updater::{windows_powershell, Candidate};
 use std::{
     fs::{self, File, OpenOptions},
@@ -1139,8 +1139,11 @@ fn stop_failed_candidate(child: &mut OwnedChild) -> Result<(), String> {
 
 pub(super) fn install(
     child: &mut Option<OwnedChild>, candidate: &Candidate, archive: &Path, current_version: &str, port: u16,
-    mode: CoreInstallMode,
+    mode: CoreInstallMode, intent: CoreInstallIntent,
 ) -> Result<String, String> {
+    if !intent.permits(candidate, current_version, mode) ||
+        (intent == CoreInstallIntent::ManualTestToStable && mode != CoreInstallMode::Drain)
+    { return Err("Explicit Core upgrade mode or version scope not authorized".into()); }
     let running = child.as_mut().filter(|c| c.can_drain())
         .ok_or("Core is external, older, or not owned by this Console; download only")?;
     let (exe, dir) = (running.exe.clone(), running.dir.clone());
@@ -1439,13 +1442,11 @@ impl DetachedRecovery {
 pub(super) fn install_detached(
     child: &mut Option<OwnedChild>, pending: &mut Option<DetachedRecovery>,
     selected_exe: &Path, selected_dir: &Path, candidate: &Candidate, archive: &Path,
-    current_version: &str, port: u16,
+    current_version: &str, port: u16, intent: CoreInstallIntent,
 ) -> Result<String, String> {
-    use crate::kernel::updater::{core_install_eligible, Channel};
     if child.is_some() || pending.is_some() ||
-        !Channel::Test.accepts(&candidate.release) ||
-        !core_install_eligible(candidate, Some(current_version))
-    { return Err("Explicit detached Force requires a newer verified Test release".into()); }
+        !intent.permits(candidate, current_version, CoreInstallMode::Force)
+    { return Err("Explicit detached Force version scope not authorized".into()); }
     clean_dir(selected_dir)?;
     clean_file(selected_exe)?;
     let dir = selected_dir.canonicalize().map_err(|e| e.to_string())?;
@@ -1592,6 +1593,7 @@ try {
     fn end_to_end_owned_core_update_and_failed_start_rollback() {
         use crate::kernel::{service::{Svc, SvcAction}, updater::{Asset, Component, Release}};
         let root = Stage::new(&std::env::temp_dir()).unwrap();
+        let _job = detached_test_jobs::Scope::new(&root.root).expect("private fixture kill-on-close JobObject");
         // Freely allocated loopback port; no use of a default or live gateway.
         let held = std::net::TcpListener::bind(("127.0.0.1",0)).unwrap();
         let port = held.local_addr().unwrap().port();
@@ -1627,8 +1629,8 @@ try {
             let url = format!("https://github.com/sdbzd/agent-harbor/releases/download/{tag}/{name}");
             let asset = Asset { name, size: fs::metadata(&archive).unwrap().len(),
                 browser_download_url: url, digest: Some(format!("sha256:{sha}")) };
-            let release = Release { tag_name: tag.into(), published_at: None, target_commitish: "fixture".into(),
-                prerelease: true, draft: false, assets: vec![asset.clone()], body: None };
+            let release = Release { tag_name: tag.into(), published_at: Some("2026-12-23T00:00:00Z".into()), target_commitish: "fixture".into(),
+                prerelease: tag.contains("-test."), draft: false, assets: vec![asset.clone()], body: None };
             (archive, Candidate { component: Component::Core, release, asset, sha256: sha })
         }
         struct Running(Svc);
@@ -1662,6 +1664,9 @@ try {
         let newer = files.root.join("newer.exe");
         let bad = files.root.join("broken-start.exe");
         let forced = files.root.join("forced-replacement.exe");
+        let stable = files.root.join("stable.exe");
+        compile(&source, &stable, "1.0.0", false);
+        let (stable_zip, stable_candidate) = package(&files.root, &stable, "v1.0.0");
         compile(&source, &target, "1.0.0-test.1", false);
         compile(&source, &newer, "1.0.0-test.2", false);
         compile(&source, &bad, "1.0.0-test.3", true);
@@ -1715,6 +1720,21 @@ try {
         assert!(poll(&mut app.0).unwrap().contains("v1.0.0-test.4"));
         assert_ne!(app.0.child.as_ref().unwrap().id(), restored_pid);
         assert_eq!(file_sha(&target).unwrap(), file_sha(&forced).unwrap());
+        // Old API, even with a Stable package, never implicitly crosses lanes.
+        assert!(app.0.begin_core_install(stable_candidate.clone(), stable_zip.clone(), "1.0.0-test.4".into()).is_err());
+        assert!(app.0.begin_core_install_mode(stable_candidate.clone(), stable_zip.clone(), "1.0.0-test.4".into(), CoreInstallMode::Force).is_err());
+        assert!(app.0.begin_core_stable_promotion(stable_candidate.clone(), stable_zip.clone(), "1.0.1-test.1".into()).is_err());
+        let before_promotion = app.0.child.as_ref().unwrap().id();
+        // A marker deliberately prevents the old owned process from acknowledging
+        // drain commit. A manual promotion must roll back, never silently Force.
+        app.0.begin_core_stable_promotion(stable_candidate.clone(), stable_zip.clone(), "1.0.0-test.4".into()).unwrap();
+        assert!(poll(&mut app.0).unwrap_err().contains("previous Core restored and healthy"));
+        assert_ne!(app.0.child.as_ref().unwrap().id(), before_promotion);
+        assert_eq!(file_sha(&target).unwrap(), file_sha(&forced).unwrap());
+        fs::remove_file(&marker).unwrap();
+        app.0.begin_core_stable_promotion(stable_candidate, stable_zip, "1.0.0-test.4".into()).unwrap();
+        assert!(poll(&mut app.0).unwrap().contains("v1.0.0"));
+        assert_eq!(file_sha(&target).unwrap(), file_sha(&stable).unwrap());
         assert_eq!(fs::read_to_string(root.root.join("config.yaml")).unwrap(), config);
         assert_eq!(fs::read(root.root.join("runtime.db")).unwrap(), b"fixture-db");
         assert_eq!(fs::read(root.root.join("keys.yaml")).unwrap(), b"synthetic-keys");
@@ -1759,8 +1779,8 @@ finally { $zip.Dispose() }
                 browser_download_url: format!("https://github.com/sdbzd/agent-harbor/releases/download/{tag}/{name}"),
                 name, size: fs::metadata(&archive).unwrap().len(), digest: Some(format!("sha256:{sha}")),
             };
-            let release = Release { tag_name: tag.into(), published_at: None,
-                target_commitish: "isolated-fixture".into(), prerelease: true, draft: false,
+            let release = Release { tag_name: tag.into(), published_at: Some("2026-12-23T00:00:00Z".into()),
+                target_commitish: "isolated-fixture".into(), prerelease: tag.contains("-test."), draft: false,
                 assets: vec![asset.clone()], body: None };
             (archive, Candidate { component: Component::Core, release, asset, sha256: sha })
         }
@@ -1778,9 +1798,13 @@ finally { $zip.Dispose() }
         // observations. Wait for both to be observed again before the next
         // manual action, never manually assigning ready flags.
         fn wait_detached_ready(svc: &mut Svc, expected_pid: u32, candidate: &Candidate, current: &str) {
-            use crate::kernel::updater::{core_install_eligible, Channel};
-            assert!(Channel::Test.accepts(&candidate.release));
-            assert!(core_install_eligible(candidate, Some(current)));
+            use crate::kernel::updater::{core_install_eligible, core_test_to_stable_eligible, Channel};
+            if Channel::Stable.accepts(&candidate.release) {
+                assert!(core_test_to_stable_eligible(candidate, Some(current)));
+            } else {
+                assert!(Channel::Test.accepts(&candidate.release));
+                assert!(core_install_eligible(candidate, Some(current)));
+            }
             let until = Instant::now() + Duration::from_secs(12);
             while Instant::now() < until {
                 svc.scan(false);
@@ -1831,6 +1855,12 @@ finally { $zip.Dispose() }
         let target = root.root.join(EXE_NAME);
         let newer = files.root.join("newer.exe");
         let bad = files.root.join("bad-start.exe");
+        let stable = files.root.join("stable.exe");
+        let bad_stable = files.root.join("bad-stable.exe");
+        compile(&source, &stable, "1.0.0", false);
+        compile(&source, &bad_stable, "1.0.1", true);
+        let (stable_zip, stable_candidate) = package(&files.root, &stable, "v1.0.0");
+        let (bad_stable_zip, bad_stable_candidate) = package(&files.root, &bad_stable, "v1.0.1");
         compile(&source, &target, "1.0.0-test.1", false);
         compile(&source, &newer, "1.0.0-test.2", false);
         compile(&source, &bad, "1.0.0-test.3", true);
@@ -1997,6 +2027,48 @@ finally { $zip.Dispose() }
         listener_owned(fourth.0.id(), port).unwrap();
         assert_eq!(file_sha(&target).unwrap(), new_sha);
         assert!(!root.root.join(".harbor-core-update.lock").exists());
+
+        // Only the new explicit promotion API can interrupt a detached Test
+        // process for a newer Stable version. Existing Force stays Test-only.
+        wait_detached_ready(&mut app.0, fourth.0.id(), &stable_candidate, "1.0.0-test.2");
+        assert!(app.0.begin_detached_core_install(stable_candidate.clone(), stable_zip.clone(), "1.0.0-test.2".into()).is_err());
+        assert!(app.0.begin_detached_core_stable_promotion(stable_candidate.clone(), stable_zip.clone(), "1.0.1-test.1".into()).is_err());
+        app.0.local = false;
+        assert!(app.0.begin_detached_core_stable_promotion(stable_candidate.clone(), stable_zip.clone(), "1.0.0-test.2".into()).is_err());
+        app.0.local = true;
+        // Actual stale tag and archive substitution must refuse before stopping.
+        wait_detached_ready(&mut app.0, fourth.0.id(), &stable_candidate, "1.0.0-test.1");
+        app.0.begin_detached_core_stable_promotion(stable_candidate.clone(), stable_zip.clone(), "1.0.0-test.1".into()).unwrap();
+        assert!(poll(&mut app.0, false, "stale Test identity").unwrap_err().contains("version does not match"));
+        assert!(fourth.0.try_wait().unwrap().is_none());
+        let substituted = files.root.join("substituted-stable.zip");
+        let mut bytes = fs::read(&stable_zip).unwrap();
+        bytes[0] ^= 1;
+        fs::write(&substituted, bytes).unwrap();
+        wait_detached_ready(&mut app.0, fourth.0.id(), &stable_candidate, "1.0.0-test.2");
+        app.0.begin_detached_core_stable_promotion(stable_candidate.clone(), substituted, "1.0.0-test.2".into()).unwrap();
+        assert!(poll(&mut app.0, false, "corrupt Stable archive").unwrap_err().contains("SHA-256 mismatch"));
+        assert!(fourth.0.try_wait().unwrap().is_none());
+        listener_owned(fourth.0.id(), port).unwrap();
+        assert_eq!(file_sha(&target).unwrap(), new_sha);
+        wait_detached_ready(&mut app.0, fourth.0.id(), &bad_stable_candidate, "1.0.0-test.2");
+        app.0.begin_detached_core_stable_promotion(bad_stable_candidate, bad_stable_zip, "1.0.0-test.2".into()).unwrap();
+        let err = poll(&mut app.0, true, "failed Stable promotion and Test rollback").unwrap_err();
+        assert!(err.contains("Updated Core exited") && err.contains("previous Core restored and healthy"), "{err}");
+        assert!(fourth.0.try_wait().unwrap().is_some());
+        assert_eq!(file_sha(&target).unwrap(), new_sha);
+        let mut fifth = Retained(app.0.child.take().unwrap());
+        fifth.0.control = None;
+        wait_detached_ready(&mut app.0, fifth.0.id(), &stable_candidate, "1.0.0-test.2");
+        app.0.begin_detached_core_stable_promotion(stable_candidate, stable_zip, "1.0.0-test.2".into()).unwrap();
+        assert!(poll(&mut app.0, true, "explicit detached Test to Stable").unwrap().contains("v1.0.0"));
+        assert!(fifth.0.try_wait().unwrap().is_some());
+        assert_eq!(file_sha(&target).unwrap(), file_sha(&stable).unwrap());
+        assert_eq!(fs::read_to_string(root.root.join("config.yaml")).unwrap(), config);
+        assert_eq!(fs::read(root.root.join("runtime.db")).unwrap(), b"fixture-db");
+        assert_eq!(fs::read(root.root.join("keys.yaml")).unwrap(), b"synthetic-keys");
+        assert!(!root.root.join(".harbor-core-update.lock").exists());
+        assert_eq!(job.checked_starts(), 7); // two failed-promotion/rollback starts and one successful Stable start
     }
 
     #[test]

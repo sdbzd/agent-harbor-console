@@ -21,6 +21,8 @@ jobs:
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
           EXPECTED_PR: ${{ github.event.pull_request.number }}
+          EXPECTED_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          EXPECTED_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           $ErrorActionPreference = 'Stop'
           $head = (git rev-parse HEAD).Trim()
@@ -36,7 +38,39 @@ jobs:
             $smokeOnlyChild = $stageParent -ceq $paired -and $stageChanges.Count -eq 1 -and $stageChanges[0] -ceq '.github/workflows/ci.yml'
           }
           $test3CandidateParent = '67340d4a6103e10be0c0991f26f64ed91c2c38b4'
-          if ($actualParent -ceq '745954f88c339a08690ee036ebfc1cff16b72e7d' -and $env:EXPECTED_PR -ceq '36') {
+          if ($actualParent -ceq 'c426f37daae38bc106da1c0b48ddaa4ca7106bc6') {
+            if ($env:EXPECTED_PR -cne '36' -or $env:EXPECTED_BASE_REF -cne 'stage/daily-usage-console-test-011-1' -or
+                $env:EXPECTED_BASE_SHA -cne '0e2d681c3e6776332e45ff17ffed5d4c646c2383') { throw 'Unexpected Test.6 PR base identity' }
+            $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
+            if ($parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $actualParent -or
+                (git rev-parse "$actualParent^{tree}").Trim() -cne 'a99e9ef0b4bd9cacbeb3da5384189fe3a7003ed9') {
+              throw 'Unexpected Test.6 parent or tested Test.5 tree'
+            }
+            $expectedBlobs = @{
+              'src/kernel/updater.rs' = '31ed6815e30976455ee56078f4bb69e471b27b6e'
+              'src/kernel/service.rs' = 'da9a25a18d9baa3e3fd1a5a7477920ad95735ed0'
+              'src/kernel/service/owned_core.rs' = '527d1ba5e9ae0a4741668987a00cf4223633d1eb'
+              'src/ui/updater_page.rs' = '26ad4a350f204c58979e698738371a2232b4ef7e'
+            }
+            $changed = @(git diff --name-only --no-renames $actualParent $head)
+            $expectedPaths = @('.github/workflows/ci.yml') + @($expectedBlobs.Keys)
+            if ($changed.Count -ne $expectedPaths.Count -or (Compare-Object $changed $expectedPaths -CaseSensitive)) { throw 'Unexpected Test.6 candidate paths' }
+            foreach ($item in $expectedBlobs.GetEnumerator()) {
+              $entry = (git ls-tree HEAD -- $item.Key).Trim()
+              if ($entry -cne "100644 blob $($item.Value)`t$($item.Key)") { throw "Unexpected reviewed Test.6 source: $($item.Key)" }
+            }
+            if ((git ls-tree HEAD -- '.github/workflows/ci.yml').Trim() -cnotmatch '^100644 blob [0-9a-f]{40}\t\.github/workflows/ci\.yml$' -or
+                (git rev-parse 'HEAD:Cargo.toml').Trim() -cne '5b2983ffe70514e7c6de3f2ac965445690b77eba' -or
+                (git rev-parse 'HEAD:Cargo.lock').Trim() -cne 'e3a7da744581e9468ffbb031fe10252063f6ef99' -or
+                (git rev-parse 'HEAD:src/build_identity.rs').Trim() -cne 'f2301ee1a08b1c5ae26405ac65707a36cf5a9089' -or
+                (git rev-parse 'HEAD:tests/fixtures/owned_core_fixture.rs.txt').Trim() -cne '3d2ec421cf1a9cda894f32c18ade04f9beede645') {
+              throw 'Test.6 changed audited package, dependency lock, identity or HTTP fixture'
+            }
+            "HARBOR_BUILD_TAG=v0.1.2-test.6" | Add-Content -LiteralPath $env:GITHUB_ENV
+            "HARBOR_PACKAGE_SOURCE=$head" | Add-Content -LiteralPath $env:GITHUB_ENV
+            "HARBOR_PAIRED_CONSOLE_FAST_STAGE=0" | Add-Content -LiteralPath $env:GITHUB_ENV
+            'Full Windows checks/tests and exact unpublished Test.6 build; explicit strictly newer Test versus Stable Core cross-channel replacement, no automatic channel switch.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          } elseif ($actualParent -ceq '745954f88c339a08690ee036ebfc1cff16b72e7d' -and $env:EXPECTED_PR -ceq '36') {
             $expectedBlobs = @{
               'src/kernel/updater.rs' = 'c709a6c2047959aaaa0c678c11ef472f0da85295'
               'src/kernel/service.rs' = '13ac7562466cdf387687b08703059ffefe0690eb'
@@ -141,7 +175,7 @@ jobs:
           cargo +stable build --locked --release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke exact Windows Console release executable without opening a GUI
-        if: ${{ env.HARBOR_PAIRED_CONSOLE_FAST_STAGE == '1' || env.HARBOR_BUILD_TAG == 'v0.1.2-test.3' || env.HARBOR_BUILD_TAG == 'v0.1.2-test.4' || env.HARBOR_BUILD_TAG == 'v0.1.2-test.5' }}
+        if: ${{ env.HARBOR_PAIRED_CONSOLE_FAST_STAGE == '1' || env.HARBOR_BUILD_TAG == 'v0.1.2-test.3' || env.HARBOR_BUILD_TAG == 'v0.1.2-test.4' || env.HARBOR_BUILD_TAG == 'v0.1.2-test.5' || env.HARBOR_BUILD_TAG == 'v0.1.2-test.6' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -180,7 +214,7 @@ jobs:
             ForEach-Object { "$($_.Hash.ToLowerInvariant())  fag-console.exe" } |
             Set-Content -Encoding ascii dist/SHA256SUMS.txt
           if ($env:HARBOR_PACKAGE_SOURCE) {
-            if ($env:HARBOR_BUILD_TAG -cnotin @('v0.1.1-test.3','v0.1.2-test.1','v0.1.2-test.2','v0.1.2-test.3','v0.1.2-test.4','v0.1.2-test.5')) { throw 'Unexpected Test channel version' }
+            if ($env:HARBOR_BUILD_TAG -cnotin @('v0.1.1-test.3','v0.1.2-test.1','v0.1.2-test.2','v0.1.2-test.3','v0.1.2-test.4','v0.1.2-test.5','v0.1.2-test.6')) { throw 'Unexpected Test channel version' }
             $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath 'dist/fag-console.exe').Path)
             if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4d -or $bytes[1] -ne 0x5a) { throw 'Console is not a PE executable' }
             $pe = [BitConverter]::ToInt32($bytes, 60)

@@ -1845,6 +1845,28 @@ finally { $zip.Dispose() }
         let mut prior = Retained(super::super::start(&target, &root.root, port).unwrap());
         startup(&mut prior.0, port).unwrap();
         let old_pid = prior.0.id();
+        // Real HTTP request boundaries are not TCP read boundaries. Exercise
+        // an empty reachability connection and then deliberately split the
+        // headers; a fixture must not respond until the blank line arrives.
+        drop(TcpStream::connect(("127.0.0.1", port)).unwrap());
+        {
+            let mut split = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            split.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+            split.write_all(b"GET /health/live HTTP/1.1\r\nHost: ").unwrap();
+            let mut early = [0u8; 1];
+            let err = split.read(&mut early).expect_err("fixture replied or closed before complete HTTP headers");
+            assert!(matches!(err.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock),
+                "incomplete header probe returned unexpected error: {err}");
+            assert!(listen_ready(port), "incomplete fixture connection blocked independent health");
+            split.write_all(format!("127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+            split.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut raw = String::new();
+            split.take(4096).read_to_string(&mut raw).unwrap();
+            let (head, body) = raw.split_once("\r\n\r\n").expect("complete split-header health response");
+            assert!(head.starts_with("HTTP/1.1 200 "));
+            assert_eq!(serde_json::from_str::<serde_json::Value>(body).unwrap()["status"], "ok");
+            eprintln!("fixture HTTP split-header and empty-probe acceptance passed");
+        }
         assert!(detached_process::Binding::acquire(&newer.canonicalize().unwrap(), port).is_err());
         prior.0.control = None; // model old Console loss; harness alone keeps the process handle.
         assert!(listen_ready(port));

@@ -293,6 +293,7 @@ impl<T: Send + 'static> Fetcher<T> {
 
 /// Separate history caches: one failed or slow endpoint cannot block the summary.
 pub struct UsageHistory {
+    pub analytics_lifetime: Fetcher<LifeView>,
     pub week: Fetcher<Vec<DayView>>,
     pub model_week: Fetcher<ModelUsageWeek>,
     pub year: Fetcher<Vec<DayView>>,
@@ -302,6 +303,7 @@ pub struct UsageHistory {
 impl UsageHistory {
     pub fn new(repaint: Repaint) -> Self {
         Self {
+            analytics_lifetime: Fetcher::with_repaint(repaint.clone()),
             week: Fetcher::with_repaint(repaint.clone()),
             model_week: Fetcher::with_repaint(repaint.clone()),
             year: Fetcher::with_repaint(repaint.clone()),
@@ -309,18 +311,21 @@ impl UsageHistory {
         }
     }
     pub fn poll(&mut self) {
+        self.analytics_lifetime.poll();
         self.week.poll();
         self.model_week.poll();
         self.year.poll();
         self.hours.poll();
     }
     pub fn clear(&mut self) {
+        self.analytics_lifetime.clear();
         self.week.clear();
         self.model_week.clear();
         self.year.clear();
         self.hours.clear();
     }
     pub fn retry_now(&mut self) {
+        self.analytics_lifetime.retry_now();
         self.week.retry_now();
         self.model_week.retry_now();
         self.year.retry_now();
@@ -343,11 +348,13 @@ impl UsageHistory {
         }
     }
     pub fn ensure_analytics(&mut self, base: &str) {
+        self.analytics_lifetime.ensure(base, super::api::fetch_analytics_lifetime);
         self.model_week.ensure_every(base, super::api::fetch_model_usage_week, Duration::from_secs(60));
         self.week.ensure(base, super::api::fetch_usage_week);
         self.hours.ensure(base, super::api::fetch_usage_hours);
     }
     pub fn force_analytics(&mut self, base: &str) {
+        self.analytics_lifetime.force(base, super::api::fetch_analytics_lifetime);
         self.model_week.force(base, super::api::fetch_model_usage_week);
         self.week.force(base, super::api::fetch_usage_week);
         self.hours.force(base, super::api::fetch_usage_hours);
@@ -374,6 +381,38 @@ mod tests {
         assert!(!f.ensure_every("test", sample, Duration::from_secs(300)));
         assert_eq!(f.value, Some(1));
         assert!(f.ensure_every("test", sample, Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn analytics_lifetime_cache_is_independent_and_cleared_on_target_change() {
+        let mut h = UsageHistory::new(crate::kernel::repaint::repaint_fn(|| {}));
+        let mut dashboard = Fetcher::<UsageView>::default();
+        dashboard.tx.send(Ok(UsageView { range: DashboardRange::Day, ..Default::default() })).unwrap();
+        assert!(dashboard.poll());
+        h.analytics_lifetime.tx.send(Ok(LifeView { requests: 100, ..Default::default() })).unwrap();
+        h.poll();
+        let loaded_at = h.analytics_lifetime.loaded_at;
+        // Dashboard range changes neither replace nor refresh the lifetime cache.
+        dashboard.tx.send(Ok(UsageView { range: DashboardRange::Month, ..Default::default() })).unwrap();
+        assert!(dashboard.poll());
+        assert_eq!(h.analytics_lifetime.value.as_ref().unwrap().requests, 100);
+        assert_eq!(h.analytics_lifetime.loaded_at, loaded_at);
+        // A refresh failure preserves the last good value with its real age.
+        h.analytics_lifetime.tx.send(Err("offline".into())).unwrap();
+        h.poll();
+        assert_eq!(h.analytics_lifetime.err.as_deref(), Some("offline"));
+        assert_eq!(h.analytics_lifetime.loaded_at, loaded_at);
+        h.retry_now();
+        assert!(h.analytics_lifetime.last_finished.is_none());
+        assert_eq!(h.analytics_lifetime.value.as_ref().unwrap().requests, 100);
+        let old_target = h.analytics_lifetime.tx.clone();
+        h.clear();
+        assert!(old_target.send(Ok(LifeView::default())).is_err());
+        h.poll();
+        assert!(h.analytics_lifetime.value.is_none());
+        assert!(h.analytics_lifetime.loaded_at.is_none());
+        assert!(h.analytics_lifetime.err.is_none());
+        assert!(!h.analytics_lifetime.loading);
     }
 
     #[test]

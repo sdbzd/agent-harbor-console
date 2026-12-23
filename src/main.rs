@@ -633,7 +633,6 @@ impl App {
     fn refresh_analytics_tab(&mut self) {
         match self.aui.tab {
             0 => {
-                self.spawn_usage();
                 self.usage_history.force_analytics(&self.base_url);
             }
             1 => self.tasks.force(&self.base_url, gateway::fetch_tasks),
@@ -1346,7 +1345,6 @@ impl eframe::App for App {
                 Page::Analytics => {
                     match self.aui.tab {
                         0 => {
-                            if !self.usage_loading && self.fetch_due("usage", 30) { self.spawn_usage(); }
                             self.usage_history.ensure_analytics(&self.base_url);
                         }
                         1 => { self.tasks.ensure(&self.base_url, gateway::fetch_tasks); }
@@ -1800,15 +1798,12 @@ impl eframe::App for App {
                     &snap,
                     self.analytics.as_ref(),
                     self.tasks.value.as_ref(),
-                    self.usage.as_ref(),
                     &self.usage_history,
                     match self.aui.tab {
-                        0 => self.usage_loading,
+                        0 => self.usage_history.analytics_lifetime.loading,
                         1 => self.tasks.loading,
                         _ => self.analytics_loading,
                     },
-                    self.usage_err.as_deref(),
-                    self.usage_loaded_at,
                     &mut self.aui,
                 ));
                 if refresh {

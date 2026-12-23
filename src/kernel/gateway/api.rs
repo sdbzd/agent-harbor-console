@@ -760,6 +760,25 @@ pub fn fetch_usage(base: &str, range: DashboardRange) -> Result<UsageView, Strin
     Ok(UsageView { life, summary, models, range })
 }
 
+
+/// Analytics needs lifetime totals, independently of the Dashboard range.
+pub fn fetch_analytics_lifetime(base: &str) -> Result<LifeView, String> {
+    // The dedicated endpoint reads only the persisted all-time aggregate.
+    let meta = get_json(base, "/admin/metadata/usage/lifetime")?;
+    let life = &meta["lifetime"];
+    validate_usage_counts(life)?;
+    for field in ["total_prompt_tokens", "total_completion_tokens"] {
+        if !life[field].is_u64() {
+            return Err(format!("Missing or invalid usage field: {field}"));
+        }
+    }
+    let view = parse_life(life);
+    if view.prompt_tokens.checked_add(view.completion_tokens).is_none() {
+        return Err("Invalid lifetime token total".into());
+    }
+    Ok(view)
+}
+
 fn parse_today_usage(v: &Value) -> Result<UsageView, String> {
     if v["date_basis"].as_str() != Some("gateway_local") || v["window_days"].as_u64() != Some(1) {
         return Err("Gateway-local daily usage is unavailable".to_owned());
@@ -1677,6 +1696,40 @@ mod connection_http_tests {
                 (Some("POST /admin/save HTTP/1.1"), "200 OK", body, Duration::ZERO),
             ]);
             assert_eq!(save_state(&base), expected);
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn analytics_lifetime_http_is_independent_of_today_and_rejects_missing_counts() {
+        let (base, worker) = serve_sequence(vec![
+            (Some("GET /admin/metadata/usage/daily?days=1&by_model=true HTTP/1.1"), "200 OK",
+                r#"{"date_basis":"gateway_local","window_days":1,"days":[{"date":"2026-12-23","total_requests":4,"total_success":3,"total_errors":1,"total_prompt_tokens":20,"total_completion_tokens":10,"reported_prompt_tokens":20,"reported_completion_tokens":10,"estimated_prompt_tokens":0,"estimated_completion_tokens":0,"token_reported_requests":4}],"models":[]}"#, Duration::ZERO),
+            (Some("GET /admin/metadata/usage/lifetime HTTP/1.1"), "200 OK",
+                r#"{"lifetime":{"total_requests":100,"total_success":94,"total_errors":6,"total_prompt_tokens":1200,"total_completion_tokens":300},"summary":{"total_requests":4,"total_success":3,"total_errors":1},"usage":[]}"#, Duration::ZERO),
+        ]);
+        let today = fetch_usage(&base, DashboardRange::Day).unwrap();
+        assert_eq!(today.range, DashboardRange::Day);
+        assert_eq!(today.summary.requests, 4);
+        let lifetime = fetch_analytics_lifetime(&base).unwrap();
+        assert_eq!((lifetime.requests, lifetime.success, lifetime.errors, lifetime.tokens()), (100, 94, 6, 1500));
+        worker.join().unwrap();
+
+        for (body, valid) in [
+            (r#"{"lifetime":{"total_requests":0,"total_success":0,"total_errors":0,"total_prompt_tokens":0,"total_completion_tokens":0}}"#, true),
+            (r#"{"lifetime":null}"#, false),
+            (r#"{"lifetime":{"total_requests":0,"total_success":0,"total_errors":0,"total_prompt_tokens":0}}"#, false),
+            (r#"{"lifetime":{"total_requests":0,"total_success":0,"total_errors":0,"total_prompt_tokens":18446744073709551615,"total_completion_tokens":1}}"#, false),
+            (r#"{"error":"ledger unavailable"}"#, false),
+        ] {
+            let (base, worker) = serve_sequence(vec![
+                (Some("GET /admin/metadata/usage/lifetime HTTP/1.1"), "200 OK", body, Duration::ZERO),
+            ]);
+            let result = fetch_analytics_lifetime(&base);
+            assert_eq!(result.is_ok(), valid, "{body}: {result:?}");
+            if let Ok(life) = result {
+                assert_eq!((life.requests, life.errors, life.tokens()), (0, 0, 0));
+            }
             worker.join().unwrap();
         }
     }

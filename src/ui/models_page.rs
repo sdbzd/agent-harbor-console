@@ -243,8 +243,10 @@ enum CatalogHealth {
 }
 
 fn catalog_health(row: &ModelView) -> CatalogHealth {
+    // "unhealthy" reports the last provider discovery probe, not model key availability.
+    // A retained model may still have usable keys; use the model's own catalog counts.
     if !row.enabled || matches!(row.provider_status.as_str(),
-        "disabled" | "cooldown" | "exhausted" | "unavailable" | "unhealthy") {
+        "disabled" | "cooldown" | "exhausted" | "unavailable") {
         return CatalogHealth::NotReady;
     }
     match row.overall_status.as_str() {
@@ -270,6 +272,13 @@ fn model_catalog<'a>(models: &'a [ModelView], query: &str, stale: bool) -> Model
             .or_insert(health);
     }
     groups
+}
+
+fn catalog_discovery_failures<'a>(models: &'a [ModelView], model: &str, stale: bool) -> std::collections::BTreeSet<&'a str> {
+    models.iter()
+        .filter(|m| !stale && m.model == model && m.provider_status == "unhealthy")
+        .map(|m| m.provider.as_str())
+        .collect()
 }
 
 fn catalog_summary(providers: &std::collections::BTreeMap<&str, CatalogHealth>) -> (usize, usize) {
@@ -364,6 +373,7 @@ fn show_catalog(ui: &mut Ui, models: &[ModelView], loading: bool, err: Option<&s
         });
         if let Some(id) = mui.inspected_id.clone() {
             if let Some(routes) = groups.get(id.as_str()) {
+                let discovery_failed = catalog_discovery_failures(models, &id, err.is_some());
                 ui.add_space(8.0);
                 control_card(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -383,6 +393,9 @@ fn show_catalog(ui: &mut Ui, models: &[ModelView], loading: bool, err: Option<&s
                                 ui.label(p);
                                 let color = if status == CatalogHealth::Ready { palette.green } else { palette.text_muted };
                                 ui.label(RichText::new(catalog_status_text(status)).small().color(color));
+                                if discovery_failed.contains(p) {
+                                    ui.label(RichText::new(ctl_text("目录探测异常", "Discovery probe failed")).small().color(palette.amber));
+                                }
                             });
                         }
                     });
@@ -415,6 +428,33 @@ mod model_catalog_tests {
         assert_eq!(groups[id]["b"], CatalogHealth::NotReady);
         assert_eq!(catalog_summary(&groups["vendor/model"]), (0, 1));
         assert_eq!(catalog_summary(&model_catalog(&records, "", true)[id]), (0, 2));
+    }
+
+    #[test]
+    fn discovery_probe_failure_does_not_override_model_catalog_availability() {
+        let retained = ModelView { model: "m".into(), provider: "p".into(), enabled: true,
+            supported_keys: 1, available_keys: 1, overall_status: "available".into(),
+            provider_status: "unhealthy".into(), ..Default::default() };
+        assert_eq!(catalog_health(&retained), CatalogHealth::Ready);
+        assert!(matches!(health_of(&retained), Health::Normal));
+        let records = [retained.clone()];
+        assert_eq!(model_catalog(&records, "", false)["m"]["p"], CatalogHealth::Ready);
+        assert!(catalog_discovery_failures(&records, "m", false).contains("p"));
+        assert!(catalog_discovery_failures(&records, "other", false).is_empty());
+        assert!(catalog_discovery_failures(&records, "m", true).is_empty());
+        assert_eq!(model_catalog(&records, "", true)["m"]["p"], CatalogHealth::Unknown);
+        let unavailable = ModelView { available_keys: 0, overall_status: "unavailable".into(), ..retained.clone() };
+        assert_eq!(catalog_health(&unavailable), CatalogHealth::NotReady);
+        let disabled = ModelView { enabled: false, ..retained.clone() };
+        assert_eq!(catalog_health(&disabled), CatalogHealth::NotReady);
+        let unknown = ModelView { overall_status: "unknown".into(), ..retained.clone() };
+        assert_eq!(catalog_health(&unknown), CatalogHealth::Unknown);
+        let contradictory = ModelView { available_keys: 0, ..retained.clone() };
+        assert_eq!(catalog_health(&contradictory), CatalogHealth::Unknown);
+        for status in ["disabled", "cooldown", "exhausted", "unavailable"] {
+            let blocked = ModelView { provider_status: status.into(), ..retained.clone() };
+            assert_eq!(catalog_health(&blocked), CatalogHealth::NotReady);
+        }
     }
 
     #[test]

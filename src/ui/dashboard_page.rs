@@ -220,11 +220,7 @@ pub fn show(
         ui.add_space(10.0);
         ui.collapsing(i18n::t("资源与服务状态"), |ui| {
             gateway_summary(ui, snap);
-            health_snapshot(ui, snap);
-            if rtk.is_some() {
-                ui.add_space(8.0);
-                rtk_card(ui, rtk);
-            }
+            resource_details(ui, snap, rtk);
         });
         ui.collapsing(i18n::t("活跃度"), |ui| {
             section_title(ui, i18n::t("近365天活跃统计"), "");
@@ -439,6 +435,23 @@ fn rtk_effective_attempt_ratio(attempted: u64, replaced: u64) -> String {
     }
 }
 
+// Compact status and RTK occupy one row only when there is room for
+// their labels and the RTK cards' exact numeric values.
+fn resource_details(ui: &mut Ui, snap: &Snapshot, rtk: Option<&RtkView>) {
+    if rtk.is_some() && ui.available_width() >= 1160.0 {
+        ui.columns(2, |panels| {
+            health_snapshot(&mut panels[0],snap);
+            rtk_card(&mut panels[1],rtk);
+        });
+    } else {
+        health_snapshot(ui,snap);
+        if rtk.is_some() {
+            ui.add_space(8.0);
+            rtk_card(ui,rtk);
+        }
+    }
+}
+
 /// 与 web 管理台「RTK 压缩累计统计」卡同源同义：尝试/有效/失败/节省字符/总耗时。
 /// 旧网关（0.2.0）没有该端点 → `rtk=None` 不画卡，不出现假空态。
 fn rtk_card(ui: &mut Ui, rtk: Option<&RtkView>) {
@@ -472,7 +485,7 @@ fn rtk_card(ui: &mut Ui, rtk: Option<&RtkView>) {
     ];
     card(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(i18n::t("RTK 压缩累计统计")).size(14.0).strong());
             ui.add_space(8.0);
             let st = if r.enabled { i18n::t("已启用") } else { i18n::t("未启用") };
@@ -483,12 +496,19 @@ fn rtk_card(ui: &mut Ui, rtk: Option<&RtkView>) {
             );
         });
         ui.add_space(8.0);
-        ui.columns(4, |c| {
-            for (i, (label, value, sub, color)) in cards.iter().enumerate() {
-                let w = c[i].available_width();
-                stat_card(&mut c[i], w, label, value, sub, *color);
-            }
-        });
+        // RTK counters can be hundreds of millions/billions. Reserve a
+        // wider per-card minimum than ordinary short KPI grids and reflow
+        // naturally instead of shrinking numeric fonts or hiding digits.
+        let cols=if ui.available_width()>=1080.0 {4} else if ui.available_width()>=540.0 {2}else{1};
+        for row in cards.chunks(cols) {
+            ui.columns(cols,|panels| {
+                for (panel,(label,value,sub,color)) in panels.iter_mut().zip(row) {
+                    let width=panel.available_width();
+                    stat_card(panel,width,label,value,sub,*color);
+                }
+            });
+            ui.add_space(6.0);
+        }
     });
 }
 
@@ -552,9 +572,9 @@ fn health_snapshot(ui: &mut Ui, snap: &Snapshot) {
     let total: usize = n.iter().sum();
 
     card(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(i18n::t("健康快照")).size(14.0).strong());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(8.0);
                 // 【准确显示】`/admin/status` 的 `total_requests` 是进程内
                 // `AtomicU64`（`src/main.rs` 启动时归零），**不是**累计用量。
                 // 旧文案写「请求 28 次」，而下方用量卡显示「请求数 2,999 次」，
@@ -563,7 +583,6 @@ fn health_snapshot(ui: &mut Ui, snap: &Snapshot) {
                     ui,
                     &i18n::tf("v{} · 运行 {} · 本次运行 {} 次请求", &[&snap.version, &fmt_uptime(snap.uptime_seconds), &fmt_num(snap.total_requests)]),
                 );
-            });
         });
         ui.add_space(8.0);
 
@@ -1029,7 +1048,7 @@ fn dist_row(ui: &mut Ui, model: &str, provider: &str, value: u64, max: f64, labe
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(model).small()).on_hover_text(model);
             muted(ui, provider);
-            muted(ui, label);
+            ui.label(RichText::new(label).small().color(ink(ui,TEXT_MUTED))).on_hover_text(fmt_num(value));
         });
         metric_strip(ui, w, ratio, BLUE);
         return;
@@ -1042,16 +1061,16 @@ fn dist_row(ui: &mut Ui, model: &str, provider: &str, value: u64, max: f64, labe
         ui.add_sized(
             [name_w, 18.0],
             Label::new(RichText::new(model).small().color(ink(ui, TEXT))).truncate(),
-        );
+        ).on_hover_text(model);
         ui.add_sized(
             [prov_w, 18.0],
             Label::new(RichText::new(provider).small().color(ink(ui, TEXT_MUTED))).truncate(),
-        );
+        ).on_hover_text(provider);
         metric_strip(ui, bar_w, ratio, BLUE);
         ui.add_sized(
             [val_w, 18.0],
             Label::new(RichText::new(label).small().color(ink(ui, TEXT_MUTED))),
-        );
+        ).on_hover_text(fmt_num(value));
     });
 }
 
@@ -1158,11 +1177,129 @@ fn breaker_alert_card(ui: &mut Ui, alert: &BreakerAlert) {
 
 
 #[cfg(test)]
+pub(crate) mod compact_layout_test_support {
+    use super::*;
+
+    pub(crate) fn text(shapes:&[egui::epaint::ClippedShape],label:&str)->Rect {
+        text_in(shapes,label,None)
+    }
+
+    pub(crate) fn text_in(shapes:&[egui::epaint::ClippedShape],label:&str,panel:Option<Rect>)->Rect {
+        fn find(shape:&egui::Shape, clip:Rect,label:&str,panel:Option<Rect>)->Option<Rect> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text()==label => {
+                    let bounds=t.galley.rect.translate(t.pos.to_vec2());
+                    if panel.is_some_and(|p|!p.expand(1.0).contains_rect(bounds)) { return None; }
+                    assert!(!t.galley.elided,"elided required text: {label}");
+                    assert!(clip.expand(1.0).contains_rect(bounds),"clipped required text: {label}; {bounds:?} vs {clip:?}");
+                    Some(bounds)
+                }
+                egui::Shape::Vec(shapes)=>shapes.iter().find_map(|s|find(s,clip,label,panel)),
+                _=>None,
+            }
+        }
+        shapes.iter().find_map(|s|find(&s.shape,s.clip_rect,label,panel)).unwrap_or_else(||panic!("required text missing: {label}"))
+    }
+
+    // Inspect the actual painted card frame, not just viewport or title position.
+    pub(crate) fn card(shapes:&[egui::epaint::ClippedShape],title:&str,dark:bool)->Rect {
+        let title_bounds=text(shapes,title);
+        let fill=if dark {g::CARD}else{CARD};
+        fn find(shape:&egui::Shape,title:Rect,fill:Color32,best:&mut Option<Rect>) {
+            match shape {
+                egui::Shape::Rect(r) if r.fill==fill && r.rect.contains_rect(title) => {
+                    let area=|rect:Rect|rect.width()*rect.height();
+                    if best.is_none_or(|b|area(r.rect)<area(b)) { *best=Some(r.rect); }
+                }
+                egui::Shape::Vec(shapes)=>{for s in shapes {find(s,title,fill,best);}}
+                _=>(),
+            }
+        }
+        let mut best=None;
+        for shape in shapes {find(&shape.shape,title_bounds,fill,&mut best);}
+        best.unwrap_or_else(||panic!("painted card missing: {title}"))
+    }
+
+    pub(crate) fn no_overlap(first:Rect,second:Rect,paired:bool) {
+        if paired {
+            assert!(first.right()<=second.left()+1.0 && (first.top()-second.top()).abs()<8.0,
+                "desktop panels overlap/misalign: {first:?}, {second:?}");
+        } else {
+            assert!(first.bottom()<=second.top()+1.0 && (first.left()-second.left()).abs()<12.0,
+                "stacked panels overlap/misalign: {first:?}, {second:?}");
+        }
+    }
+
+    pub(crate) fn in_card(panel:Rect,text:Rect) {
+        assert!(panel.expand(1.0).contains_rect(text),"text outside own card: {text:?} / {panel:?}");
+    }
+}
+
+#[cfg(test)]
 mod hourly_token_tests {
     use super::*;
     fn hour(hour: &str, prompt_tokens: Option<u64>, completion_tokens: Option<u64>) -> HourView {
         HourView { hour:hour.into(), requests:1, errors:0, prompt_tokens, completion_tokens }
     }
+    #[test]
+    fn resource_details_pair_on_desktop_and_stack_narrow_in_both_themes() {
+        use super::compact_layout_test_support as layout;
+        let snap=Snapshot {version:"fixture".into(),total_requests:303_000_000,
+            providers:vec![crate::gateway::ProviderView {name:"provider-with-a-long-production-channel-identity".into(),computed_status:"healthy".into(),..Default::default()}],
+            ..Default::default()};
+        let rtk=RtkView {enabled:true,attempted:403_000_000,replaced:100_000_000,
+            unchanged_or_failed:303_000_000,saved_chars:1_303_000_000,elapsed_ms:1500,requests:83_000_000};
+        for dark in [false,true] {
+            for (width,paired) in [(1600.0,true),(1280.0,true),(900.0,false),(500.0,false)] {
+                let ctx=egui::Context::default();
+                theme::apply_light(&ctx);
+                theme::set_graphite(&ctx,dark);
+                let frame=ctx.run_ui(egui::RawInput {screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(width,1200.0))),..Default::default()},|ui| {
+                    g::scope(ui,|ui|resource_details(ui,&snap,Some(&rtk)));
+                });
+                let health=layout::card(&frame.shapes,i18n::t("健康快照"),dark);
+                let compression=layout::card(&frame.shapes,i18n::t("RTK 压缩累计统计"),dark);
+                layout::no_overlap(health,compression,paired);
+                for label in ["403,000,000","303,000,000","1,303,000,000","1.5s"] {
+                    layout::in_card(compression,layout::text(&frame.shapes,label));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_channel_and_model_labels_keep_status_and_token_value_visible() {
+        use super::compact_layout_test_support as layout;
+        let provider="very-long-production-channel-with-an-explicit-provider-identity";
+        let model="organization/very-long-reasoning-model-name-extended-production-variant";
+        let snap=Snapshot {ok:true,providers:vec![crate::gateway::ProviderView {name:provider.into(),
+            computed_status:"healthy".into(),..Default::default()}],..Default::default()};
+        let usage=UsageView {models:vec![crate::gateway::ModelUsage {model_id:model.into(),provider:provider.into(),
+            total_tokens:303_456_789,requests:123_456,..Default::default()}],..Default::default()};
+        for dark in [false,true] {
+            for width in [1600.0,900.0] {
+                let ctx=egui::Context::default();
+                theme::apply_light(&ctx);
+                theme::set_graphite(&ctx,dark);
+                let frame=ctx.run_ui(egui::RawInput {screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(width,800.0))),..Default::default()},|ui| {
+                    g::scope(ui,|ui|{
+                        channel_overview(ui,&snap);
+                        ui.add_space(8.0);
+                        model_distribution(ui,Some(&usage));
+                    });
+                });
+                let channels=layout::card(&frame.shapes,i18n::t("渠道健康"),dark);
+                let models=layout::card(&frame.shapes,i18n::t("模型分布"),dark);
+                layout::no_overlap(channels,models,false);
+                let (status,_)=provider_status_meta("healthy");
+                layout::text_in(&frame.shapes,status,Some(channels));
+                layout::text_in(&frame.shapes,&fmt_tokens(Some(303_456_789)),Some(models));
+                assert_eq!(usage.models[0].model_id,model);
+                assert_eq!(usage.models[0].provider,provider);
+            }
+        }
+    }
+
     #[test]
     fn rtk_ratio_is_replaced_attempts_not_character_savings() {
         assert_eq!(rtk_effective_attempt_ratio(10, 4), "40.0%");

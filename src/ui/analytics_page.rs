@@ -4,12 +4,14 @@
 use crate::kernel::i18n;
 use crate::gateway::{AnalyticsView, ModelUsageDay, Snapshot, TaskView};
 use crate::theme::*;
-use crate::widgets::{ago, data_table, fmt_latency, fmt_num, fmt_uptime, short};
+use crate::widgets::{ago, data_table, fmt_latency, fmt_num, fmt_uptime};
 use super::trace_page::observation_skin::{
     self as skin, badge, bar_chart, card, divider, fetch_freshness, hbar, kv,
     muted, page_header, primary_button, section_title, segmented, stat_grid,
 };
-use egui::{Align, Frame, Label, Layout, Margin, RichText, Ui, Vec2};
+use egui::{Align, Frame, Label, Layout, Margin, RichText, Ui};
+#[cfg(test)]
+use egui::Vec2;
 use egui_extras::Column;
 
 #[derive(Default)]
@@ -122,6 +124,55 @@ fn tab_usage(
     ]);
     ui.add_space(14.0);
 
+    // Seven buckets and seven daily rows fit a shared row on a desktop.
+    // Reserve the full width for the denser 24-hour chart below.
+    week_request_overview(ui, history);
+    ui.add_space(10.0);
+
+    {
+            card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                section_title(ui, i18n::t("近 24 小时"), i18n::t("按小时聚合"));
+                ui.add_space(8.0);
+                fetch_freshness(ui, &history.hours);
+                let items: Vec<(String, f32, f32)> = history.hours.value.as_deref().unwrap_or(&[])
+                    .iter()
+                    .map(|h| {
+                        (
+                            h.hour.get(11..).unwrap_or(&h.hour).to_string(),
+                            h.requests as f32,
+                            h.errors as f32,
+                        )
+                    })
+                    .collect();
+                bar_chart(ui, &items, 165.0, BLUE, RED);
+            });
+    }
+}
+
+// Pair only when both panels have their readable minimum width; no fixed
+// 300px height or manual column arithmetic. Both themes use the same rhythm.
+fn responsive_pair(ui: &mut Ui, min_width: f32,
+    left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
+    if ui.available_width() >= min_width {
+        ui.columns(2, |panels| {
+            left(&mut panels[0]);
+            right(&mut panels[1]);
+        });
+    } else {
+        left(ui);
+        ui.add_space(10.0);
+        right(ui);
+    }
+}
+
+fn week_request_overview(ui: &mut Ui, history: &crate::gateway::UsageHistory) {
+    responsive_pair(ui, 1040.0,
+        |ui| week_request_chart(ui,history),
+        |ui| week_request_detail(ui,history));
+}
+
+fn week_request_chart(ui: &mut Ui, history: &crate::gateway::UsageHistory) {
     card(ui, |ui| {
         ui.set_width(ui.available_width());
         section_title(ui, i18n::t("近 7 天请求"), i18n::t("柱高 = 请求，红 = 错误"));
@@ -140,10 +191,11 @@ fn tab_usage(
                     .collect()
             })
             .unwrap_or_default();
-        bar_chart(ui, &items, 200.0, BLUE, RED);
+        bar_chart(ui, &items, 150.0, BLUE, RED);
     });
-    ui.add_space(14.0);
+}
 
+fn week_request_detail(ui: &mut Ui, history: &crate::gateway::UsageHistory) {
     card(ui, |ui| {
         ui.set_width(ui.available_width());
         section_title(ui, i18n::t("每日明细"), i18n::t("网关本地日期 · 请求 / 成功 / 错误 / Token"));
@@ -155,7 +207,21 @@ fn tab_usage(
         }
         let rows: Vec<&_> = days.iter().rev().collect();
         let w = ui.available_width();
-        data_table(ui, "ana_daily", &[Column::initial(w * 0.20), Column::initial(w * 0.17), Column::initial(w * 0.17), Column::initial(w * 0.17), Column::remainder()], 420.0)
+        if w < 450.0 {
+            for d in rows {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(&d.date);
+                    muted(ui, &format!("{} {}",i18n::t("请求"),fmt_num(d.requests)));
+                    muted(ui, &format!("{} {}",i18n::t("成功"),fmt_num(d.success)));
+                    ui.colored_label(skin::color(ui,if d.errors>0 {RED}else{TEXT_MUTED}),
+                        format!("{} {}",i18n::t("错误"),fmt_num(d.errors)));
+                    muted(ui, &format!("Token {}",fmt_num(d.tokens())));
+                });
+            }
+            return;
+        }
+        let body_height=(rows.len() as f32*(30.0+ui.spacing().item_spacing.y)+8.0).min(300.0);
+        data_table(ui, "ana_daily", &[Column::initial(w * 0.20), Column::initial(w * 0.17), Column::initial(w * 0.17), Column::initial(w * 0.17), Column::remainder()], body_height)
             .header(30.0, |mut h| {
                 for t in [i18n::t("日期"), i18n::t("请求"), i18n::t("成功"), i18n::t("错误"), "token"] {
                     h.col(|ui| {
@@ -182,27 +248,6 @@ fn tab_usage(
                 });
             });
     });
-    ui.add_space(14.0);
-
-    {
-            card(ui, |ui| {
-                ui.set_width(ui.available_width());
-                section_title(ui, i18n::t("近 24 小时"), i18n::t("按小时聚合"));
-                ui.add_space(8.0);
-                fetch_freshness(ui, &history.hours);
-                let items: Vec<(String, f32, f32)> = history.hours.value.as_deref().unwrap_or(&[])
-                    .iter()
-                    .map(|h| {
-                        (
-                            h.hour.get(11..).unwrap_or(&h.hour).to_string(),
-                            h.requests as f32,
-                            h.errors as f32,
-                        )
-                    })
-                    .collect();
-                bar_chart(ui, &items, 200.0, BLUE, RED);
-            });
-    }
 }
 
 /// Uses persistent gateway day/model buckets, never the bounded request trace.
@@ -339,8 +384,8 @@ fn daily_model_usage(
                 });
             }
         } else {
-            // Do not draw empty column tracks below a short model result in graphite.
-            let body_height = if skin::dark(ui) { (rows.len() as f32 * 42.0 + 12.0).min(240.0) } else { 240.0 };
+            // Keep short model results compact in both themes.
+            let body_height = (rows.len() as f32 * 42.0 + 12.0).min(240.0);
             data_table(ui, "daily-model-usage", &[
                 Column::initial(w * 0.28), Column::initial(w * 0.10),
                 Column::initial(w * 0.11), Column::initial(w * 0.11),
@@ -526,55 +571,43 @@ fn tab_models(ui: &mut Ui, analytics: Option<&AnalyticsView>) {
     ]);
     ui.add_space(14.0);
 
-    ui.horizontal_top(|ui| {
-        let left_w = (ui.available_width() * 0.55).max(300.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(left_w, 300.0),
-            Layout::top_down(Align::Min),
-            |ui| {
-                card(ui, |ui| {
-                    ui.set_width(left_w - 30.0);
-                    section_title(ui, i18n::t("错误分类"), i18n::t("按上游返回归类"));
-                    ui.add_space(8.0);
-                    match analytics {
-                        Some(a) if !a.error_categories.is_empty() => {
-                            let max = a
-                                .error_categories
-                                .iter()
-                                .map(|(_, n)| *n)
-                                .max()
-                                .unwrap_or(0) as f32;
-                            for (k, n) in &a.error_categories {
-                                hbar(ui, k, *n as f32, max, RED);
-                            }
-                        }
-                        _ => muted(ui, i18n::t("暂无错误记录")),
+    responsive_pair(ui, 760.0, |ui| {
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_title(ui, i18n::t("错误分类"), i18n::t("按上游返回归类"));
+            ui.add_space(8.0);
+            match analytics {
+                Some(a) if !a.error_categories.is_empty() => {
+                    let max = a
+                        .error_categories
+                        .iter()
+                        .map(|(_, n)| *n)
+                        .max()
+                        .unwrap_or(0) as f32;
+                    for (k, n) in &a.error_categories {
+                        hbar(ui, k, *n as f32, max, RED);
                     }
-                });
-            },
-        );
-        ui.add_space(12.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(ui.available_width(), 300.0),
-            Layout::top_down(Align::Min),
-            |ui| {
-                card(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    section_title(ui, i18n::t("失败模型排行"), i18n::t("按错误次数排序"));
-                    ui.add_space(8.0);
-                    match analytics {
-                        Some(a) if !a.top_failing.is_empty() => {
-                            let max =
-                                a.top_failing.iter().map(|(_, n)| *n).max().unwrap_or(0) as f32;
-                            for (m, n) in a.top_failing.iter().take(12) {
-                                hbar(ui, &short(m, 22), *n as f32, max, AMBER);
-                            }
-                        }
-                        _ => muted(ui, i18n::t("暂无失败记录")),
+                }
+                _ => muted(ui, i18n::t("暂无错误记录")),
+            }
+        });
+    }, |ui| {
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_title(ui, i18n::t("失败模型排行"), i18n::t("按错误次数排序"));
+            ui.add_space(8.0);
+            match analytics {
+                Some(a) if !a.top_failing.is_empty() => {
+                    let max =
+                        a.top_failing.iter().map(|(_, n)| *n).max().unwrap_or(0) as f32;
+                    for (m, n) in a.top_failing.iter().take(12) {
+                        // Retain the actual identifier in the row tooltip in both themes.
+                        ui.scope(|ui|hbar(ui,m,*n as f32,max,AMBER)).response.on_hover_text(m);
                     }
-                });
-            },
-        );
+                }
+                _ => muted(ui, i18n::t("暂无失败记录")),
+            }
+        });
     });
     ui.add_space(14.0);
 
@@ -587,7 +620,16 @@ fn tab_models(ui: &mut Ui, analytics: Option<&AnalyticsView>) {
             muted(ui, i18n::t("暂无失败记录"));
             return;
         }
-        data_table(ui, "ana_fail", &[Column::auto(), Column::remainder()], 300.0)
+        let w=ui.available_width();
+        if w<350.0 {
+            for (model,count) in rows.iter().take(30) {
+                ui.add(Label::new(RichText::new(model.as_str()).strong()).truncate()).on_hover_text(model);
+                ui.colored_label(skin::color(ui,RED),fmt_num(*count));
+            }
+            return;
+        }
+        // A long model name must not take the numeric column's minimum.
+        data_table(ui, "ana_fail", &[Column::initial(w*0.68), Column::remainder()], (rows.len().min(30) as f32*28.0+8.0).min(300.0))
             .header(28.0, |mut h| {
                 for t in [i18n::t("模型"), i18n::t("错误次数")] {
                     h.col(|ui| {
@@ -599,7 +641,7 @@ fn tab_models(ui: &mut Ui, analytics: Option<&AnalyticsView>) {
                 body.rows(28.0, rows.len().min(30), |mut row| {
                     let (m, n) = &rows[row.index()];
                     row.col(|ui| {
-                        ui.add(Label::new(RichText::new(m.as_str()).size(12.0)).truncate());
+                        ui.add(Label::new(RichText::new(m.as_str()).size(12.0)).truncate()).on_hover_text(m);
                     });
                     row.col(|ui| {
                         ui.label(RichText::new(fmt_num(*n)).size(11.5).color(skin::color(ui, RED)));
@@ -632,10 +674,9 @@ fn tab_meta(ui: &mut Ui, snap: &Snapshot, analytics: Option<&AnalyticsView>) {
     ]);
     ui.add_space(14.0);
 
-    ui.horizontal(|ui| {
-        let cw = (ui.available_width() - 12.0) / 2.0;
+    responsive_pair(ui, 760.0, |ui| {
         card(ui, |ui| {
-            ui.set_width(cw - 30.0);
+            ui.set_width(ui.available_width());
             section_title(ui, i18n::t("元数据覆盖"), i18n::t("模型能力与价格已知比例"));
             ui.add_space(8.0);
             match analytics {
@@ -677,9 +718,9 @@ fn tab_meta(ui: &mut Ui, snap: &Snapshot, analytics: Option<&AnalyticsView>) {
                 None => muted(ui, i18n::t("正在读取…")),
             }
         });
-        ui.add_space(12.0);
+    }, |ui| {
         card(ui, |ui| {
-            ui.set_width(cw - 30.0);
+            ui.set_width(ui.available_width());
             section_title(ui, i18n::t("网关状态"), i18n::t("运行期累计"));
             ui.add_space(8.0);
             kv(ui, i18n::t("版本"), &snap.version);
@@ -741,6 +782,63 @@ mod daily_model_render_tests {
         let mut words = Vec::new();
         for shape in &frame.shapes { text_from_shape(&shape.shape, &mut words); }
         words
+    }
+
+    #[test]
+    fn weekly_summary_pairs_on_desktop_and_stacks_narrow_in_both_themes() {
+        use crate::dashboard_page::compact_layout_test_support as layout;
+        let mut history=crate::gateway::UsageHistory::new(crate::kernel::repaint::repaint_fn(|| {}));
+        history.week.value=Some((1..=7).map(|day|crate::gateway::DayView {
+            date:format!("2026-12-{day:02}"),requests:123_456,success:111_234,errors:12_222,
+            prompt_tokens:303_000_000,completion_tokens:456_789,
+        }).collect());
+        for dark in [false,true] {
+            for (width,paired) in [(1600.0,true),(1280.0,true),(900.0,false),(410.0,false)] {
+                let ctx=egui::Context::default();
+                crate::theme::apply_light(&ctx);
+                crate::theme::set_graphite(&ctx,dark);
+                let frame=ctx.run_ui(egui::RawInput { screen_rect:Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,Vec2::new(width,1000.0))),..Default::default() }, |ui| {
+                    crate::theme::graphite::scope(ui,|ui|week_request_overview(ui,&history));
+                });
+                let chart=layout::card(&frame.shapes,i18n::t("近 7 天请求"),dark);
+                let details=layout::card(&frame.shapes,i18n::t("每日明细"),dark);
+                layout::no_overlap(chart,details,paired);
+                let token=if width<450.0 {"Token 303,456,789"} else {"303,456,789"};
+                layout::in_card(details,layout::text(&frame.shapes,token));
+                let requests=if width<450.0 {format!("{} 123,456",i18n::t("请求"))} else {"123,456".into()};
+                layout::in_card(details,layout::text(&frame.shapes,&requests));
+            }
+        }
+    }
+
+    #[test]
+    fn long_failure_model_names_preserve_panel_bounds_and_exact_counts() {
+        use crate::dashboard_page::compact_layout_test_support as layout;
+        let a=AnalyticsView {error_total:1_234_567, error_categories:vec![("too_many_requests".into(),1_234_567)],
+            top_failing:vec![("provider/very-long-model-name-with-a-distinct-suffix-and-variant".into(),1_234_567)],
+            ..Default::default()};
+        for dark in [false,true] {
+            for width in [1600.0,900.0,500.0] {
+                let ctx=egui::Context::default();
+                crate::theme::apply_light(&ctx);
+                crate::theme::set_graphite(&ctx,dark);
+                let frame=ctx.run_ui(egui::RawInput {screen_rect:Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,Vec2::new(width,1200.0))),..Default::default()},|ui| {
+                    crate::theme::graphite::scope(ui,|ui|tab_models(ui,Some(&a)));
+                });
+                // Error-category KPI uses the same title. Use the chart's
+                // unique explanatory subtitle to identify its painted card.
+                let categories=layout::card(&frame.shapes,i18n::t("按上游返回归类"),dark);
+                let ranking=layout::card(&frame.shapes,i18n::t("失败模型排行"),dark);
+                layout::no_overlap(categories,ranking,width>=760.0);
+                let detail=layout::card(&frame.shapes,i18n::t("失败模型明细"),dark);
+                assert!(ranking.bottom()<=detail.top()+1.0 && categories.bottom()<=detail.top()+1.0);
+                // Exact 1,234,567 is present in the KPI; the detail row
+                // keeps the original u64, not the chart's float rendering.
+                layout::text_in(&frame.shapes,"1,234,567",Some(detail));
+            }
+        }
     }
 
     #[test]

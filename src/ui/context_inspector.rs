@@ -92,55 +92,31 @@ impl ContextInspectorUi {
                 "No joinable context samples (disabled, under threshold, or evicted from the log ring)."));
             return;
         }
-        show_context_panels(ui, data, &mut self.selected);
-    }
-}
-
-fn show_context_panels(ui: &mut Ui, data: &ContextInspectorData, selected: &mut Option<String>) {
-    // Recent requests are a compact index; give the detail the larger
-    // share on desktops. At narrower widths keep all detail in normal
-    // vertical order without forcing graphs or long identifiers to clip.
-    ui.add_space(8.0);
-    let width=ui.available_width();
-    if width>=1160.0 {
-        let content=(width-ui.spacing().item_spacing.x).max(1.0);
-        let left=content*0.35;
-        let right=content-left;
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(Vec2::new(left,0.0),Layout::top_down(Align::Min),|ui| {
-                ui.set_width(left);
-                show_sample_list(ui,data,selected);
-            });
-            ui.allocate_ui_with_layout(Vec2::new(right,0.0),Layout::top_down(Align::Min),|ui| {
-                ui.set_width(right);
-                show_selected(ui,data,selected.as_deref());
-            });
-        });
-    } else {
-        show_sample_list(ui,data,selected);
+        // Recent requests are a compact index; give the detail the larger
+        // share on desktops. At narrower widths keep all detail in normal
+        // vertical order without forcing graphs or long identifiers to clip.
         ui.add_space(8.0);
-        show_selected(ui,data,selected.as_deref());
+        let width=ui.available_width();
+        if width>=1160.0 {
+            let content=(width-ui.spacing().item_spacing.x).max(1.0);
+            let left=content*0.35;
+            let right=content-left;
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(Vec2::new(left,0.0),Layout::top_down(Align::Min),|ui| {
+                    ui.set_width(left);
+                    show_sample_list(ui,data,&mut self.selected);
+                });
+                ui.allocate_ui_with_layout(Vec2::new(right,0.0),Layout::top_down(Align::Min),|ui| {
+                    ui.set_width(right);
+                    show_selected(ui,data,self.selected.as_deref());
+                });
+            });
+        } else {
+            show_sample_list(ui,data,&mut self.selected);
+            ui.add_space(8.0);
+            show_selected(ui,data,self.selected.as_deref());
+        }
     }
-}
-
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-pub(crate) fn fixture_context(ui: &mut Ui) {
-    // Render the same index/detail panels without constructing a ContextInspectorUi worker.
-    let shape = ContextRoleShape { message_count: 128, plain_utf8_bytes: 100_000,
-        system_developer_bytes: 10_000, user_bytes: 20_000, assistant_bytes: 30_000,
-        tool_bytes: 40_000, other_role_bytes: 0, non_string_content: 2,
-        tool_call_messages: 3, declared_tools: Some(5) };
-    let after = ContextRoleShape { tool_bytes: 5_000, plain_utf8_bytes: 65_000, ..shape.clone() };
-    let id = "flow-01234567-89ab-cdef-0123-456789abcdef".to_owned();
-    let data = ContextInspectorData {
-        observations: vec![ContextObservation { observation_id: id.clone(),
-            time_utc: "2026-12-23T23:00:00Z".into(), before: shape, after,
-            rtk_enabled: true, attempts: vec![gateway::ContextAttempt {
-                index: 1, normalized_pair: Some((100_000, 80_000)), verified_upstream_terminal: true,
-            }] }], unmatched_attempts: 1, capped: false,
-    };
-    let mut selected = Some(id);
-    show_context_panels(ui, &data, &mut selected);
 }
 
 fn show_sample_list(ui:&mut Ui, data:&ContextInspectorData, selected:&mut Option<String>) {
@@ -219,6 +195,28 @@ fn composition(ui: &mut Ui, shape: &ContextRoleShape) {
     }
 }
 
+// The selected request already compares before/after roles above. Keep its
+// four structure counters as two meaningful groups (messages vs tools) on
+// sufficient width, and a plain ordered list on smaller surfaces.
+fn structural_counts(ui: &mut Ui, o: &ContextObservation) {
+    let count = |n: Option<u64>| n.map(fmt_num).unwrap_or_else(|| "—".into());
+    let rows = [
+        format!("{}: {} → {}", tr("消息数","Messages"), fmt_num(o.before.message_count), fmt_num(o.after.message_count)),
+        format!("{}: {} → {}", tr("非字符串内容数","Non-string contents"), fmt_num(o.before.non_string_content), fmt_num(o.after.non_string_content)),
+        format!("{}: {} → {}", tr("工具调用消息数","Tool-call messages"), fmt_num(o.before.tool_call_messages), fmt_num(o.after.tool_call_messages)),
+        format!("{}: {} → {}", tr("声明工具数","Declared tools"), count(o.before.declared_tools), count(o.after.declared_tools)),
+    ];
+    if ui.available_width() >= 660.0 {
+        ui.columns(2, |cols| {
+            for (col, group) in cols.iter_mut().zip(rows.chunks_exact(2)) {
+                for row in group { col.label(row.as_str()); }
+            }
+        });
+    } else {
+        for row in &rows { ui.label(row.as_str()); }
+    }
+}
+
 fn show_observation(ui: &mut Ui, o: &ContextObservation) {
     skin::card(ui,|ui| {
         ui.set_width(ui.available_width());
@@ -241,13 +239,7 @@ fn show_observation(ui: &mut Ui, o: &ContextObservation) {
             ui.strong(tr("RTK 前", "Before RTK")); composition(ui,&o.before);
             ui.strong(tr("RTK 后", "After RTK")); composition(ui,&o.after);
         }
-        for (label,b,a) in [
-            (tr("消息数","Messages"),o.before.message_count,o.after.message_count),
-            (tr("非字符串内容数","Non-string contents"),o.before.non_string_content,o.after.non_string_content),
-            (tr("工具调用消息数","Tool-call messages"),o.before.tool_call_messages,o.after.tool_call_messages),
-        ] { ui.label(format!("{label}: {} → {}",fmt_num(b),fmt_num(a))); }
-        let count=|n:Option<u64>| n.map(fmt_num).unwrap_or_else(||"—".into());
-        ui.label(format!("{}: {} → {}",tr("声明工具数","Declared tools"),count(o.before.declared_tools),count(o.after.declared_tools)));
+        structural_counts(ui, o);
     });
     skin::card(ui,|ui| {
         ui.set_width(ui.available_width());
@@ -338,6 +330,50 @@ mod tests {
                 layout::text_in(&frame.shapes,&format!("{} 1,024,000 B",tr("RTK 前","Before RTK")),Some(detail));
                 assert_eq!(state.selected.as_deref(),Some(id.as_str()));
                 assert!(state.worker.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn context_structure_counts_pair_by_meaning_and_preserve_unknown_distinct_from_zero() {
+        use crate::dashboard_page::compact_layout_test_support as layout;
+        let id = "flow-01234567-89ab-cdef-0123-456789abcdef".to_owned();
+        let before = ContextRoleShape { declared_tools: None, ..plain() };
+        let after = ContextRoleShape { declared_tools: Some(0), ..plain() };
+        for dark in [false, true] {
+            for (width, paired) in [(1600.0, true), (900.0, true), (500.0, false)] {
+                let mut state = ContextInspectorUi::default();
+                state.selected = Some(id.clone());
+                state.data = Some(ContextInspectorData {
+                    observations: vec![ContextObservation {
+                        observation_id: id.clone(), time_utc: "2026-12-24 01:00:00 UTC".into(),
+                        before: before.clone(), after: after.clone(), rtk_enabled: true, attempts: Vec::new(),
+                    }],
+                    unmatched_attempts: 0, capped: false,
+                });
+                let ctx = egui::Context::default();
+                crate::theme::apply_light(&ctx);
+                crate::theme::set_graphite(&ctx, dark);
+                let frame = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 1500.0))),
+                    ..Default::default(),
+                }, |ui| {
+                    crate::theme::graphite::scope(ui, |ui| state.show(ui, ""));
+                });
+                let card = layout::card(&frame.shapes, tr("选中请求 · 纯 UTF-8 字节构成", "Selected request · plain UTF-8 byte composition"), dark);
+                let messages = layout::text_in(&frame.shapes, &format!("{}: 128 → 128", tr("消息数", "Messages")), Some(card));
+                let contents = layout::text_in(&frame.shapes, &format!("{}: 2 → 2", tr("非字符串内容数", "Non-string contents")), Some(card));
+                let calls = layout::text_in(&frame.shapes, &format!("{}: 3 → 3", tr("工具调用消息数", "Tool-call messages")), Some(card));
+                let tools = layout::text_in(&frame.shapes, &format!("{}: — → 0", tr("声明工具数", "Declared tools")), Some(card));
+                assert!(messages.bottom() <= contents.top()+1.0 && calls.bottom() <= tools.top()+1.0);
+                if paired {
+                    assert!(messages.right() <= calls.left()+1.0 && contents.right() <= tools.left()+1.0);
+                    assert!((messages.top()-calls.top()).abs()<8.0 && (contents.top()-tools.top()).abs()<8.0);
+                } else {
+                    assert!(contents.bottom() <= calls.top()+1.0);
+                }
+                assert_eq!(state.selected.as_deref(), Some(id.as_str()));
+                assert!(state.worker.is_none()); // render only, no network
             }
         }
     }

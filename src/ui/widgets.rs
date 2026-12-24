@@ -272,10 +272,33 @@ pub fn stat_card(ui: &mut Ui, width: f32, label: &str, value: &str, sub: &str, c
         });
 }
 
-/// Shared adaptive stat-card layout, based on logical content width.
+/// Choose columns from real painted text widths, not a viewport-size guess.
+/// The outside inset is supplied by the actual card renderer (including its stroke).
+/// Values remain at their original font size. Descriptive text may wrap, but
+/// never forces all other cards to span the full window just because it is long.
+pub(crate) fn stat_columns(ui: &Ui, cards: &[(&str, String, String, Color32)],
+    value_font: FontId, frame_inset: f32) -> usize {
+    let text_width = |text: &str, font: FontId| {
+        ui.painter().layout_no_wrap(text.to_owned(), font, Color32::WHITE).size().x
+    };
+    let min_outer = cards.iter().map(|(label, value, sub, _)| {
+        let label_width = text_width(label, FontId::proportional(12.5)).min(240.0);
+        let sub_width = text_width(sub, FontId::proportional(11.5)).min(240.0);
+        (text_width(value, value_font.clone()).max(label_width).max(sub_width) + frame_inset + 4.0)
+            .max(200.0)
+    }).fold(200.0_f32, f32::max);
+    let gap = ui.spacing().item_spacing.x;
+    let width = ui.available_width();
+    let preferred = if cards.len() == 3 { 3 } else { cards.len().min(4) };
+    [preferred, 2, 1].into_iter()
+        .find(|&n| n > 0 && n <= cards.len().max(1)
+            && width >= min_outer * n as f32 + gap * (n as f32 - 1.0))
+        .unwrap_or(1)
+}
+
+/// Shared adaptive stat-card layout using the existing Light card renderer.
 pub fn stat_grid(ui: &mut Ui, cards: &[(&str, String, String, Color32)]) {
-    let cols = if ui.available_width() >= 860.0 { 4 }
-        else if ui.available_width() >= 360.0 { 2 } else { 1 };
+    let cols = stat_columns(ui, cards, FontId::proportional(24.0), 30.0);
     for row in cards.chunks(cols) {
         ui.columns(cols, |columns| {
             for (i, (label, value, sub, color)) in row.iter().enumerate() {
@@ -287,25 +310,53 @@ pub fn stat_grid(ui: &mut Ui, cards: &[(&str, String, String, Color32)]) {
     }
 }
 
-/// 页头：大标题 + 副标题 + 右侧操作区
-pub fn page_header(ui: &mut Ui, title: &str, subtitle: &str, right: impl FnOnce(&mut Ui)) {
-    // Keep page actions visible when a long subtitle or DPI scaling reduces width.
-    if ui.available_width() < 760.0 {
-        ui.label(RichText::new(title).size(25.0).strong().color(TEXT));
-        ui.label(RichText::new(subtitle).small().color(TEXT_MUTED));
-        ui.add_space(4.0);
+/// Page heading and action lane shared by both styles. Allocate only the
+/// measured title/subtitle width that fits beside a flexible wrapped action lane.
+/// Render the action closure once; measuring labels must not replay operations.
+pub(crate) fn page_header_with(ui: &mut Ui, title: &str, subtitle: &str,
+    title_size: f32, ink: Color32, muted_ink: Color32, right: impl FnOnce(&mut Ui)) {
+    let title_px = ui.painter().layout_no_wrap(
+        title.to_owned(), FontId::proportional(title_size), ink).size().x;
+    let subtitle_px = ui.painter().layout_no_wrap(
+        subtitle.to_owned(), egui::TextStyle::Small.resolve(ui.style()), muted_ink).size().x;
+    let width = ui.available_width();
+    let gap = ui.spacing().item_spacing.x;
+    let min_heading = (title_px + 4.0).clamp(220.0, 340.0);
+    const MIN_ACTION_LANE: f32 = 320.0;
+    let heading = |ui: &mut Ui| {
+        ui.add(Label::new(RichText::new(title).size(title_size).strong().color(ink)).wrap());
+        if !subtitle.is_empty() {
+            ui.add(Label::new(RichText::new(subtitle).small().color(muted_ink)).wrap());
+        }
+    };
+    if width < min_heading + MIN_ACTION_LANE + gap {
+        heading(ui);
         ui.horizontal_wrapped(right);
     } else {
-        ui.horizontal(|ui| {
-            let title_width = (ui.available_width() * 0.64).max(240.0);
-            ui.allocate_ui_with_layout(Vec2::new(title_width, 42.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(title_width);
-                ui.label(RichText::new(title).size(25.0).strong().color(TEXT));
-                ui.label(RichText::new(subtitle).small().color(TEXT_MUTED));
+        let max_heading = (width * 0.66).min(width - MIN_ACTION_LANE - gap).max(min_heading);
+        let heading_width = (title_px.max(subtitle_px) + 4.0).clamp(min_heading, max_heading);
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(Vec2::new(heading_width, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(heading_width);
+                heading(ui);
             });
-            ui.with_layout(Layout::right_to_left(Align::Center), right);
+            // Use the remaining width rather than replaying action widgets to
+            // measure them. Even if a translation grows, actions can wrap.
+            let action_width = ui.available_width().max(0.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(action_width, ui.spacing().interact_size.y),
+                Layout::right_to_left(Align::Center).with_main_wrap(true),
+                |ui| {
+                    ui.set_width(action_width);
+                    right(ui);
+                });
         });
     }
+}
+
+/// 页头：大标题 + 副标题 + 右侧操作区
+pub fn page_header(ui: &mut Ui, title: &str, subtitle: &str, right: impl FnOnce(&mut Ui)) {
+    page_header_with(ui, title, subtitle, 25.0, TEXT, TEXT_MUTED, right);
 }
 
 /// 小节标题 + 说明
@@ -596,9 +647,19 @@ pub const PAGE_PAD_X: i8 = 28;
 /// 页面上下页边距（px）
 pub const PAGE_PAD_Y: i8 = 14;
 
+/// Shared horizontal page inset. Scale only the whitespace, not text or
+/// controls, and avoid taking 56 points from the compact content width.
+pub(crate) fn page_margin_x(ui: &Ui) -> i8 {
+    let width = ui.available_width();
+    if !width.is_finite() { return PAGE_PAD_X; }
+    let compact = 14.0;
+    (compact + ((width - 600.0) / 600.0).clamp(0.0, 1.0) * (f32::from(PAGE_PAD_X) - compact))
+        .round() as i8
+}
+
 /// 页面外框：`egui::Frame` 统一页边距，不再每页手写 `Margin { .. }`。
-pub fn page_frame() -> Frame {
-    Frame::new().inner_margin(Margin::symmetric(PAGE_PAD_X, PAGE_PAD_Y))
+pub fn page_frame(ui: &Ui) -> Frame {
+    Frame::new().inner_margin(Margin::symmetric(page_margin_x(ui), PAGE_PAD_Y))
 }
 
 /// 页面骨架：页边距 + 纵向滚动。
@@ -611,7 +672,7 @@ pub fn page(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 /// 同 [`page`]，但页面级滚动条可见性由调用方决定。
 /// `AlwaysHidden` = 不显示页面滚动条（滚轮滚动仍可用）。
 pub fn page_v(ui: &mut Ui, scrollbar: ScrollBarVisibility, add: impl FnOnce(&mut Ui)) {
-    page_frame().show(ui, |ui| {
+    page_frame(ui).show(ui, |ui| {
         ui.style_mut().spacing.scroll = ScrollStyle::floating();
         ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -765,4 +826,157 @@ pub fn compact<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         add(ui)
     })
     .inner
+}
+
+#[cfg(test)]
+mod shared_layout_tests {
+    use super::*;
+    use crate::ui::trace_page::observation_skin;
+
+    // Look at the actual paint output, not at a hypothetical column calculation.
+    fn text_rect(shapes: &[egui::epaint::ClippedShape], exact: &str) -> Rect {
+        fn visit(shape: &egui::Shape, clip: Rect, exact: &str, found: &mut Vec<Rect>) {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == exact => {
+                    let bounds = t.galley.rect.translate(t.pos.to_vec2());
+                    assert!(!t.galley.elided, "elided label: {exact}");
+                    assert!(clip.expand(1.0).contains_rect(bounds), "clipped label: {exact}, {bounds:?} vs {clip:?}");
+                    found.push(bounds);
+                }
+                egui::Shape::Vec(children) => {
+                    for child in children { visit(child, clip, exact, found); }
+                }
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for shape in shapes { visit(&shape.shape, shape.clip_rect, exact, &mut found); }
+        assert_eq!(found.len(), 1, "expected exactly one visible label: {exact}");
+        found[0]
+    }
+
+    fn containing_card(shapes: &[egui::epaint::ClippedShape], title: Rect, fill: Color32) -> Rect {
+        fn visit(shape: &egui::Shape, title: Rect, fill: Color32, best: &mut Option<Rect>) {
+            match shape {
+                egui::Shape::Rect(r) if r.fill == fill && r.rect.contains_rect(title) => {
+                    let area = |rect: Rect| rect.width() * rect.height();
+                    if best.is_none_or(|old| area(r.rect) < area(old)) { *best = Some(r.rect); }
+                }
+                egui::Shape::Vec(children) => {
+                    for child in children { visit(child, title, fill, best); }
+                }
+                _ => {}
+            }
+        }
+        let mut best = None;
+        for shape in shapes { visit(&shape.shape, title, fill, &mut best); }
+        best.expect("painted KPI card")
+    }
+
+    fn input(width: f32) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1200.0))),
+            ..Default::default()
+        }
+    }
+
+    fn context(dark: bool) -> egui::Context {
+        let ctx = egui::Context::default();
+        crate::theme::apply_light(&ctx);
+        crate::theme::set_graphite(&ctx, dark);
+        ctx
+    }
+
+    #[test]
+    fn shared_kpi_grid_measures_exact_large_values_in_both_themes() {
+        let cards = [
+            ("Total accumulated input tokens", "1,303,000,000".to_owned(), "Input requests".to_owned(), BLUE),
+            ("Total accumulated output tokens", "4,503,223,011".to_owned(), "Output requests".to_owned(), GREEN),
+            ("Successful request count", "83,123,456".to_owned(), String::new(), TEXT),
+            ("Upstream failure count", "429".to_owned(), "Known recorded errors".to_owned(), RED),
+        ];
+        for dark in [false, true] {
+            for width in [1600.0, 900.0, 500.0] {
+                let ctx = context(dark);
+                let frame = ctx.run_ui(input(width), |ui| {
+                    crate::theme::graphite::scope(ui, |ui| observation_skin::stat_grid(ui, &cards));
+                });
+                let fill = if dark { crate::theme::graphite::CARD } else { CARD };
+                let mut bounds = Vec::new();
+                for (title, value, _, _) in &cards {
+                    let label = text_rect(&frame.shapes, title);
+                    let panel = containing_card(&frame.shapes, label, fill);
+                    let number = text_rect(&frame.shapes, value);
+                    assert!(panel.expand(1.0).contains_rect(number), "number outside own KPI card: {number:?} vs {panel:?}");
+                    for previous in &bounds {
+                        let intersection = panel.intersect(*previous);
+                        assert!(intersection.width() <= 1.0 || intersection.height() <= 1.0,
+                            "KPI cards overlap at width {width}: {panel:?} vs {previous:?}");
+                    }
+                    bounds.push(panel);
+                }
+                if width == 1600.0 {
+                    assert!(bounds.windows(2).all(|pair| (pair[0].top()-pair[1].top()).abs() < 3.0));
+                } else if width == 500.0 {
+                    assert!(bounds.last().unwrap().top() > bounds[0].bottom() - 1.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_page_header_wraps_actions_without_hiding_or_duplicate_dispatch() {
+        let title = "Gateway models and reliability statistics";
+        let subtitle = "Detailed observations of independent controls, configuration revisions, failure history and upstream service availability";
+        let actions = ["Refresh available model catalogue", "Pause diagnostic polling", "Inspect last recorded response"];
+        for dark in [false, true] {
+            for width in [1600.0, 900.0, 500.0] {
+                let ctx = context(dark);
+                let mut calls = 0;
+                let frame = ctx.run_ui(input(width), |ui| {
+                    crate::theme::graphite::scope(ui, |ui| observation_skin::page_header(ui, title, subtitle, |ui| {
+                        calls += 1;
+                        for action in actions { let _ = ui.button(action); }
+                    }));
+                });
+                assert_eq!(calls, 1, "action closure must not be replayed to measure its size");
+                let heading = text_rect(&frame.shapes, title);
+                let explanation = text_rect(&frame.shapes, subtitle);
+                let mut prior_actions = Vec::new();
+                for action in actions {
+                    let label = text_rect(&frame.shapes, action);
+                    for other in [heading, explanation].into_iter().chain(prior_actions.iter().copied()) {
+                        let intersection = label.intersect(other);
+                        assert!(intersection.width() <= 1.0 || intersection.height() <= 1.0, "page header overlaps {action}");
+                    }
+                    if width == 500.0 {
+                        assert!(label.top() >= explanation.bottom()-1.0, "compact action must follow the heading");
+                    } else if width == 1600.0 {
+                        assert!(label.left() >= heading.right()-1.0, "wide action lane must stay after title");
+                    }
+                    prior_actions.push(label);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn responsive_page_frame_retains_content_width_in_both_themes() {
+        for dark in [false, true] {
+            for (width, expected) in [(500.0, 14), (900.0, 21), (1600.0, 28)] {
+                let ctx = context(dark);
+                let _ = ctx.run_ui(input(width), |ui| {
+                    crate::theme::graphite::scope(ui, |ui| {
+                        let available = ui.available_width();
+                        let pad = page_margin_x(ui);
+                        assert!((i16::from(pad) - expected).abs() <= 1, "unexpected responsive inset");
+                        page_frame(ui).show(ui, |ui| {
+                            assert!((ui.available_width() - (available - 2.0 * f32::from(pad))).abs() <= 2.0,
+                                "content width must account for only the shared inset");
+                        });
+                    });
+                });
+            }
+        }
+    }
 }

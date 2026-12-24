@@ -69,10 +69,7 @@ fn section_title(ui: &mut Ui, title: &str, hint: &str) {
 
 fn page_header(ui: &mut Ui, title: &str, render: impl FnOnce(&mut Ui)) {
     if !graphite(ui) { return widgets::page_header(ui, title, "", render); }
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(title).size(23.0).strong().color(g::TEXT));
-        ui.with_layout(Layout::right_to_left(Align::Center), render);
-    });
+    widgets::page_header_with(ui, title, "", 23.0, g::TEXT, g::TEXT_MUTED, render);
     ui.add_space(4.0);
 }
 
@@ -117,8 +114,7 @@ fn stat_card(ui: &mut Ui, width: f32, label: &str, value: &str, sub: &str, color
 
 fn stat_grid(ui: &mut Ui, stats: &[(&str, String, String, Color32)]) {
     if !graphite(ui) { return widgets::stat_grid(ui, stats); }
-    let columns = if ui.available_width() >= 850.0 { 4 }
-        else if ui.available_width() >= 360.0 { 2 } else { 1 };
+    let columns = widgets::stat_columns(ui, stats, egui::FontId::monospace(28.0), 34.0).max(1);
     for row in stats.chunks(columns) {
         ui.columns(columns, |panels| {
             for (index, (label, value, sub, color)) in row.iter().enumerate() {
@@ -200,28 +196,8 @@ pub fn show(
         } else {
             metric_grid(ui, usage);
         }
-        if ui.available_width() >= 930.0 {
-            let width = ui.available_width() - ui.spacing().item_spacing.x;
-            ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(Vec2::new(width * 0.58, 0.0), Layout::top_down(Align::Min), |ui| {
-                    usage_overview(ui, *range, usage, history, usage_loaded_at);
-                });
-                ui.allocate_ui_with_layout(Vec2::new(width * 0.42, 0.0), Layout::top_down(Align::Min), |ui| {
-                    channel_overview(ui, snap);
-                });
-            });
-        } else {
-            usage_overview(ui, *range, usage, history, usage_loaded_at);
-            ui.add_space(8.0);
-            channel_overview(ui, snap);
-        }
-        ui.add_space(8.0);
-        model_distribution(ui, usage);
+        dashboard_blocks(ui, snap, *range, usage, history, usage_loaded_at, rtk);
         ui.add_space(10.0);
-        ui.collapsing(i18n::t("资源与服务状态"), |ui| {
-            gateway_summary(ui, snap);
-            resource_details(ui, snap, rtk);
-        });
         ui.collapsing(i18n::t("活跃度"), |ui| {
             section_title(ui, i18n::t("近365天活跃统计"), "");
             activity_metrics(ui, history.year.value.as_deref());
@@ -232,51 +208,70 @@ pub fn show(
     (refresh, range_changed, heat_changed)
 }
 
-// Native-only screenshot cases render the actual production card functions, not imitations.
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-pub(crate) fn fixture_day(ui: &mut Ui) {
-    let history = crate::gateway::UsageHistory::new(crate::kernel::repaint::repaint_fn(|| {}));
-    let usage = UsageView { range: DashboardRange::Day,
-        summary: crate::gateway::UsageSummary {
-            requests: 123_456, success: 111_234, errors: 12_222, total_tokens: 303_456_789,
-            reported_tokens: 300_000_000, estimated_tokens: 3_456_789,
-            ..Default::default()
-        }, ..Default::default()
-    };
-    usage_overview(ui, DashboardRange::Day, Some(&usage), &history, None);
-}
-
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-fn synthetic_snapshot() -> Snapshot {
-    Snapshot { ok: true, version: "fixture".into(), total_requests: 303_000_000,
-        providers: vec![crate::gateway::ProviderView {
-            name: "synthetic-long-channel-with-explicit-provider-identity".into(),
-            computed_status: "healthy".into(), status: "healthy".into(),
-            available_keys: 3, total_keys: 4, models_count: 123, ..Default::default()
-        }], ..Default::default()
+// Independent stacks on desktop: usage and model distribution share the
+// wider lane; gateway health and optional resource details form the other.
+// Never switch widths as the model count changes. On smaller windows use
+// the original single-column reading order.
+fn dashboard_blocks(
+    ui: &mut Ui,
+    snap: &Snapshot,
+    range: DashboardRange,
+    usage: Option<&UsageView>,
+    history: &crate::gateway::UsageHistory,
+    usage_loaded_at: Option<std::time::Instant>,
+    rtk: Option<&RtkView>,
+) {
+    // A stable scope keeps the existing collapsing widget's state when it
+    // moves between the desktop lane and the narrow stack.
+    let resource_scope = ui.make_persistent_id("dashboard_resource_foldout_scope");
+    if ui.available_width() >= 1160.0 {
+        let width = ui.available_width() - ui.spacing().item_spacing.x;
+        ui.horizontal_top(|ui| {
+            // An actual finite max-rect hint lets the dense nested scroll area
+            // size its viewport; only the child's used min_rect is allocated.
+            ui.allocate_ui_with_layout(Vec2::new(width * 0.62, 500.0), Layout::top_down(Align::Min), |ui| {
+                usage_overview(ui, range, usage, history, usage_loaded_at);
+                ui.add_space(8.0);
+                model_distribution(ui, usage);
+            });
+            ui.allocate_ui_with_layout(Vec2::new(width * 0.38, 500.0), Layout::top_down(Align::Min), |ui| {
+                channel_overview(ui, snap);
+                if snap.ok {
+                    ui.add_space(8.0);
+                    health_snapshot(ui, snap);
+                }
+                ui.add_space(8.0);
+                resource_foldout(ui, resource_scope, snap, rtk, snap.ok);
+            });
+        });
+    } else {
+        usage_overview(ui, range, usage, history, usage_loaded_at);
+        ui.add_space(8.0);
+        channel_overview(ui, snap);
+        ui.add_space(8.0);
+        model_distribution(ui, usage);
+        ui.add_space(10.0);
+        resource_foldout(ui, resource_scope, snap, rtk, false);
     }
 }
 
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-pub(crate) fn fixture_health(ui: &mut Ui) {
-    let snap = synthetic_snapshot();
-    let rtk = RtkView { enabled: true, attempted: 403_000_000, replaced: 100_000_000,
-        unchanged_or_failed: 303_000_000, saved_chars: 1_303_000_000, elapsed_ms: 1500,
-        requests: 83_000_000 };
-    resource_details(ui, &snap, Some(&rtk));
-}
-
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-pub(crate) fn fixture_labels(ui: &mut Ui) {
-    let snap = synthetic_snapshot();
-    let usage = UsageView { models: vec![crate::gateway::ModelUsage {
-        model_id: "synthetic/very-long-reasoning-model-name-extended-example:fixture-only".into(),
-        provider: snap.providers[0].name.clone(), total_tokens: 303_456_789,
-        requests: 123_456, ..Default::default()
-    }], ..Default::default() };
-    channel_overview(ui, &snap);
-    ui.add_space(8.0);
-    model_distribution(ui, Some(&usage));
+fn resource_foldout(ui: &mut Ui, scope: egui::Id, snap: &Snapshot, rtk: Option<&RtkView>, health_visible: bool) {
+    // This is the same disclosure widget in either lane. Its id is independent
+    // of the parent column so changing the window width does not close it.
+    ui.scope_builder(egui::UiBuilder::new().id(scope), |ui| {
+        ui.collapsing(i18n::t("资源与服务状态"), |ui| {
+            if snap.ok {
+                gateway_summary(ui, snap);
+            } else {
+                muted(ui, i18n::t("当前网关状态未确认"));
+            }
+            if snap.ok && !health_visible {
+                resource_details(ui, snap, rtk);
+            } else if let Some(rtk) = rtk {
+                rtk_card(ui, Some(rtk));
+            }
+        });
+    });
 }
 
 // ── ③ 统计范围 ───────────────────────────────────────────────────────
@@ -334,7 +329,6 @@ fn usage_overview(
     usage_loaded_at: Option<std::time::Instant>,
 ) {
     section_card(ui, |ui| {
-        ui.set_min_height(190.0);
         if range == DashboardRange::Day {
             section_title(ui, i18n::t("今日 Token 构成"), i18n::t("今日按网关本地日期统计。"));
             if let Some(view) = usage {
@@ -433,7 +427,6 @@ fn draw_daily_tokens(ui: &mut Ui, days: &[DayView]) {
 
 fn channel_overview(ui: &mut Ui, snap: &Snapshot) {
     section_card(ui, |ui| {
-        ui.set_min_height(190.0);
         section_title(ui, i18n::t("渠道健康"), "");
         if !snap.ok {
             muted(ui, i18n::t("当前网关状态未确认"));
@@ -455,18 +448,73 @@ fn channel_overview(ui: &mut Ui, snap: &Snapshot) {
         let mut providers: Vec<_> = snap.providers.iter().collect();
         providers.sort_by(|a, b| rank(&a.computed_status).cmp(&rank(&b.computed_status))
             .then_with(|| a.name.cmp(&b.name)));
-        for provider in providers.iter().take(5) {
-            let (status, color) = provider_status_meta(&provider.computed_status);
-            let color = ink(ui, color);
-            ui.horizontal_wrapped(|ui| {
+        if providers.len() > 5 {
+            // Keep the anomaly-first sort, but let the user reach every channel.
+            // Virtualized rows bound paint work even if a configuration is large.
+            ui.scope_builder(egui::UiBuilder::new().id(egui::Id::new("dashboard_channel_health_rows_scope")), |ui| {
+                let mut scroll_style = egui::style::ScrollStyle::solid();
+                scroll_style.dormant_handle_opacity = 0.75;
+                scroll_style.dormant_background_opacity = 0.25;
+                let stacked = ui.available_width() - scroll_style.allocated_width() < 190.0;
+                ui.style_mut().spacing.scroll = scroll_style;
+                let line_height = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Body));
+                let gap = ui.spacing().item_spacing.y;
+                let row_height = if stacked { line_height * 2.0 + gap } else { line_height };
+                egui::ScrollArea::vertical()
+                    .id_salt("dashboard_channel_health_rows")
+                    .max_height(row_height * 5.0 + gap * 4.0)
+                    .min_scrolled_height(0.0)
+                    .auto_shrink([false, true])
+                    .scroll_bar_visibility(egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                    .show_rows(ui, row_height, providers.len(), |ui, rows| {
+                        for provider in &providers[rows] {
+                            dense_channel_row(ui, provider, stacked, row_height);
+                        }
+                    });
+            });
+            muted(ui, &i18n::tf("{} 个渠道", &[&providers.len()]));
+        } else {
+            for provider in providers {
+                let (status, color) = provider_status_meta(&provider.computed_status);
+                let color = ink(ui, color);
+                ui.horizontal_wrapped(|ui| {
+                    status_dot(ui, color);
+                    ui.add(Label::new(RichText::new(&provider.name).strong()).truncate()).on_hover_text(&provider.name);
+                    ui.colored_label(color, status);
+                });
+                ui.add_space(2.0);
+            }
+        }
+    });
+}
+
+// Keep virtualized rows exactly the height advertised to show_rows. In a
+// normal lane reserve the status width before truncating the channel ID;
+// at exceptionally narrow widths use a two-line identity/status row.
+fn dense_channel_row(ui: &mut Ui, provider: &crate::gateway::ProviderView, stacked: bool, row_height: f32) {
+    let (status, color) = provider_status_meta(&provider.computed_status);
+    let color = ink(ui, color);
+    let name = |ui: &mut Ui| {
+        ui.add(Label::new(RichText::new(&provider.name).strong()).truncate()).on_hover_text(&provider.name);
+    };
+    let status_row = |ui: &mut Ui| {
+        status_dot(ui, color);
+        ui.colored_label(color, status);
+    };
+    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), row_height), Layout::top_down(Align::Min), |ui| {
+        ui.set_min_height(row_height);
+        if stacked {
+            name(ui);
+            ui.horizontal(status_row);
+        } else {
+            let status_width = ui.painter().layout_no_wrap(status.to_owned(),
+                egui::TextStyle::Body.resolve(ui.style()), color).size().x.ceil() + 4.0;
+            ui.horizontal(|ui| {
                 status_dot(ui, color);
-                ui.add(Label::new(RichText::new(&provider.name).strong()).truncate()).on_hover_text(&provider.name);
+                let name_width = (ui.available_width() - status_width - ui.spacing().item_spacing.x).max(1.0);
+                ui.add_sized([name_width,18.0], Label::new(RichText::new(&provider.name).strong()).truncate()).on_hover_text(&provider.name);
                 ui.colored_label(color, status);
             });
-            ui.add_space(2.0);
-        }
-        if providers.len() > 5 {
-            muted(ui, &i18n::tf("显示 {} / {} 条", &[&5, &providers.len()]));
         }
     });
 }
@@ -1071,12 +1119,35 @@ fn model_distribution(ui: &mut Ui, usage: Option<&UsageView>) {
             });
         });
         ui.add_space(6.0);
-        for m in &top {
-            let label = match sort {
-                DistSort::Tokens => fmt_tokens(Some(m.total_tokens)),
-                DistSort::Requests => fmt_num(m.requests),
-            };
-            dist_row(ui, &m.model_id, &m.provider, val(m, sort), max, &label);
+        let rows = |ui: &mut Ui| {
+            for m in &top {
+                let label = match sort {
+                    DistSort::Tokens => fmt_tokens(Some(m.total_tokens)),
+                    DistSort::Requests => fmt_num(m.requests),
+                };
+                dist_row(ui, &m.model_id, &m.provider, val(m, sort), max, &label);
+            }
+        };
+        if top.len() > 6 {
+            // Keep the title and sort controls outside the scroll viewport.
+            // Only dense lists have an inner scroll; sparse rows stay natural.
+            // Native wheel behavior passes scrolling to the page at either edge.
+            let row_height = ui.spacing().interact_size.y.max(18.0) + ui.spacing().item_spacing.y;
+            ui.scope_builder(egui::UiBuilder::new().id(egui::Id::new("dashboard_model_distribution_rows_scope")), |ui| {
+                let mut scroll_style = egui::style::ScrollStyle::solid();
+                scroll_style.dormant_handle_opacity = 0.75;
+                scroll_style.dormant_background_opacity = 0.25;
+                ui.style_mut().spacing.scroll = scroll_style;
+                egui::ScrollArea::vertical()
+                    .id_salt(("dashboard_model_distribution_rows", sort.index()))
+                    .max_height(row_height * 6.0)
+                    .min_scrolled_height(0.0)
+                    .auto_shrink([false, true])
+                    .scroll_bar_visibility(egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                    .show(ui, rows);
+            });
+        } else {
+            rows(ui);
         }
     });
 }
@@ -1343,6 +1414,327 @@ mod hourly_token_tests {
                 layout::text_in(&frame.shapes,&fmt_tokens(Some(303_456_789)),Some(models));
                 assert_eq!(usage.models[0].model_id,model);
                 assert_eq!(usage.models[0].provider,provider);
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_channel_card_uses_content_height_and_preserves_rows() {
+        use super::compact_layout_test_support as layout;
+        for dark in [false,true] {
+            for width in [1600.0,900.0] {
+                for (ok,count) in [(false,1usize),(true,0),(true,1),(true,3),(true,7)] {
+                    let providers=(0..count).map(|i|crate::gateway::ProviderView {
+                        name:format!("fixture-channel-{i:02}"),computed_status:"healthy".into(),
+                        ..Default::default()
+                    }).collect();
+                    let snap=Snapshot {ok,providers,..Default::default()};
+                    let ctx=egui::Context::default();
+                    theme::apply_light(&ctx);
+                    theme::set_graphite(&ctx,dark);
+                    let frame=ctx.run_ui(egui::RawInput {screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(width,800.0))),
+                        ..Default::default()},|ui| g::scope(ui,|ui|channel_overview(ui,&snap)));
+                    let panel=layout::card(&frame.shapes,i18n::t("渠道健康"),dark);
+                    if !ok || count<=3 {
+                        assert!(panel.height()<170.0,"sparse channel panel retained empty height: {panel:?}");
+                    } else {
+                        assert!(panel.height()>=190.0,"dense channel companion height changed: {panel:?}");
+                    }
+                    if !ok {
+                        layout::text_in(&frame.shapes,i18n::t("当前网关状态未确认"),Some(panel));
+                    } else if count==0 {
+                        layout::text_in(&frame.shapes,i18n::t("暂无渠道"),Some(panel));
+                    } else {
+                        for i in 0..count.min(5) {
+                            layout::text_in(&frame.shapes,&format!("fixture-channel-{i:02}"),Some(panel));
+                        }
+                        let (status,_)=provider_status_meta("healthy");
+                        layout::text_in(&frame.shapes,status,Some(panel));
+                        if count>5 {
+                            layout::text_in(&frame.shapes,&i18n::tf("{} 个渠道",&[&count]),Some(panel));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Render the real dashboard entry point, not a stand-alone formula.
+    // Both themes and both viewport sizes must keep the same controls and
+    // model values, with stable lanes regardless of how many rows arrive.
+    #[test]
+    fn modular_dashboard_pairs_independent_lanes_and_preserves_controls() {
+        use super::compact_layout_test_support as layout;
+        fn has_text(shape:&egui::Shape,label:&str)->bool {
+            match shape {
+                egui::Shape::Text(t)=>t.galley.text()==label,
+                egui::Shape::Vec(shapes)=>shapes.iter().any(|s|has_text(s,label)),
+                _=>false,
+            }
+        }
+        for dark in [false,true] {
+            for (width,height,paired) in [(1600.0,1000.0,true),(900.0,1100.0,false)] {
+                let mut model_widths=Vec::new();
+                for (ok,count) in [(true,1usize),(true,4),(false,1)] {
+                    let snap=Snapshot {ok,version:"fixture".into(),total_requests:77,
+                        providers:vec![crate::gateway::ProviderView {
+                            name:"fixture-channel".into(),computed_status:"healthy".into(),..Default::default()
+                        }],..Default::default()};
+                    let usage=UsageView {
+                        range:DashboardRange::Day,summary:crate::gateway::UsageSummary {
+                            total_tokens:2_100_000_000,reported_tokens:2_000_000_000,estimated_tokens:100_000_000,
+                            requests:1_303_000_000,success:1_302_000_000,errors:1_000_000,..Default::default()
+                        },
+                        models:(0..count).map(|i|crate::gateway::ModelUsage {
+                            model_id:format!("fixture-model-{i:02}"),provider:"fixture-channel".into(),
+                            total_tokens:303_456_789 - i as u64 * 10_000_000,requests:123_456 - i as u64 * 100,
+                            ..Default::default()
+                        }).collect(),..Default::default()
+                    };
+                    let mut range=DashboardRange::Day;
+                    let mut heat=HeatRange::Week;
+                    let history=crate::gateway::UsageHistory::new(crate::kernel::repaint::repaint_fn(||{}));
+                    let ctx=egui::Context::default();
+                    theme::apply_light(&ctx);
+                    theme::set_graphite(&ctx,dark);
+                    let frame=ctx.run_ui(egui::RawInput {
+                        screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(width,height))),
+                        ..Default::default()
+                    },|ui| {
+                        let _=show(ui,&snap,Some(&usage),&history,false,None,None,None,None,&mut range,&mut heat,None);
+                    });
+                    let cards=&frame.shapes;
+                    // The shared KPI column policy must preserve the full numeric
+                    // value in the real Dashboard, not only in isolated widgets.
+                    let requests_kpi=layout::card(cards,i18n::t("请求数"),dark);
+                    layout::text_in(cards,"1,303,000,000",Some(requests_kpi));
+                    let overview=layout::card(cards,i18n::t("今日 Token 构成"),dark);
+                    let models=layout::card(cards,i18n::t("模型分布"),dark);
+                    let channel=layout::card(cards,i18n::t("渠道健康"),dark);
+                    if paired {
+                        layout::no_overlap(overview,channel,true);
+                        layout::no_overlap(overview,models,false);
+                        assert!(models.right()<=channel.left()+1.0,"model lane crosses status lane");
+                        assert!(models.width()>800.0 && models.width()<1100.0,"desktop model lane: {models:?}");
+                        if ok {
+                            let health=layout::card(cards,i18n::t("健康快照"),dark);
+                            layout::no_overlap(channel,health,false);
+                            assert!(models.right()<=health.left()+1.0,"health overlaps model lane");
+                            assert!(layout::text(cards,i18n::t("资源与服务状态")).top()>=health.bottom()-1.0);
+                        }
+                    } else {
+                        layout::no_overlap(overview,channel,false);
+                        layout::no_overlap(channel,models,false);
+                        assert!(models.width()>800.0 && models.width()<=width+2.0);
+                    }
+                    for control in [i18n::t("仪表盘"),i18n::t("刷新"),i18n::t("资源与服务状态"),i18n::t("活跃度")] {
+                        layout::text(cards,control);
+                    }
+                    for period in DashboardRange::ALL {
+                        layout::text(cards,period.label());
+                    }
+                    layout::text_in(cards,"Token",Some(models));
+                    layout::text_in(cards,i18n::t("请求数"),Some(models));
+                    for row in &usage.models {
+                        layout::text_in(cards,&row.model_id,Some(models));
+                        layout::text_in(cards,&fmt_tokens(Some(row.total_tokens)),Some(models));
+                    }
+                    if ok {
+                        let (status,_)=provider_status_meta("healthy");
+                        layout::text_in(cards,status,Some(channel));
+                    } else {
+                        layout::text_in(cards,i18n::t("当前网关状态未确认"),Some(channel));
+                        assert!(!cards.iter().any(|s|has_text(&s.shape,i18n::t("健康快照"))),
+                            "unconfirmed gateway displayed a live health snapshot");
+                    }
+                    assert_eq!(range,DashboardRange::Day);
+                    assert_eq!(heat,HeatRange::Week);
+                    model_widths.push(models.width());
+                }
+                assert!((model_widths[0]-model_widths[1]).abs()<=2.0,
+                    "model refresh resized the lane: {model_widths:?}");
+            }
+            verify_dense_dashboard_lists(dark);
+        }
+    }
+
+    // Use actual painted row bounds and an actual wheel event. A scroll
+    // viewport must not merely clip away dense rows or move its header.
+    fn verify_dense_dashboard_lists(dark:bool) {
+        use super::compact_layout_test_support as layout;
+        fn visible(shape:&egui::Shape,clip:Rect,label:&str,panel:Rect)->Option<Rect> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text()==label && !t.galley.elided => {
+                    let bounds=t.galley.rect.translate(t.pos.to_vec2());
+                    (panel.expand(1.0).contains_rect(bounds) && clip.expand(1.0).contains_rect(bounds)).then_some(bounds)
+                }
+                egui::Shape::Vec(shapes)=>shapes.iter().find_map(|s|visible(s,clip,label,panel)),
+                _=>None,
+            }
+        }
+        fn row(frame:&egui::FullOutput,label:&str,panel:Rect)->Option<Rect> {
+            frame.shapes.iter().find_map(|s|visible(&s.shape,s.clip_rect,label,panel))
+        }
+        let snap=Snapshot {ok:true,providers:(0..12).map(|i|crate::gateway::ProviderView {
+            name:format!("scroll-channel-{i:02}"),
+            computed_status:if i==11 {"unhealthy".into()}else{"healthy".into()},
+            ..Default::default()
+        }).collect(),..Default::default()};
+        let usage=UsageView {range:DashboardRange::Day,models:(0..12).map(|i|crate::gateway::ModelUsage {
+            model_id:format!("scroll-model-{i:02}"),provider:"scroll-channel-00".into(),
+            total_tokens:303_456_789 - i as u64 * 1_000_000,requests:123_456 - i as u64 * 100,
+            ..Default::default()
+        }).collect(),..Default::default()};
+        let history=crate::gateway::UsageHistory::new(crate::kernel::repaint::repaint_fn(||{}));
+        for (width,height) in [(1600.0,1000.0),(900.0,1100.0)] {
+            let ctx=egui::Context::default();
+            theme::apply_light(&ctx);
+            theme::set_graphite(&ctx,dark);
+            let mut range=DashboardRange::Day;
+            let mut heat=HeatRange::Week;
+            let mut render=|width:f32,height:f32,events:Vec<egui::Event>| {
+                ctx.run_ui(egui::RawInput {screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(width,height))),
+                    events,..Default::default()},|ui| {
+                    let _=show(ui,&snap,Some(&usage),&history,false,None,None,None,None,&mut range,&mut heat,None);
+                })
+            };
+            let first=render(width,height,Vec::new());
+            let channels=layout::card(&first.shapes,i18n::t("渠道健康"),dark);
+            let models=layout::card(&first.shapes,i18n::t("模型分布"),dark);
+            let top_channel=row(&first,"scroll-channel-11",channels).expect("anomaly-first channel not visible");
+            let top_healthy=row(&first,"scroll-channel-00",channels).expect("next sorted channel not visible");
+            assert!(top_channel.bottom()<=top_healthy.top()+1.0,"anomaly ordering changed");
+            let (unhealthy,_)=provider_status_meta("unhealthy");
+            layout::text_in(&first.shapes,unhealthy,Some(channels));
+            let total=i18n::tf("{} 个渠道",&[&12]);
+            layout::text_in(&first.shapes,&total,Some(channels));
+            assert!(row(&first,"scroll-channel-10",channels).is_none(),"dense channel rows exceeded viewport");
+            let top_model=row(&first,"scroll-model-00",models).expect("top model not visible");
+            assert!(row(&first,"scroll-model-11",models).is_none(),"dense model rows exceeded viewport");
+            // Native phased trackpad input applies the delta synchronously.
+            // A lone discrete Move would retain a smoothed residual and can
+            // intentionally scroll the outer page after reaching an inner edge.
+            let wheel=|phase,delta|egui::Event::MouseWheel {unit:egui::MouseWheelUnit::Point,
+                delta,phase,modifiers:egui::Modifiers::NONE};
+            render(width,height,vec![egui::Event::PointerMoved(top_channel.center()),
+                wheel(egui::TouchPhase::Start,Vec2::ZERO),wheel(egui::TouchPhase::Move,Vec2::new(0.0,-2000.0))]);
+            render(width,height,vec![wheel(egui::TouchPhase::End,Vec2::ZERO)]);
+            let frame=render(width,height,Vec::new());
+            let current=layout::card(&frame.shapes,i18n::t("渠道健康"),dark);
+            let current_models=layout::card(&frame.shapes,i18n::t("模型分布"),dark);
+            assert!(row(&frame,"scroll-channel-10",current).is_some(),"scroll did not reach last sorted channel");
+            layout::text_in(&frame.shapes,&total,Some(current));
+            assert!((current.top()-channels.top()).abs()<=2.0,"channel header moved");
+            let still_top=row(&frame,"scroll-model-00",current_models).expect("channel scroll moved independent model list");
+            assert!((still_top.top()-top_model.top()).abs()<=2.0);
+            render(width,height,vec![egui::Event::PointerMoved(still_top.center()),
+                wheel(egui::TouchPhase::Start,Vec2::ZERO),wheel(egui::TouchPhase::Move,Vec2::new(0.0,-2000.0))]);
+            render(width,height,vec![wheel(egui::TouchPhase::End,Vec2::ZERO)]);
+            let frame=render(width,height,Vec::new());
+            let current_models=layout::card(&frame.shapes,i18n::t("模型分布"),dark);
+            let current_channels=layout::card(&frame.shapes,i18n::t("渠道健康"),dark);
+            assert!(row(&frame,"scroll-model-11",current_models).is_some(),"scroll did not reach twelfth model");
+            assert!(row(&frame,"scroll-channel-10",current_channels).is_some(),"model scroll moved independent channel list");
+            assert!((current_models.top()-models.top()).abs()<=2.0,"model header moved");
+            layout::text_in(&frame.shapes,"Token",Some(current_models));
+            layout::text_in(&frame.shapes,i18n::t("请求数"),Some(current_models));
+            // The same logical inner lists survive the desktop/narrow lane move.
+            let (next_w,next_h)=if width==1600.0 {(900.0,1100.0)}else{(1600.0,1000.0)};
+            let resized=render(next_w,next_h,Vec::new());
+            let channels=layout::card(&resized.shapes,i18n::t("渠道健康"),dark);
+            let models=layout::card(&resized.shapes,i18n::t("模型分布"),dark);
+            assert!(row(&resized,"scroll-channel-10",channels).is_some(),"channel offset lost on resize");
+            assert!(row(&resized,"scroll-model-11",models).is_some(),"model offset lost on resize");
+        }
+    }
+
+    // Exercise the original clickable disclosure through a resize of the
+    // actual dashboard, rather than relying on an id equality assertion.
+    // Also test the independent RTK data while the gateway is unconfirmed:
+    // the disclosure must show its real counts, not synthesize gateway zeros.
+    #[test]
+    fn modular_dashboard_resource_disclosure_survives_width_change() {
+        use super::compact_layout_test_support as layout;
+        fn count(shape:&egui::Shape,label:&str)->usize {
+            match shape {
+                egui::Shape::Text(t)=>if t.galley.text()==label {1}else{0},
+                egui::Shape::Vec(shapes)=>shapes.iter().map(|s|count(s,label)).sum(),
+                _=>0,
+            }
+        }
+        fn assert_open(frame:&egui::FullOutput,dark:bool,ok:bool,width:f32,height:f32) {
+            if ok {
+                layout::text(&frame.shapes,i18n::t("供应商"));
+                assert_eq!(frame.shapes.iter().map(|s|count(&s.shape,i18n::t("健康快照"))).sum::<usize>(),1,
+                    "confirmed health snapshot duplicated in expanded resource disclosure");
+            } else {
+                let compression=layout::card(&frame.shapes,i18n::t("RTK 压缩累计统计"),dark);
+                let channel=layout::card(&frame.shapes,i18n::t("渠道健康"),dark);
+                assert!(compression.top()>=channel.bottom()-1.0 && compression.right()<=width+1.0 && compression.bottom()<=height+1.0,
+                    "expanded RTK block overlaps channel or exceeds viewport: {compression:?} vs {channel:?}");
+                for label in ["403,000,000","303,000,000","1,303,000,000","1.5s"] {
+                    layout::text_in(&frame.shapes,label,Some(compression));
+                }
+                let unconfirmed=i18n::t("当前网关状态未确认");
+                assert_eq!(frame.shapes.iter().map(|s|count(&s.shape,unconfirmed)).sum::<usize>(),2,
+                    "unconfirmed state must be visible both in channel and expanded resource disclosure");
+                for label in [i18n::t("健康快照"),i18n::t("供应商"),i18n::t("模型"),
+                    i18n::t("密钥"),i18n::t("路由策略"),"fixture-channel"] {
+                    assert_eq!(frame.shapes.iter().map(|s|count(&s.shape,label)).sum::<usize>(),0,
+                        "unconfirmed gateway fabricated live health/resource data: {label}");
+                }
+            }
+        }
+        for dark in [false,true] {
+            for (ok,rtk) in [
+                (true,None),
+                (false,Some(RtkView {enabled:true,attempted:403_000_000,replaced:100_000_000,
+                    unchanged_or_failed:303_000_000,saved_chars:1_303_000_000,elapsed_ms:1500,requests:83_000_000})),
+            ] {
+                let snap=Snapshot {ok,version:"fixture".into(),providers:vec![
+                    crate::gateway::ProviderView {name:"fixture-channel".into(),computed_status:"healthy".into(),..Default::default()}
+                ],..Default::default()};
+                let usage=UsageView {range:DashboardRange::Day,..Default::default()};
+                let history=crate::gateway::UsageHistory::new(crate::kernel::repaint::repaint_fn(||{}));
+                let ctx=egui::Context::default();
+                theme::apply_light(&ctx);
+                theme::set_graphite(&ctx,dark);
+                ctx.all_styles_mut(|style|style.animation_time=0.0);
+                let mut range=DashboardRange::Day;
+                let mut heat=HeatRange::Week;
+                let mut render=|width:f32,height:f32,events:Vec<egui::Event>| {
+                    ctx.run_ui(egui::RawInput {
+                        screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(width,height))),
+                        events,..Default::default()
+                    },|ui| {
+                        let _=show(ui,&snap,Some(&usage),&history,false,None,None,None,None,&mut range,&mut heat,rtk.as_ref());
+                    })
+                };
+                let first=render(1600.0,1000.0,Vec::new());
+                let pos=layout::text(&first.shapes,i18n::t("资源与服务状态")).center();
+                let pointer=|pressed|egui::Event::PointerButton {pos,button:egui::PointerButton::Primary,
+                    pressed,modifiers:egui::Modifiers::NONE};
+                render(1600.0,1000.0,vec![egui::Event::PointerMoved(pos),pointer(true)]);
+                render(1600.0,1000.0,vec![pointer(false)]);
+                let desktop=render(1600.0,1000.0,Vec::new());
+                assert_open(&desktop,dark,ok,1600.0,1000.0);
+                let narrow=render(900.0,1100.0,Vec::new());
+                assert_open(&narrow,dark,ok,900.0,1100.0);
+                let pos=layout::text(&narrow.shapes,i18n::t("资源与服务状态")).center();
+                let pointer=|pressed|egui::Event::PointerButton {pos,button:egui::PointerButton::Primary,
+                    pressed,modifiers:egui::Modifiers::NONE};
+                render(900.0,1100.0,vec![egui::Event::PointerMoved(pos),pointer(true)]);
+                render(900.0,1100.0,vec![pointer(false)]);
+                let desktop=render(1600.0,1000.0,Vec::new());
+                let channel=layout::card(&desktop.shapes,i18n::t("渠道健康"),dark);
+                if ok {
+                    let health=layout::card(&desktop.shapes,i18n::t("健康快照"),dark);
+                    layout::no_overlap(channel,health,false);
+                }
+                for label in [i18n::t("供应商"),i18n::t("RTK 压缩累计统计")] {
+                    assert_eq!(desktop.shapes.iter().map(|s|count(&s.shape,label)).sum::<usize>(),0,
+                        "closed disclosure reopened after resize: {label}");
+                }
             }
         }
     }

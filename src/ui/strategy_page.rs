@@ -176,8 +176,8 @@ pub fn show(
     let mut cancel = false;
     Frame::new()
         .inner_margin(Margin {
-            left: 28,
-            right: 28,
+            left: page_margin_x(ui),
+            right: page_margin_x(ui),
             top: 14,
             bottom: 20,
             ..Default::default()

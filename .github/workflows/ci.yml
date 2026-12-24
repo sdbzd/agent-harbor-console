@@ -30,46 +30,68 @@ jobs:
               $head -cnotmatch '^[0-9a-f]{40}$' -or $head -cne $env:EXPECTED_HEAD -or
               $env:EXPECTED_PR -cne '36' -or $env:EXPECTED_BASE_REF -cne 'stage/daily-usage-console-test-011-1' -or
               $env:EXPECTED_BASE_SHA -cne '0e2d681c3e6776332e45ff17ffed5d4c646c2383') {
-            throw 'Unexpected Test.16 repository or exact PR identity'
+            throw 'Unexpected Test.17 repository or exact PR identity'
           }
-          $actualParent = 'cb3b92916a56b2f7580f94729f94c25a5eeda74e'
+          # W is a normal two-parent integration wrapper over the existing diagnostic
+          # branch; P is the clean, single-parent production commit. Build only their
+          # identical reviewed tree, and identify the resulting binary by P, not W.
+          $diagnosticTip = '494cea55a0cc7756d3443b5201670322ea8e6c05'
+          $productionBase = '855d7fdb6e5ef286f2b225f13f183afe7e69757f'
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
-          if ($parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $actualParent -or
-              (git rev-parse "$actualParent^{tree}").Trim() -cne '2e687d7a59f324ade14a603887962856a84d3b7d') {
-            throw 'Unexpected Test.16 parent or validated Test.15 tree'
+          if ($parents.Count -ne 3 -or $parents[0] -cne $head -or
+              $parents[1] -cne $diagnosticTip -or $parents[2] -cnotmatch '^[0-9a-f]{40}$' -or
+              (git rev-parse "$diagnosticTip^{tree}").Trim() -cne '17783f46216e77809900ebdf1d3f2450c6907cea') {
+            throw 'Unexpected Test.17 two-parent integration wrapper or diagnostic lineage'
           }
-          $previous = @((git rev-list --parents -n 1 $actualParent).Trim() -split '\s+')
-          if ($previous.Count -ne 2 -or $previous[0] -cne $actualParent -or
-              $previous[1] -cne 'f26ee3027ecc7d5f8211dfdc1c1171e9dd7c7f15') {
-            throw 'Unexpected tested Test.15 source ancestry'
+          $production = $parents[2]
+          $productionParents = @((git rev-list --parents -n 1 $production).Trim() -split '\s+')
+          if ($productionParents.Count -ne 2 -or $productionParents[0] -cne $production -or
+              $productionParents[1] -cne $productionBase -or
+              (git rev-parse "$productionBase^{tree}").Trim() -cne 'ff8cabf6a18635428e6c0e0e604a852b1be1dfbd' -or
+              (git rev-parse "$production^{tree}").Trim() -cne (git rev-parse 'HEAD^{tree}').Trim()) {
+            throw 'Unexpected Test.17 clean production parent or wrapper/production tree mismatch'
           }
           $expectedBlobs = @{
-            'src/ui/analytics_page.rs' = 'f7d33d9b67234d61803a3ff2b3b763b59ba6889c'
-            'src/ui/dashboard_page.rs' = '8ddbdee64b7767a7bd7a8d6584fbfc50f6acf4b1'
-            'src/ui/context_inspector.rs' = '2b4924946e237a42a797d23913e2036e7c64a718'
+            'src/ui/analytics_page.rs' = '2410d5b75780252cfc5395d6698015db814cc117'
+            'src/ui/context_inspector.rs' = 'ac4ff906bc8985060043d41bbc9d66858c7743b6'
+            'src/ui/dashboard_page.rs' = 'c708b9fa6516b60bc6901531beca3666d3c7fec9'
+            'src/ui/keys_page.rs' = 'e214632c82e0131cb8c32b6dec3e84d47d2d45f8'
+            'src/ui/logs_page.rs' = 'c02d6006c4185b0274ada44ea84d8fd9ecaeaefc'
+            'src/ui/metadata_page.rs' = '307ac31d12593c95a38d730d8107cf379a7b3c4e'
+            'src/ui/playground_page.rs' = '2e5cedd48ed61ba01773200862cdfb0798f37ae5'
+            'src/ui/reliability_page.rs' = '1262c5d67d1aecd02e0eaa9dc23cc463d5415964'
+            'src/ui/settings_page.rs' = 'bf1fc12986a63cdc0f1542bd4a6f98467a2765e4'
+            'src/ui/strategy_page.rs' = '01f7f336fd25e5da93e4015941c812b22f2ec04e'
+            'src/ui/trace_page.rs' = 'd1789d0c46f14a62662b10ef9f04d98a626cfb34'
+            'src/ui/widgets.rs' = 'd4d96996e031d11bb881f33a7959e86f65b7c1f5'
           }
-          $changed = @(git diff --name-only --no-renames $actualParent $head)
+          # Compare P to the tested, clean main baseline, not W to its diagnostic
+          # first parent. This excludes every fixture-only or unrelated change.
+          $changed = @(git diff --name-only --no-renames $productionBase $production)
           $expectedPaths = @('.github/workflows/ci.yml') + @($expectedBlobs.Keys)
           if ($changed.Count -ne $expectedPaths.Count -or (Compare-Object $changed $expectedPaths -CaseSensitive)) {
-            throw 'Unexpected Test.16 candidate paths'
+            throw 'Unexpected Test.17 production candidate paths'
           }
           foreach ($item in $expectedBlobs.GetEnumerator()) {
             $entry = (git ls-tree HEAD -- $item.Key).Trim()
-            if ($entry -cne "100644 blob $($item.Value)`t$($item.Key)") {
-              throw "Unexpected independently reviewed Test.16 source: $($item.Key)"
+            if ($item.Value -cnotmatch '^[0-9a-f]{40}$' -or
+                $entry -cne "100644 blob $($item.Value)`t$($item.Key)") {
+              throw "Unexpected independently reviewed Test.17 source: $($item.Key)"
             }
           }
-          if ((git ls-tree HEAD -- '.github/workflows/ci.yml').Trim() -cnotmatch '^100644 blob [0-9a-f]{40}\t\.github/workflows/ci\.yml$' -or
+          if (@(git ls-tree HEAD -- 'src/fixture_capture.rs').Count -ne 0 -or
+              (git ls-tree HEAD -- '.github/workflows/ci.yml').Trim() -cnotmatch '^100644 blob [0-9a-f]{40}\t\.github/workflows/ci\.yml$' -or
               (git rev-parse 'HEAD:Cargo.toml').Trim() -cne '5b2983ffe70514e7c6de3f2ac965445690b77eba' -or
               (git rev-parse 'HEAD:Cargo.lock').Trim() -cne 'e3a7da744581e9468ffbb031fe10252063f6ef99' -or
               (git rev-parse 'HEAD:build.rs').Trim() -cne 'e490745c5231b0b1c4fe29ade9b78c40e78bf013' -or
               (git rev-parse 'HEAD:src/build_identity.rs').Trim() -cne 'f2301ee1a08b1c5ae26405ac65707a36cf5a9089' -or
               (git rev-parse 'HEAD:tests/fixtures/owned_core_fixture.rs.txt').Trim() -cne '3d2ec421cf1a9cda894f32c18ade04f9beede645') {
-            throw 'Test.16 changed audited package, dependency lock, identity or HTTP fixture'
+            throw 'Test.17 changed audited package, dependency lock, identity or HTTP fixture, or retained a diagnostic-only capture source'
           }
-          "HARBOR_BUILD_TAG=v0.1.2-test.16" | Add-Content -LiteralPath $env:GITHUB_ENV
-          "HARBOR_PACKAGE_SOURCE=$head" | Add-Content -LiteralPath $env:GITHUB_ENV
-          'Full Windows locked checks/tests and exact unpublished Test.16 build; compact responsive statistics panels, exact large-count display and non-overlapping card bounds in dark/light layouts. No Core, Key, settings, dependency or runtime changes.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          "HARBOR_BUILD_TAG=v0.1.2-test.17" | Add-Content -LiteralPath $env:GITHUB_ENV
+          "HARBOR_PACKAGE_SOURCE=$production" | Add-Content -LiteralPath $env:GITHUB_ENV
+          "Clean production P=$production; tested wrapper W=$head; identical tree=$((git rev-parse 'HEAD^{tree}').Trim())." | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          'Full Windows locked checks/tests and exact unpublished Test.17 build; reviewed stable modular UI layout and responsive data panels. No diagnostic fixture, Core, Key/Settings mutation behavior, dependency or routing change.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
       - run: rustup update stable
       - run: cargo +stable check --locked --all-targets
       - name: Run all Windows locked tests once and verify exact reviewed regression cases
@@ -80,22 +102,48 @@ jobs:
           $testLog = Join-Path $env:RUNNER_TEMP 'harbor-console-windows-tests.log'
           & cargo +stable test --locked --all-targets 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -FilePath $testLog
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($env:HARBOR_BUILD_TAG -ceq 'v0.1.2-test.16') {
+          if ($env:HARBOR_BUILD_TAG -ceq 'v0.1.2-test.17') {
             $reviewed = @(
+              'ui::keys_page::configured_key_tests::local_rows_are_file_only_masked_and_malformed_enabled_rejected',
+              'ui::keys_page::configured_key_tests::explicit_file_scope_rejects_changed_dir_and_unsafe_temp_without_writing_other_fixture',
+              'ui::keys_page::configured_key_tests::runtime_render_never_reads_or_merges_local_file_and_editor_has_no_runtime_rows',
+              'ui::keys_page::configured_key_tests::leaving_explicit_scope_discards_sensitive_drafts_and_local_rows',
+              'ui::keys_page::configured_key_tests::stale_rendered_provider_revision_and_periodic_reload_reject_same_name_edits',
+              'ui::dialogs::local_file_revision_tests::all_local_mutation_handlers_reject_stale_same_name_endpoint_or_key_revision',
+              'local_file_notice_never_schedules_runtime_refresh_but_runtime_receipt_does',
+              'ui::dialogs::local_file_revision_tests::inline_disabled_key_delete_fails_closed_without_writes',
+              'ui::dialogs::local_file_revision_tests::final_block_key_remove_keeps_typed_empty_lists_then_adds',
+              'ui::keys_page::configured_key_tests::annotated_adjacent_provider_rejects_toggle_without_any_file_write',
+              'ui::dialogs::local_file_revision_tests::add_channel_rejects_nonstring_plain_yaml_names_before_writes',
+              'ui::dialogs::local_file_revision_tests::add_channel_accepts_normal_plain_yaml_string_name',
               'ui::analytics_page::daily_model_render_tests::weekly_summary_pairs_on_desktop_and_stacks_narrow_in_both_themes',
               'ui::dashboard_page::hourly_token_tests::resource_details_pair_on_desktop_and_stack_narrow_in_both_themes',
               'ui::context_inspector::tests::sampled_request_index_is_compact_with_responsive_detail_in_both_themes',
               'ui::analytics_page::daily_model_render_tests::long_failure_model_names_preserve_panel_bounds_and_exact_counts',
-              'ui::dashboard_page::hourly_token_tests::long_channel_and_model_labels_keep_status_and_token_value_visible'
+              'ui::dashboard_page::hourly_token_tests::long_channel_and_model_labels_keep_status_and_token_value_visible',
+              'ui::dashboard_page::hourly_token_tests::sparse_channel_card_uses_content_height_and_preserves_rows',
+              'ui::dashboard_page::hourly_token_tests::modular_dashboard_pairs_independent_lanes_and_preserves_controls',
+              'ui::dashboard_page::hourly_token_tests::modular_dashboard_resource_disclosure_survives_width_change',
+              'ui::analytics_page::daily_model_render_tests::daily_model_calendar_and_selected_detail_share_available_width_without_losing_digits',
+              'ui::context_inspector::tests::context_structure_counts_pair_by_meaning_and_preserve_unknown_distinct_from_zero',
+              'ui::widgets::shared_layout_tests::shared_kpi_grid_measures_exact_large_values_in_both_themes',
+              'ui::widgets::shared_layout_tests::shared_page_header_wraps_actions_without_hiding_or_duplicate_dispatch',
+              'ui::widgets::shared_layout_tests::responsive_page_frame_retains_content_width_in_both_themes',
+              'ui::settings_page::settings_status_and_appearance_pair_wide_stack_narrow_without_clipping',
+              'ui::metadata_page::metadata_summary_cards_fit_narrow_and_keep_following_toolbar_spacing'
             )
+            if ($reviewed.Count -ne 27 -or @($reviewed | Where-Object { $_ -cmatch '^__' }).Count -ne 0 -or
+                @($reviewed | Sort-Object -Unique).Count -ne $reviewed.Count) {
+              throw 'Test.17 exact regression allowlist was not finalized or contains duplicates'
+            }
             $lines = Get-Content -LiteralPath $testLog
             foreach ($test in $reviewed) {
               $pattern = '^test ' + [regex]::Escape($test) + ' \.\.\. ok$'
               if (@($lines | Where-Object { $_ -cmatch $pattern }).Count -ne 1) {
-                throw "Exact reviewed Test.16 regression missing, duplicate or not passing: $test"
+                throw "Exact reviewed Test.17 regression missing, duplicate or not passing: $test"
               }
             }
-            "All $($reviewed.Count) exact reviewed Test.16 regressions passed in the single locked test invocation." | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+            "All $($reviewed.Count) exact reviewed Test.17 regressions passed in the single locked test invocation." | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
           }
       - name: Build Windows portable executable
         shell: pwsh
@@ -104,7 +152,7 @@ jobs:
           cargo +stable build --locked --release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke exact Windows Console release executable without opening a GUI
-        if: ${{ env.HARBOR_BUILD_TAG == 'v0.1.2-test.16' }}
+        if: ${{ env.HARBOR_BUILD_TAG == 'v0.1.2-test.17' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -143,7 +191,7 @@ jobs:
             ForEach-Object { "$($_.Hash.ToLowerInvariant())  fag-console.exe" } |
             Set-Content -Encoding ascii dist/SHA256SUMS.txt
           if ($env:HARBOR_PACKAGE_SOURCE) {
-            if ($env:HARBOR_BUILD_TAG -cne 'v0.1.2-test.16') { throw 'Unexpected Test channel version' }
+            if ($env:HARBOR_BUILD_TAG -cne 'v0.1.2-test.17') { throw 'Unexpected Test channel version' }
             $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath 'dist/fag-console.exe').Path)
             if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4d -or $bytes[1] -ne 0x5a) { throw 'Console is not a PE executable' }
             $pe = [BitConverter]::ToInt32($bytes, 60)

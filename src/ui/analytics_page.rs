@@ -1029,26 +1029,49 @@ mod daily_model_render_tests {
             assert!(compact_number_head(spec, false).chars().count() <= MODEL_USAGE_COMMON_COUNT.len());
         }
 
-        fn find_text(s: &egui::Shape, clip: Rect, expected: &str, panel: Rect, require_elided: bool) -> Option<Rect> {
+        // Galley::text() is the original (non-elided) input. The intrinsic
+        // size comes from the actual font before wrapping/truncating, and
+        // Label::truncate sets max_width to this cell's available width.
+        #[derive(Debug)]
+        struct TextPaint {
+            bounds: Rect,
+            clip: Rect,
+            elided: bool,
+            intrinsic: f32,
+            available: f32,
+            max_rows: usize,
+            break_anywhere: bool,
+        }
+        fn find_text(s: &egui::Shape, clip: Rect, expected: &str, panel: Rect) -> Option<TextPaint> {
             match s {
                 egui::Shape::Text(t) if t.galley.text() == expected => {
                     let bounds = t.galley.rect.translate(t.pos.to_vec2());
                     if !panel.expand(1.0).contains_rect(bounds) { return None; }
-                    assert!(clip.expand(1.0).contains_rect(bounds), "text escaped its own layout: {expected}");
-                    (!require_elided || t.galley.elided).then_some(bounds)
+                    Some(TextPaint {
+                        bounds, clip, elided: t.galley.elided,
+                        intrinsic: t.galley.intrinsic_size().x,
+                        available: t.galley.job.wrap.max_width,
+                        max_rows: t.galley.job.wrap.max_rows,
+                        break_anywhere: t.galley.job.wrap.break_anywhere,
+                    })
                 }
-                egui::Shape::Vec(xs) => xs.iter().find_map(|x| find_text(x, clip, expected, panel, require_elided)),
+                egui::Shape::Vec(xs) => xs.iter().find_map(|x| find_text(x, clip, expected, panel)),
                 _ => None,
             }
         }
-        fn text_bounds(frame: &egui::FullOutput, expected: &str, panel: Rect, require_elided: bool) -> Option<Rect> {
-            frame.shapes.iter().find_map(|s| find_text(&s.shape, s.clip_rect, expected, panel, require_elided))
+        fn text_paint(frame: &egui::FullOutput, expected: &str, panel: Rect) -> Option<TextPaint> {
+            frame.shapes.iter().find_map(|s| find_text(&s.shape, s.clip_rect, expected, panel))
         }
-        fn has_text(frame: &egui::FullOutput, expected: &str, panel: Rect, require_elided: bool) -> bool {
-            text_bounds(frame, expected, panel, require_elided).is_some()
+        fn has_text(frame: &egui::FullOutput, expected: &str, panel: Rect) -> bool {
+            text_paint(frame, expected, panel).is_some_and(|paint| {
+                assert!(paint.clip.expand(1.0).contains_rect(paint.bounds),
+                    "text escaped its own layout: {expected}; paint={paint:?}");
+                true
+            })
         }
 
         for dark in [false, true] {
+            let mut saw_narrow_or_paired_elision = false;
             for (width, paired) in [(1600.0, true), (1280.0, false), (900.0, false), (500.0, false)] {
                 let mut history = crate::gateway::UsageHistory::new(crate::kernel::repaint::repaint_fn(|| {}));
                 history.model_week.value = Some(ModelUsageWeek {
@@ -1086,8 +1109,8 @@ mod daily_model_render_tests {
                 let total = if paired { "4,603,456,789" } else { "4,603,456,789 Token" };
                 let calendar_total = layout::text_in(&frame.shapes, total, Some(calendar_region));
                 layout::text_in(&frame.shapes, date, Some(calendar_region));
-                let calendar_table = has_text(&frame, i18n::t("日期"), calendar_region, false);
-                let detail_table = has_text(&frame, i18n::t("模型 / 供应商"), detail_region, false);
+                let calendar_table = has_text(&frame, i18n::t("日期"), calendar_region);
+                let detail_table = has_text(&frame, i18n::t("模型 / 供应商"), detail_region);
                 if paired { assert!(calendar_table && detail_table, "wide pair lost a table"); }
                 if width == 500.0 { assert!(!calendar_table && !detail_table, "narrow layout must not clip columns"); }
                 if calendar_table {
@@ -1129,11 +1152,31 @@ mod daily_model_render_tests {
                 for provider in ["fixture-historical-a", "fixture-historical-zero", "fixture-attributed"] {
                     layout::text_in(&frame.shapes, provider, Some(detail_region));
                 }
-                let model_bounds = text_bounds(&frame, model, detail_region, true)
-                    .expect("long model not bounded by the detail panel");
+                let model_paint = text_paint(&frame, model, detail_region).unwrap_or_else(|| {
+                    let elsewhere = text_paint(&frame, model, Rect::EVERYTHING);
+                    panic!("long model not bounded by the detail panel: width={width}, dark={dark}, paired={paired}, panel={detail_region:?}, elsewhere={elsewhere:?}")
+                });
+                // The exact full name must be preserved in the galley's input
+                // and confined to this actual UI cell; it may fit unelided in
+                // a wide stacked detail table. Do not require false ellipsis.
+                assert!(model_paint.clip.expand(1.0).contains_rect(model_paint.bounds)
+                    && model_paint.available.is_finite() && model_paint.available > 0.0
+                    && model_paint.intrinsic.is_finite() && model_paint.intrinsic > 0.0
+                    && model_paint.max_rows == 1 && model_paint.break_anywhere,
+                    "model lost bounded truncate policy: width={width}, dark={dark}, paired={paired}, paint={model_paint:?}");
+                // egui rounds the actual glyph layout to pixels. A small
+                // boundary tolerance avoids mistaking rounding for clipping.
+                if model_paint.intrinsic > model_paint.available + 1.0 {
+                    assert!(model_paint.elided,
+                        "overflowing model not elided: width={width}, dark={dark}, paired={paired}, paint={model_paint:?}");
+                    if paired || width < 1280.0 { saw_narrow_or_paired_elision = true; }
+                } else if model_paint.intrinsic + 1.0 < model_paint.available {
+                    assert!(!model_paint.elided,
+                        "fitting model unnecessarily elided: width={width}, dark={dark}, paired={paired}, paint={model_paint:?}");
+                }
                 let provider_bounds = layout::text_in(&frame.shapes, "fixture-historical-a", Some(detail_region));
-                assert!(model_bounds.bottom() <= provider_bounds.top()+1.0,
-                    "model/provider competed for the same identity row");
+                assert!(model_paint.bounds.bottom() <= provider_bounds.top()+1.0,
+                    "model/provider competed for the same identity row: width={width}, dark={dark}, paired={paired}, paint={model_paint:?}, provider={provider_bounds:?}");
                 if !paired { assert!(calendar_total.bottom() <= detail.top()+1.0); }
                 assert_eq!(state.model_usage_date.as_deref(), Some(date));
                 assert!(state.model_usage_selection.is_none());
@@ -1153,8 +1196,9 @@ mod daily_model_render_tests {
                 layout::text_in(&today_frame.shapes, "fixture-today-other-day", Some(today_card));
                 let today_detail = i18n::tf("{} 模型用量", &[&"2026-12-16"]);
                 layout::text_in(&today_frame.shapes, &today_detail, Some(today_card));
-                assert!(!has_text(&today_frame, "fixture-historical-a", today_card, false));
+                assert!(!has_text(&today_frame, "fixture-historical-a", today_card));
             }
+            assert!(saw_narrow_or_paired_elision, "no measured narrow/paired model elision exercised: dark={dark}");
         }
     }
 

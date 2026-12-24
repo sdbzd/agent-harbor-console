@@ -35,12 +35,12 @@ jobs:
           # W is a normal two-parent integration wrapper over the existing diagnostic
           # branch; P is the clean, single-parent production commit. Build only their
           # identical reviewed tree, and identify the resulting binary by P, not W.
-          $diagnosticTip = '494cea55a0cc7756d3443b5201670322ea8e6c05'
+          $diagnosticTip = '0d3f1680058ffb9734c03db042f78eac259d880a'
           $productionBase = '855d7fdb6e5ef286f2b225f13f183afe7e69757f'
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
           if ($parents.Count -ne 3 -or $parents[0] -cne $head -or
               $parents[1] -cne $diagnosticTip -or $parents[2] -cnotmatch '^[0-9a-f]{40}$' -or
-              (git rev-parse "$diagnosticTip^{tree}").Trim() -cne '17783f46216e77809900ebdf1d3f2450c6907cea') {
+              (git rev-parse "$diagnosticTip^{tree}").Trim() -cne 'c6dbf4294d03ae2207a9f85ffeb478549c4cc375') {
             throw 'Unexpected Test.17 two-parent integration wrapper or diagnostic lineage'
           }
           $production = $parents[2]
@@ -52,7 +52,7 @@ jobs:
             throw 'Unexpected Test.17 clean production parent or wrapper/production tree mismatch'
           }
           $expectedBlobs = @{
-            'src/ui/analytics_page.rs' = '2410d5b75780252cfc5395d6698015db814cc117'
+            'src/ui/analytics_page.rs' = 'aad91b2aecf9f7c98435eb5d40650767de2df38e'
             'src/ui/context_inspector.rs' = 'ac4ff906bc8985060043d41bbc9d66858c7743b6'
             'src/ui/dashboard_page.rs' = 'c708b9fa6516b60bc6901531beca3666d3c7fec9'
             'src/ui/keys_page.rs' = 'e214632c82e0131cb8c32b6dec3e84d47d2d45f8'

@@ -254,6 +254,35 @@ fn range_bar(ui: &mut Ui, range: &mut DashboardRange) -> bool {
     }
 }
 
+// A recorded total can include legacy usage without source attribution. Do not
+// invent a source or turn missing data into zero, and do not draw shares of an
+// inconsistent total. Today's API validates the presence of the three counters.
+#[derive(Debug, PartialEq, Eq)]
+enum TokenComposition {
+    Unavailable,
+    Valid { unclassified: u64 },
+    Inconsistent,
+}
+fn token_composition(total: Option<u64>, reported: Option<u64>, estimated: Option<u64>) -> TokenComposition {
+    match (total, reported, estimated) {
+        (Some(total), Some(reported), Some(estimated)) => {
+            match reported.checked_add(estimated).and_then(|classified| total.checked_sub(classified)) {
+                Some(unclassified) => TokenComposition::Valid { unclassified },
+                None => TokenComposition::Inconsistent,
+            }
+        }
+        _ => TokenComposition::Unavailable,
+    }
+}
+
+fn unclassified_source_label(zh: bool) -> &'static str {
+    if zh { "来源未分类" } else { "Source unclassified" }
+}
+fn composition_anomaly_label(zh: bool) -> &'static str {
+    if zh { "用量构成不一致，无法显示占比。" }
+    else { "Usage breakdown is inconsistent; shares unavailable." }
+}
+
 fn usage_overview(
     ui: &mut Ui,
     range: DashboardRange,
@@ -269,18 +298,30 @@ fn usage_overview(
                 // The hourly endpoint provides requests and errors, not Tokens.
                 // Show the actual current-day composition instead of a fake hourly chart.
                 let s = &view.summary;
-                let entries = [
+                let composition = token_composition(Some(s.total_tokens), Some(s.reported_tokens), Some(s.estimated_tokens));
+                let mut entries = vec![
                     (i18n::t("上游实报"), s.reported_tokens, BLUE),
                     (i18n::t("本地估算"), s.estimated_tokens, GRAY),
                 ];
+                if let TokenComposition::Valid { unclassified } = &composition {
+                    if *unclassified != 0 {
+                        entries.push((unclassified_source_label(i18n::is_zh()), *unclassified, AMBER));
+                    }
+                }
+                let shares_valid = matches!(composition, TokenComposition::Valid { .. });
                 for (label, n, color) in entries {
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(label);
                         ui.label(RichText::new(fmt_num(n)).monospace().strong());
                     });
-                    let width = ui.available_width();
-                    metric_strip(ui, width, n as f32 / s.total_tokens.max(1) as f32, color);
+                    if shares_valid {
+                        let width = ui.available_width();
+                        metric_strip(ui, width, n as f32 / s.total_tokens.max(1) as f32, color);
+                    }
+                }
+                if !shares_valid {
+                    ui.label(RichText::new(composition_anomaly_label(i18n::is_zh())).small().color(ink(ui, RED)));
                 }
                 if let Some(at) = usage_loaded_at {
                     muted(ui, &i18n::tf("上次成功读取：{} 秒前", &[&at.elapsed().as_secs()]));
@@ -577,7 +618,7 @@ fn metric_grid(ui: &mut Ui, usage: Option<&UsageView>) {
         "—".to_string()
     };
     let cards = [
-        (i18n::t("总 Token"), fmt_tokens(Some(s.total_tokens)), i18n::t("上报+估算").into(), TEXT),
+        (i18n::t("总 Token"), fmt_tokens(Some(s.total_tokens)), i18n::t("已记录合计").into(), TEXT),
         (i18n::t("请求数"), fmt_num(s.requests), i18n::tf("{} 次成功", &[&fmt_num(s.success)]), BLUE),
         (i18n::t("错误"), fmt_num(s.errors), i18n::t("次").into(), if s.errors > 0 { RED } else { TEXT }),
         (i18n::t("成功率"), rate, String::new(), TEXT),
@@ -985,6 +1026,34 @@ fn breaker_alert_card(ui: &mut Ui, alert: &BreakerAlert) {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod token_composition_tests {
+    use super::*;
+
+    #[test]
+    fn usage_source_composition_preserves_legacy_residual_and_measured_zero() {
+        let v = |total, reported, estimated| token_composition(Some(total), Some(reported), Some(estimated));
+        // Same amounts as Core's mixed-source daily ledger fixture.
+        assert_eq!(v(138, 80, 50), TokenComposition::Valid { unclassified: 8 });
+        assert_eq!(v(8, 0, 0), TokenComposition::Valid { unclassified: 8 });
+        assert_eq!(v(130, 80, 50), TokenComposition::Valid { unclassified: 0 });
+        assert_eq!(v(0, 0, 0), TokenComposition::Valid { unclassified: 0 });
+        assert_eq!(v(1, 2, 0), TokenComposition::Inconsistent);
+        assert_eq!(v(u64::MAX, u64::MAX, 1), TokenComposition::Inconsistent);
+        assert_eq!(token_composition(None, Some(0), Some(0)), TokenComposition::Unavailable);
+        assert_eq!(token_composition(Some(8), None, Some(0)), TokenComposition::Unavailable);
+        assert_eq!(token_composition(Some(8), Some(0), None), TokenComposition::Unavailable);
+    }
+
+    #[test]
+    fn usage_composition_notice_labels_both_languages() {
+        assert_eq!(unclassified_source_label(true), "来源未分类");
+        assert_eq!(unclassified_source_label(false), "Source unclassified");
+        assert_eq!(composition_anomaly_label(true), "用量构成不一致，无法显示占比。");
+        assert_eq!(composition_anomaly_label(false), "Usage breakdown is inconsistent; shares unavailable.");
+    }
 }
 
 #[cfg(test)]

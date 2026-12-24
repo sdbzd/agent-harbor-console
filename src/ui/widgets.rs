@@ -619,6 +619,55 @@ pub fn data_table_v<'a>(
     max_h: f32,
     scrollbar: ScrollBarVisibility,
 ) -> TableBuilder<'a> {
+    data_table_with_height(ui, id, cols, TableBodyHeight::Fill(max_h), scrollbar)
+}
+
+/// Vertical sizing is independent of the columns and the sticky header.
+/// Fill retains the old dense-table viewport; Compact shrinks sparse lists
+/// to their actual row height while keeping the same scrollable dense cap.
+enum TableBodyHeight {
+    Fill(f32),
+    Compact { row_height: f32, row_count: usize, max_body_height: f32 },
+}
+
+impl TableBodyHeight {
+    fn viewport(self, row_spacing: f32) -> (f32, bool) {
+        match self {
+            Self::Fill(max_h) => (max_h, false),
+            Self::Compact { row_height, row_count, max_body_height } => {
+                // TableBody::rows uses row_height + spacing.y per virtual row.
+                // Include the last row's spacing as a guard; auto_shrink
+                // removes any unused part instead of clipping its content.
+                let natural = (row_height + row_spacing) * row_count as f32;
+                (natural.min(max_body_height), true)
+            }
+        }
+    }
+}
+
+/// Compact list with a capped internally scrolling body. Use the same row
+/// height/count as `body.rows`; `header(height, ...)` allocates its own height.
+pub(crate) fn compact_data_table<'a>(
+    ui: &'a mut Ui,
+    id: &str,
+    cols: &[Column],
+    row_height: f32,
+    row_count: usize,
+    max_body_height: f32,
+) -> TableBuilder<'a> {
+    data_table_with_height(ui, id, cols,
+        TableBodyHeight::Compact { row_height, row_count, max_body_height },
+        ScrollBarVisibility::AlwaysVisible)
+}
+
+fn data_table_with_height<'a>(
+    ui: &'a mut Ui,
+    id: &str,
+    cols: &[Column],
+    height: TableBodyHeight,
+    scrollbar: ScrollBarVisibility,
+) -> TableBuilder<'a> {
+    let (max_h, shrink_y) = height.viewport(ui.spacing().item_spacing.y);
     // 表格滚动条：实心、占宽度、常驻可见（egui 0.34 的默认是 floating 且休眠时完全透明，
     // 所以表格看起来i18n::t("没有滚动条")）。这里显式把休眠透明度调回可见。
     let mut scroll = ScrollStyle::solid();
@@ -632,7 +681,7 @@ pub fn data_table_v<'a>(
         .striped(true)
         .resizable(true)
         .cell_layout(Layout::left_to_right(Align::Center))
-        .auto_shrink([false, false])
+        .auto_shrink([false, shrink_y])
         .scroll_bar_visibility(scrollbar)
         .min_scrolled_height(0.0)
         .max_scroll_height(max_h);
@@ -979,4 +1028,90 @@ mod shared_layout_tests {
             }
         }
     }
+    #[test]
+    fn compact_data_tables_shrink_sparse_rows_and_preserve_dense_scroll_in_both_themes() {
+        // Measure actual painted table/header/footer placement, not an
+        // assumed card height. Two fixed-row geometries mirror the catalog
+        // and metadata lists; empty lists can either omit tables (as those
+        // pages do) or render a header with no body.
+        for dark in [false, true] {
+            for width in [1600.0, 500.0] {
+                for (header_h, row_h, cap) in [(28.0, 33.0, 390.0), (30.0, 30.0, 460.0), (30.0, 30.0, 300.0)] {
+                    for count in [0usize, 1, 4, 120] {
+                        let render = |compact: bool, offset: f32| {
+                            let ctx = context(dark);
+                            let mut bounds = (0.0, 0.0, 0.0, 0.0);
+                            let mut visited = Vec::new();
+                            let mut frame = None;
+                            // Give column/scroll state a complete UI pass
+                            // before checking only the final visible paint.
+                            for _ in 0..2 {
+                                frame = Some(ctx.run_ui(input(width), |ui| {
+                                    visited.clear();
+                                    crate::theme::graphite::scope(ui, |ui| {
+                                        let spacing = ui.spacing().item_spacing.y;
+                                        let cols = [Column::initial(124.0), Column::remainder()];
+                                        let table = if compact {
+                                            compact_data_table(ui, "height-test", &cols, row_h, count, cap)
+                                        } else {
+                                            data_table(ui, "height-test", &cols, cap)
+                                        };
+                                        let output = table.vertical_scroll_offset(offset)
+                                            .header(header_h, |mut header| {
+                                                header.col(|ui| { ui.label("Table heading"); });
+                                                header.col(|ui| { ui.label("Value"); });
+                                            })
+                                            .body(|body| {
+                                                body.rows(row_h, count, |mut row| {
+                                                    let n = row.index();
+                                                    visited.push(n);
+                                                    row.col(|ui| { ui.label(format!("Row {n:03}")); });
+                                                    row.col(|ui| { ui.label("ok"); });
+                                                });
+                                            });
+                                        bounds = (output.inner_rect.height(), output.content_size.y,
+                                            ui.cursor().top() - output.inner_rect.top(), spacing);
+                                        ui.label("Following panel");
+                                    });
+                                }));
+                            }
+                            (frame.unwrap(), bounds, visited)
+                        };
+                        let (frame, (viewport, content, occupied, spacing), visited) = render(true, 0.0);
+                        let (_, (fill_viewport, _, fill_occupied, _), _) = render(false, 0.0);
+                        let stride = row_h + spacing;
+                        let natural = stride * count as f32;
+                        let case = format!("dark={dark} width={width} header={header_h} row={row_h} cap={cap} count={count}");
+                        let heading = text_rect(&frame.shapes, "Table heading");
+                        let following = text_rect(&frame.shapes, "Following panel");
+                        assert!(following.top() >= heading.bottom() - 1.0, "{case}: footer overlaps header");
+                        assert!(viewport <= cap + 1.0, "{case}: viewport cap violated: {viewport}");
+                        assert!((fill_viewport-cap).abs() <= 1.0, "{case}: old fill viewport changed: {fill_viewport}");
+                        if count <= 4 {
+                            assert_eq!(visited, (0..count).collect::<Vec<_>>(), "{case}: sparse rows missing");
+                            assert!(viewport <= natural + 1.0 && occupied <= natural + spacing * 2.0 + 2.0,
+                                "{case}: sparse body still wastes space: {viewport}, {occupied}");
+                            assert!(fill_occupied - occupied >= 80.0, "{case}: compact did not free sparse space");
+                            if count > 0 {
+                                let last = text_rect(&frame.shapes, &format!("Row {:03}", count-1));
+                                assert!(following.top() >= last.bottom()-1.0 &&
+                                    following.top()-last.bottom() <= stride+spacing+2.0,
+                                    "{case}: last row and next panel overlap or have a blank band");
+                            }
+                        } else {
+                            assert!((viewport-cap).abs() <= 1.0 && (occupied-fill_occupied).abs() <= 2.0,
+                                "{case}: dense viewport changed: {viewport}, {occupied}, {fill_occupied}");
+                            assert!(content >= natural-stride-2.0 && visited.len() < count && visited.first() == Some(&0),
+                                "{case}: dense table content/virtualization changed: {content}, visited={visited:?}");
+                            let (_, (_, _, scrolled_occupied, _), scrolled) = render(true, 60.0*stride);
+                            assert!(scrolled.first().is_some_and(|n| *n >= 59) && scrolled.len() < count &&
+                                (scrolled_occupied-occupied).abs() <= 2.0,
+                                "{case}: dense scrolling no longer visits distant rows: {scrolled:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
 }

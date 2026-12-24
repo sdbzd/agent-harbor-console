@@ -559,7 +559,7 @@ pub fn show(
                             Column::initial(100.0), // 惩罚
                         ];
 
-                        let table = crate::widgets::data_table(ui, "strategy_table", &cols_w, 420.0)
+                        let table = crate::widgets::compact_data_table(ui, "strategy_table", &cols_w, ROW_H, rows.len(), 420.0)
                             .sense(Sense::click());
 
                         let mut sort_clicked: Option<SortKey> = None;

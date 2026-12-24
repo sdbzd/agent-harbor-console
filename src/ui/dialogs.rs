@@ -82,6 +82,8 @@ pub struct KeyDetail {
     pub last_error: Option<u16>,
     pub last_success_at: Option<u64>,
     pub in_flight: Option<u64>,
+    pub cooldown_at_open: Option<u64>,
+    pub next_probe_at: Option<u64>,
     // Legacy App channels are not supplied by the new details flow and are
     // never rendered. The UI does not fetch per-key plaintext to show details.
     pub data: Option<serde_json::Value>,
@@ -409,19 +411,27 @@ pub fn show(
     // Render only allowlisted metadata already in the masked provider snapshot.
     if let Some(d) = kui.detail.as_ref() {
         let mut close = false;
+        let p=crate::theme::graphite::palette(ctx);
         let resp = Modal::new(Id::new("dlg_detail"))
-            .frame(KEY_MODAL_FRAME())
+            .frame(Frame::new().fill(p.card).stroke(Stroke::new(1.0,p.border))
+                .corner_radius(CornerRadius::same(12)).inner_margin(Margin::same(15)))
             .show(ctx, |ui| crate::theme::graphite::scope(ui, |ui| {
-                ui.label(RichText::new(i18n::t("密钥详情")).heading().strong());
-                ui.label(RichText::new(format!("{} / {}", d.provider, d.masked)).small().monospace());
-                ui.add_space(8.0);
+                ui.set_width((ctx.viewport_rect().width()-56.0).clamp(1.0,430.0));
+                let p=crate::theme::graphite::palette_for_ui(ui);
+                ui.label(RichText::new(i18n::t("密钥详情")).heading().strong().color(p.text));
+                ui.add(egui::Label::new(RichText::new(format!("{} / {}", d.provider, d.masked)).small().monospace())
+                    .truncate()).on_hover_text(format!("{} / {}", d.provider, d.masked));
+                ui.label(RichText::new(ctl_text("打开时的脱敏快照 · 配额范围未知",
+                    "Redacted snapshot at opening · quota scope unknown")).small()
+                    .color(p.text_muted));
+                ui.add_space(4.0);
                 egui::Grid::new("detail_grid")
                     .num_columns(2)
                     .spacing([16.0, 6.0])
                     .show(ui, |ui| {
                         let cell = |ui: &mut egui::Ui, label: &str, value: &str| {
-                            ui.label(RichText::new(label).small().color(crate::theme::graphite::TEXT_MUTED));
-                            ui.label(RichText::new(value).monospace().small());
+                            ui.label(RichText::new(label).small().color(p.text_muted));
+                            ui.label(RichText::new(value).monospace().small().color(p.text));
                             ui.end_row();
                         };
                         cell(ui, i18n::t("状态"), &d.status_word);
@@ -432,6 +442,13 @@ pub fn show(
                         cell(ui, ctl_text("在途", "In flight"), &d.in_flight.map(|n| n.to_string()).unwrap_or_else(|| "—".into()));
                         cell(ui, i18n::t("最近错误"), &d.last_error.map(|c| format!("HTTP {c}")).unwrap_or_else(|| "—".into()));
                         cell(ui, ctl_text("最近成功", "Last success"), &crate::widgets::fmt_time(d.last_success_at));
+                        cell(ui, i18n::t("下次探测"), &crate::widgets::fmt_time(d.next_probe_at));
+                        let cooldown=match d.cooldown_at_open {
+                            Some(0)=>ctl_text("待网关确认","Awaiting gateway").into(),
+                            Some(n)=>crate::keys_page::fmt_remaining(n),
+                            None=>"—".into(),
+                        };
+                        cell(ui, ctl_text("打开时剩余冷却","Cooldown at opening"), &cooldown);
                     });
                 ui.add_space(8.0);
                 close = ui.button(i18n::t("关闭")).clicked();
@@ -804,7 +821,8 @@ fn provider_modal(ctx:&egui::Context,local_path:&str,add:&mut AddProvider,
             ui.add(egui::Label::new(RichText::new(local_path).monospace().small().color(p.text_muted))
                 .truncate()).on_hover_text(local_path);
             ui.add(egui::Label::new(RichText::new(
-                i18n::t("在 config.yaml 的 providers 段新建一个自定义渠道，可同时把第一把 key 写进 keys.yaml。"))
+                ctl_text("仅保存本地 config.yaml / keys.yaml；不会发起请求，网关生效未确认。",
+                    "Save local config.yaml / keys.yaml only; no requests sent, gateway application unconfirmed."))
                 .small().color(p.text_muted)).wrap());
             ui.separator();
             let scroll_needed=ui.scope(|ui| {
@@ -868,11 +886,20 @@ fn provider_modal(ctx:&egui::Context,local_path:&str,add:&mut AddProvider,
                                 if ui.selectable_label(*value==1,"x-api-key").clicked(){*value=1;}
                             });
                         };
-                        let tier=|ui:&mut egui::Ui,paid:&mut bool| {
-                            provider_form_label(ui,i18n::t("密钥分级"));
+                        let tier=|ui:&mut egui::Ui,paid:&mut Option<bool>| {
+                            let hint=ctl_text("仅设置本地分级，不验证实际费用或授予付费权限。",
+                                "Local tier label only; does not verify charges or grant paid access.");
+                            let p=crate::theme::graphite::palette_for_ui(ui);
                             ui.horizontal_wrapped(|ui| {
-                                if ui.selectable_label(!*paid,i18n::t("免费")).clicked(){*paid=false;}
-                                if ui.selectable_label(*paid,i18n::t("付费")).clicked(){*paid=true;}
+                                ui.label(RichText::new(ctl_text("计费分级（配置）","Billing tier (config)"))
+                                    .small().color(p.text_muted)).on_hover_text(hint);
+                                if paid.is_none() {
+                                    ui.label(RichText::new(ctl_text("请选择","Select one")).small().color(p.amber));
+                                }
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.selectable_label(*paid==Some(false),i18n::t("免费")).on_hover_text(hint).clicked(){*paid=Some(false);}
+                                if ui.selectable_label(*paid==Some(true),i18n::t("付费")).on_hover_text(hint).clicked(){*paid=Some(true);}
                             });
                         };
                         if compact && ui.available_width()>=520.0 {
@@ -887,7 +914,7 @@ fn provider_modal(ctx:&egui::Context,local_path:&str,add:&mut AddProvider,
                         ui.horizontal_wrapped(|ui| {
                             provider_form_label(ui,i18n::t("启用"));
                             let mut on=add.enabled;
-                            switch(ui,&mut on); add.enabled=on;
+                            ui.add_enabled_ui(add.paid.is_some(),|ui|switch(ui,&mut on)); add.enabled=on;
                             ui.label(RichText::new(if on{i18n::t("启用")}else{i18n::t("停用")})
                                 .small().color(if on{p.green}else{p.text_muted}));
                         });
@@ -907,8 +934,9 @@ fn provider_modal(ctx:&egui::Context,local_path:&str,add:&mut AddProvider,
             }
             ui.separator();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
-                if ui.add(Button::new(RichText::new(i18n::t("添加")).size(13.0).color(p.on_accent))
-                    .fill(p.primary).corner_radius(CornerRadius::same(6))).clicked(){*do_add=true;}
+                if ui.add_enabled(add.paid.is_some(),Button::new(RichText::new(ctl_text("保存到本地","Save locally"))
+                    .size(13.0).color(p.on_accent)).fill(p.primary).corner_radius(CornerRadius::same(6)))
+                    .on_disabled_hover_text(ctl_text("先明确选择计费分级","Choose a billing tier first")).clicked(){*do_add=true;}
                 if ui.add(Button::new(RichText::new(i18n::t("取消")).size(13.0).color(p.text))
                     .fill(p.card).stroke(Stroke::new(1.0,p.border)).corner_radius(CornerRadius::same(6)))
                     .clicked(){*cancel=true;}
@@ -959,7 +987,10 @@ fn add_channel(kui: &mut KeysUi, add: &AddProvider) -> Result<(), String> {
     }
 
     let kind = provider_kinds()[add.kind].0;
-    let tier = if add.paid { "paid" } else { "free" };
+    let tier = match add.paid {
+        Some(true)=>"paid", Some(false)=>"free",
+        None=>return Err(ctl_text("请先明确选择计费分级","Choose a billing tier first").into()),
+    };
     let health = add.health_model.trim();
     let timeout = add.timeout_secs.max(1).to_string();
     let base = yaml_scalar(base);
@@ -1066,6 +1097,7 @@ mod local_file_revision_tests {
             add.name=name.into();
             add.base_url="https://new.invalid/v1".into();
             add.key="SYNTHETIC_NEW0".into();
+            add.paid=Some(false);
             assert!(add_channel(&mut state,&add).is_err(),"{name}");
             assert_eq!(std::fs::read(fixture.0.join("config.yaml")).unwrap(),config);
             assert_eq!(std::fs::read(fixture.0.join("keys.yaml")).unwrap(),keys);
@@ -1083,6 +1115,7 @@ mod local_file_revision_tests {
         add.name="new-provider2".into();
         add.base_url="https://new.invalid/v1".into();
         add.key="SYNTHETIC_NEW0".into();
+        add.paid=Some(false); add.enabled=true;
         assert!(add_channel(&mut state,&add).is_ok());
         assert!(state.io.read_enabled().unwrap()["new-provider2"]);
         assert_eq!(state.io.read_keys().unwrap()["new-provider2"],["SYNTHETIC_NEW0"]);
@@ -1090,6 +1123,36 @@ mod local_file_revision_tests {
         assert_eq!(state.io.read_keys().unwrap()["p"],["SYNTHETIC_OLD0"]);
         assert!(state.open_test_local_draft());
         assert!(state.io_error.is_none());
+    }
+
+    #[test]
+    fn add_channel_requires_explicit_tier_without_writing_or_enabling() {
+        for paid in [false,true] {
+            let fixture=Fixture::new();
+            let config=std::fs::read(fixture.0.join("config.yaml")).unwrap();
+            let keys=std::fs::read(fixture.0.join("keys.yaml")).unwrap();
+            let mut state=KeysUi::default();
+            state.io=crate::config_io::ConfigIo::new(fixture.0.clone());
+            assert!(state.open_test_local_draft());
+            let mut add=AddProvider::new();
+            add.name="new-provider".into();
+            add.base_url="https://new.invalid/v1".into();
+            add.key="SYNTHETIC_NEW0".into();
+            assert!(add.paid.is_none() && !add.enabled);
+            assert!(add_channel(&mut state,&add).is_err());
+            assert!(state.has_local_draft());
+            assert_eq!(std::fs::read(fixture.0.join("config.yaml")).unwrap(),config);
+            assert_eq!(std::fs::read(fixture.0.join("keys.yaml")).unwrap(),keys);
+            assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(),2);
+            add.paid=Some(paid);
+            assert!(add_channel(&mut state,&add).is_ok());
+            let config=std::fs::read_to_string(fixture.0.join("config.yaml")).unwrap();
+            let parsed=serde_yaml::from_str::<serde_yaml::Value>(&config).unwrap();
+            let p=&parsed["providers"]["new-provider"];
+            assert_eq!(p["key_tier"].as_str(),Some(if paid{"paid"}else{"free"}));
+            assert_eq!(p["enabled"].as_bool(),Some(false));
+            assert_eq!(state.io.read_keys().unwrap()["new-provider"],["SYNTHETIC_NEW0"]);
+        }
     }
 
     #[test]
@@ -1105,6 +1168,7 @@ mod local_file_revision_tests {
                 let mut provider=AddProvider::new();
                 provider.name="new-provider".into();
                 provider.base_url="https://c.invalid/v1".into();
+                provider.paid=Some(false);
                 // Simulate exactly the draft displayed in the modal.
                 match kind {
                     0 => state.adding=Some(crate::keys_page::AddKey {provider:"p".into(),key:"SYNTHETIC_NEW0".into(),tier_paid:false}),
@@ -1206,7 +1270,14 @@ mod provider_modal_layout_tests {
                 render(Vec::new());render(Vec::new());
                 let (first,save,cancel)=render(Vec::new());
                 assert!(!save&&!cancel);
-                let footer=layout::text(&first.shapes,i18n::t("添加"));
+                let save_label=ctl_text("保存到本地","Save locally");
+                let footer=layout::text(&first.shapes,save_label);
+                let pointer=|pos,pressed|egui::Event::PointerButton {pos,pressed,
+                    button:egui::PointerButton::Primary,modifiers:egui::Modifiers::NONE};
+                let pos=footer.center();
+                render(vec![egui::Event::PointerMoved(pos),pointer(pos,true)]);
+                let (_,save,cancel)=render(vec![pointer(pos,false)]);
+                assert!(!save&&!cancel,"unselected tier cannot save");
                 layout::text(&first.shapes,i18n::t("取消"));
                 let url=layout::text(&first.shapes,"Base URL");
                 layout::text(&first.shapes,"fixture-validation-failure");
@@ -1221,7 +1292,7 @@ mod provider_modal_layout_tests {
                     render(vec![wheel(egui::TouchPhase::End,Vec2::ZERO)]);
                     let (after,_,_)=render(Vec::new());
                     layout::text(&after.shapes,i18n::t("第一把 API Key"));
-                    let current=layout::text(&after.shapes,i18n::t("添加"));
+                    let current=layout::text(&after.shapes,save_label);
                     assert!((footer.top()-current.top()).abs()<=2.0,"form scroll moved the action footer");
                     layout::text(&after.shapes,"fixture-validation-failure");
                 } else {
@@ -1229,11 +1300,14 @@ mod provider_modal_layout_tests {
                     // form, including the optional secret input label.
                     layout::text(&first.shapes,i18n::t("第一把 API Key"));
                 }
-                let pos=footer.center();
-                let pointer=|pressed|egui::Event::PointerButton {pos,pressed,
-                    button:egui::PointerButton::Primary,modifiers:egui::Modifiers::NONE};
-                render(vec![egui::Event::PointerMoved(pos),pointer(true)]);
-                let (_,save,cancel)=render(vec![pointer(false)]);
+                let (selection_frame,_,_)=render(Vec::new());
+                let free=layout::text(&selection_frame.shapes,i18n::t("免费")).center();
+                render(vec![egui::Event::PointerMoved(free),pointer(free,true)]);
+                render(vec![pointer(free,false)]);
+                let (selected,_,_)=render(Vec::new());
+                let pos=layout::text(&selected.shapes,save_label).center();
+                render(vec![egui::Event::PointerMoved(pos),pointer(pos,true)]);
+                let (_,save,cancel)=render(vec![pointer(pos,false)]);
                 assert!(save&&!cancel);
                 drop(render);
                 assert_eq!(add.name,"fixture-provider");
@@ -1241,6 +1315,8 @@ mod provider_modal_layout_tests {
                 assert_eq!(add.health_model,"fixture/health");
                 assert_eq!(add.key,"synthetic-secret-never-paint");
                 assert_eq!(add.timeout_secs,30);
+                assert_eq!(add.paid,Some(false));
+                assert!(!add.enabled);
                 assert_eq!(provider_kinds().len(),7);
             }
         }

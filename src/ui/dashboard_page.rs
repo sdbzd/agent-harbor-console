@@ -43,7 +43,22 @@ fn page(ui: &mut Ui, render: impl FnOnce(&mut Ui)) {
     });
 }
 
+// Use the visible clip, not available_height (unbounded inside the page
+// scroll area). The regular desktop layout and palette remain unchanged.
+fn short_surface(ui: &Ui) -> bool {
+    ui.clip_rect().height() <= 620.0
+}
+
 fn card(ui: &mut Ui, render: impl FnOnce(&mut Ui)) {
+    if short_surface(ui) {
+        Frame::new()
+            .fill(if graphite(ui) {g::CARD} else {CARD})
+            .stroke(Stroke::new(1.0, ink(ui, BORDER)))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(12, 7))
+            .show(ui, render);
+        return;
+    }
     if !graphite(ui) { return widgets::card(ui, render); }
     Frame::new()
         .fill(g::CARD)
@@ -62,6 +77,11 @@ fn muted(ui: &mut Ui, text: &str) {
 }
 
 fn section_title(ui: &mut Ui, title: &str, hint: &str) {
+    if short_surface(ui) {
+        ui.label(RichText::new(title).size(14.0).strong().color(ink(ui, TEXT)));
+        if !hint.is_empty() { muted(ui, hint); }
+        return;
+    }
     if !graphite(ui) { return widgets::section_title(ui, title, hint); }
     ui.label(RichText::new(title).size(15.0).strong().color(g::TEXT));
     if !hint.is_empty() { muted(ui, hint); }
@@ -126,13 +146,15 @@ fn stat_grid(ui: &mut Ui, stats: &[(&str, String, String, Color32)]) {
 }
 
 fn metric_strip(ui: &mut Ui, width: f32, ratio: f32, color: Color32) {
-    if !graphite(ui) {
+    let short = short_surface(ui);
+    if !graphite(ui) && !short {
         widgets::metric_strip(ui, width, ratio, color);
         return;
     }
-    let (box_rect, _) = ui.allocate_exact_size(Vec2::new(width.max(1.0), 10.0), Sense::hover());
+    let height = if short { 8.0 } else { 10.0 };
+    let (box_rect, _) = ui.allocate_exact_size(Vec2::new(width.max(1.0), height), Sense::hover());
     let track = Rect::from_center_size(box_rect.center(), Vec2::new(box_rect.width(), 4.0));
-    ui.painter().rect_filled(track, 2.0, g::RAISED);
+    ui.painter().rect_filled(track, 2.0, if graphite(ui) {g::RAISED} else {SECONDARY});
     let value_width = track.width() * ratio.clamp(0.0, 1.0);
     if value_width > 0.0 {
         ui.painter().rect_filled(Rect::from_min_size(track.min, Vec2::new(value_width, 4.0)), 2.0, ink(ui, color));
@@ -191,10 +213,24 @@ pub(crate) fn show_with_live(
     // Preserve the shared page's floating scrollbar; keep only the selected
     // usage scope and actionable gateway state above the fold.
     page(ui, |ui| {
-        page_header(ui, i18n::t("仪表盘"), |ui| {
-            if refresh_button(ui, i18n::t("刷新")).clicked() { refresh = true; }
-            if loading { muted(ui, i18n::t("加载中…")); }
-        });
+        let short = short_surface(ui);
+        let inline_period = short && ui.available_width() >= 700.0;
+        if inline_period {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(i18n::t("仪表盘")).size(17.0).strong().color(ink(ui,TEXT)));
+                ui.add_space(4.0);
+                range_changed = range_bar(ui, range, true);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if refresh_button(ui, i18n::t("刷新")).clicked() { refresh = true; }
+                    if loading { muted(ui, i18n::t("加载中…")); }
+                });
+            });
+        } else {
+            page_header(ui, i18n::t("仪表盘"), |ui| {
+                if refresh_button(ui, i18n::t("刷新")).clicked() { refresh = true; }
+                if loading { muted(ui, i18n::t("加载中…")); }
+            });
+        }
         if let Some(e) = err {
             err_banner(ui, e);
             ui.add_space(8.0);
@@ -203,8 +239,8 @@ pub(crate) fn show_with_live(
             breaker_alert_card(ui, &alert);
             ui.add_space(8.0);
         }
-        range_changed = range_bar(ui, range);
-        ui.add_space(8.0);
+        if !inline_period { range_changed = range_bar(ui, range, false); }
+        ui.add_space(if short {4.0} else {8.0});
         let usage = usage.filter(|view| view.range == *range);
         if let Some(e) = usage_err {
             ui.colored_label(ink(ui, AMBER), i18n::t("读取失败")).on_hover_text(i18n::tf("用量读取失败：{}", &[&e]));
@@ -317,7 +353,9 @@ fn dashboard_blocks(
 fn live_overview(ui: &mut Ui, live: Option<crate::ui::live_flow_page::LivePreview>) {
     section_card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(hourly_tr("实时流摘要", "Live flow")).size(14.0).strong());
+            ui.label(RichText::new(hourly_tr("实时流摘要", "Live flow")).size(14.0).strong())
+                .on_hover_text(hourly_tr("采样内三类请求观测；不表示同一请求完整交付",
+                    "Three observations from sampled requests, not one end-to-end delivery"));
             if let Some(s) = live {
                 muted(ui, &format!("{:.1}s", s.age_ms as f64 / 1000.0));
             } else {
@@ -326,55 +364,77 @@ fn live_overview(ui: &mut Ui, live: Option<crate::ui::live_flow_page::LivePrevie
         });
         let Some(s) = live else { return; };
         let width = ui.available_width();
-        if width < 260.0 {
-            ui.small(format!("{} {}  {} {}  {} {}", hourly_tr("在途", "In flight"), s.active_attempts,
-                hourly_tr("返回", "Upstream"), s.upstream_recent, hourly_tr("入队", "Enqueue"), s.downstream_recent));
+        let counts = [
+            format!("{} {}", hourly_tr("在途", "In flight"), s.active_attempts),
+            format!("{} {}", hourly_tr("上游返回", "Upstream"), s.upstream_recent),
+            format!("{} {}", hourly_tr("下游入队", "Enqueue"), s.downstream_recent),
+        ];
+        let nodes = [hourly_tr("下游队列", "Downstream"), "Harbor", hourly_tr("渠道", "Channels")];
+        let fg=ink(ui,TEXT);
+        let node_font=egui::FontId::proportional(12.0);
+        let count_font=egui::FontId::proportional(11.5);
+        let measure=|label:&str,font:egui::FontId| ui.painter().layout_no_wrap(label.to_owned(),font,fg).size().x;
+        let left_inset=(measure(nodes[0],node_font.clone())*0.5+5.0).max(width*0.10);
+        let right_inset=(measure(nodes[2],node_font.clone())*0.5+5.0).max(width*0.10);
+        let left_span=width*0.5-left_inset-14.0;
+        let right_span=width*0.5-right_inset-14.0;
+        if width < 260.0 || left_span < measure(&counts[2],count_font.clone()) ||
+            right_span < measure(&counts[0],count_font.clone()).max(measure(&counts[1],count_font.clone())) {
+            // Counts are authoritative even when the diagram cannot fit a
+            // long translation or large numbers. Keep each distinct label.
+            ui.horizontal_wrapped(|ui| {
+                for (index, text) in counts.iter().enumerate() {
+                    let count=[s.active_attempts,s.upstream_recent,s.downstream_recent][index];
+                    let color=if count==0 {TEXT_MUTED}else if index==0 {BLUE}else{GREEN};
+                    ui.label(RichText::new(text).size(12.0).color(ink(ui,color)));
+                }
+            });
             return;
         }
-        let (r, _) = ui.allocate_exact_size(Vec2::new(width, 72.0), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(Vec2::new(width, 70.0), Sense::hover());
         let p = ui.painter_at(r);
         let muted_color = ink(ui, TEXT_MUTED);
-        let fg = ink(ui, TEXT);
-        let left = r.left() + width * 0.14;
+        let left = r.left()+left_inset;
         let center = r.center().x;
-        let right = r.right() - width * 0.14;
-        let y = r.top() + 22.0;
-        let node_y = r.top() + 8.0;
-        for (x, label) in [
-            (left, hourly_tr("下游队列", "Downstream")),
-            (center, "Harbor"),
-            (right, hourly_tr("渠道", "Channels")),
-        ] {
-            p.text(Pos2::new(x, node_y), egui::Align2::CENTER_CENTER,
-                label, egui::FontId::proportional(10.0), fg);
-            p.circle_filled(Pos2::new(x, y), 3.0, muted_color);
+        let right = r.right()-right_inset;
+        let node_y=r.top()+7.0;
+        let dispatch_y=r.top()+24.0;
+        let return_y=r.top()+49.0;
+        for (x, label) in [(left,nodes[0]),(center,nodes[1]),(right,nodes[2])] {
+            p.text(Pos2::new(x,node_y),egui::Align2::CENTER_CENTER,label,node_font.clone(),fg);
         }
-        let arrow = |from: f32, to: f32, row: f32, count: usize, color: Color32, label: &str, dashed: bool| {
-            let start = Pos2::new(from, row);
-            let end = Pos2::new(to, row);
-            let stroke = Stroke::new(if count > 0 { 1.5 } else { 0.7 },
-                if count > 0 { ink(ui, color) } else { muted_color });
-            let direction = (to-from).signum();
+        // Explicit terminal spines make arrows meet their actual nodes.
+        // The left side is only the downstream *queue*, not a client receipt
+        // or a fabricated request dispatch. Separate the two return segments
+        // at Harbor; counts may represent different sampled requests.
+        for x in [center,right] {
+            p.line_segment([Pos2::new(x,dispatch_y),Pos2::new(x,return_y)],Stroke::new(1.0,muted_color));
+            p.circle_filled(Pos2::new(x,dispatch_y),3.0,muted_color);
+        }
+        for x in [left,center,right] {p.circle_filled(Pos2::new(x,return_y),3.0,muted_color);}
+        let arrow = |from:f32,to:f32,row:f32,count:usize,color:Color32,label:&str,dashed:bool| {
+            let start=Pos2::new(from,row);
+            let end=Pos2::new(to,row);
+            let line_ink=if count>0 {ink(ui,color)}else{muted_color};
+            let stroke=Stroke::new(if count>0 {1.75}else{0.9},line_ink);
+            let direction=(to-from).signum();
             if dashed {
-                let len = (to-from).abs();
-                let mut offset = 0.0_f32;
-                while offset < len {
+                let len=(to-from).abs();
+                let mut offset=0.0_f32;
+                while offset<len {
                     p.line_segment([Pos2::new(from+offset*direction,row),
                         Pos2::new(from+(offset+5.0).min(len)*direction,row)],stroke);
-                    offset += 8.0;
+                    offset+=8.0;
                 }
-            } else { p.line_segment([start,end],stroke); }
-            // Fixed-pixel arrowheads; egui Painter::arrow scales its head
-            // with segment length and made the overview's lines dominate.
-            p.line_segment([end,Pos2::new(to-7.0*direction,row-3.5)],stroke);
-            p.line_segment([end,Pos2::new(to-7.0*direction,row+3.5)],stroke);
-            p.text(Pos2::new((from+to)*0.5, row+8.0), egui::Align2::CENTER_CENTER,
-                format!("{label} {count}"), egui::FontId::proportional(10.0),
-                if count > 0 { ink(ui, color) } else { muted_color });
+            } else {p.line_segment([start,end],stroke);}
+            p.line_segment([end,Pos2::new(to-6.0*direction,row-3.5)],stroke);
+            p.line_segment([end,Pos2::new(to-6.0*direction,row+3.5)],stroke);
+            p.text(Pos2::new((from+to)*0.5,row+5.0),egui::Align2::CENTER_TOP,label,
+                count_font.clone(),line_ink);
         };
-        arrow(center+4.0, right-4.0, y, s.active_attempts, BLUE, hourly_tr("在途", "In flight"), false);
-        arrow(right-4.0, center+4.0, y+24.0, s.upstream_recent, GREEN, hourly_tr("上游返回", "Upstream"), true);
-        arrow(center-4.0, left+4.0, y+24.0, s.downstream_recent, GREEN, hourly_tr("下游入队", "Enqueue"), true);
+        arrow(center+5.0,right-5.0,dispatch_y,s.active_attempts,BLUE,&counts[0],false);
+        arrow(right-5.0,center+5.0,return_y,s.upstream_recent,GREEN,&counts[1],true);
+        arrow(center-5.0,left+5.0,return_y,s.downstream_recent,GREEN,&counts[2],true);
     });
 }
 
@@ -452,13 +512,26 @@ fn resource_foldout(ui: &mut Ui, scope: egui::Id, snap: &Snapshot, rtk: Option<&
 // ── ③ 统计范围 ───────────────────────────────────────────────────────
 
 /// Four summary scopes; activity heatmap has its own selector.
-fn range_bar(ui: &mut Ui, range: &mut DashboardRange) -> bool {
+fn range_bar(ui: &mut Ui, range: &mut DashboardRange, inline: bool) -> bool {
     const ORDER: [DashboardRange; 4] = [
         DashboardRange::Day, DashboardRange::Week, DashboardRange::Month, DashboardRange::Year,
     ];
     let current = ORDER.iter().position(|item| *item == *range).unwrap_or_default();
     let labels = ORDER.map(DashboardRange::label);
-    let next = segmented(ui, &labels, current);
+    let next = if inline {
+        let mut chosen=current;
+        let dark=graphite(ui);
+        for (index,label) in labels.iter().enumerate() {
+            let selected=index==current;
+            let fg=if selected {if dark {g::ON_ACCENT} else {Color32::WHITE}} else {ink(ui,TEXT_MUTED)};
+            let bg=if selected {ink(ui,PRIMARY)} else if dark {g::CARD}else{CARD};
+            let stroke=if selected {ink(ui,PRIMARY)}else{ink(ui,BORDER)};
+            if ui.add(egui::Button::new(RichText::new(*label).size(12.0).color(fg))
+                .fill(bg).stroke(Stroke::new(1.0,stroke)).min_size(Vec2::new(44.0,24.0))
+                .corner_radius(CornerRadius::same(6))).clicked() {chosen=index;}
+        }
+        chosen
+    } else { segmented(ui, &labels, current) };
     if next != current {
         *range = ORDER[next];
         true
@@ -521,7 +594,7 @@ fn usage_overview(
                 }
                 let shares_valid = matches!(composition, TokenComposition::Valid { .. });
                 for (label, n, color) in entries {
-                    ui.add_space(6.0);
+                    ui.add_space(if short_surface(ui) {2.0}else{6.0});
                     ui.horizontal_wrapped(|ui| {
                         ui.label(label);
                         ui.label(RichText::new(fmt_num(n)).monospace().strong());
@@ -567,7 +640,8 @@ fn draw_daily_tokens(ui: &mut Ui, days: &[DayView]) {
     let peak = days.iter().map(tokens).max().unwrap_or(0).max(1);
     let width = ui.available_width();
     if width < 52.0 { return; }
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 124.0), Sense::hover());
+    let height=if short_surface(ui) {96.0}else{124.0};
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let p = ui.painter_at(rect);
     let area = Rect::from_min_max(rect.left_top() + Vec2::new(0.0, 8.0), rect.right_bottom() - Vec2::new(0.0, 20.0));
     let unit = area.width() / count.max(1) as f32;
@@ -632,6 +706,10 @@ fn channel_overview(ui: &mut Ui, snap: &Snapshot) {
                 scroll_style.dormant_background_opacity = 0.25;
                 let stacked = ui.available_width() - scroll_style.allocated_width() < 190.0;
                 ui.style_mut().spacing.scroll = scroll_style;
+                if short_surface(ui) {
+                    ui.spacing_mut().interact_size.y=20.0;
+                    ui.spacing_mut().item_spacing.y=3.0;
+                }
                 let line_height = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Body));
                 let gap = ui.spacing().item_spacing.y;
                 let row_height = if stacked { line_height * 2.0 + gap } else { line_height };
@@ -897,7 +975,11 @@ fn health_snapshot(ui: &mut Ui, snap: &Snapshot) {
 // Keep large exact values on their own line. Measure before choosing columns,
 // rather than shrinking digits or hiding them behind ellipses.
 fn compact_stat_grid(ui: &mut Ui, stats: &[(&str, String, String, Color32)]) {
-    let columns = widgets::stat_columns(ui, stats, egui::FontId::monospace(21.0), 22.0).max(1);
+    let short=short_surface(ui);
+    let value_size=if short {20.0}else{21.0};
+    let side=if short {8}else{10};
+    let inset=(side*2+2) as f32;
+    let columns = widgets::stat_columns(ui, stats, egui::FontId::monospace(value_size), inset).max(1);
     for row in stats.chunks(columns) {
         ui.columns(columns, |panels| {
             for (panel, (label, value, sub, color)) in panels.iter_mut().zip(row) {
@@ -906,19 +988,19 @@ fn compact_stat_grid(ui: &mut Ui, stats: &[(&str, String, String, Color32)]) {
                     .fill(if graphite(panel) {g::CARD} else {CARD})
                     .stroke(Stroke::new(1.0, ink(panel, BORDER)))
                     .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(10, 5))
+                    .inner_margin(Margin::symmetric(side, if short {3}else{5}))
                     .show(panel, |ui| {
-                        ui.set_width((width - 22.0).max(40.0));
-                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.set_width((width - inset).max(40.0));
+                        ui.spacing_mut().item_spacing.y = if short {1.0}else{2.0};
                         ui.label(RichText::new(*label).size(11.5).color(ink(ui, TEXT_MUTED)));
-                        ui.label(RichText::new(value).monospace().size(21.0).strong().color(ink(ui, *color)));
+                        ui.label(RichText::new(value).monospace().size(value_size).strong().color(ink(ui, *color)));
                         if sub.is_empty() { ui.add_space(13.0); } else {
                             ui.label(RichText::new(sub).size(11.0).color(ink(ui, TEXT_MUTED)));
                         }
                     });
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(if short {4.0}else{6.0});
     }
 }
 
@@ -1373,8 +1455,13 @@ fn model_distribution(ui: &mut Ui, usage: Option<&UsageView>) {
             // Keep the title and sort controls outside the scroll viewport.
             // Only dense lists have an inner scroll; sparse rows stay natural.
             // Native wheel behavior passes scrolling to the page at either edge.
-            let row_height = ui.spacing().interact_size.y.max(18.0) + ui.spacing().item_spacing.y;
+            let short=short_surface(ui);
             ui.scope_builder(egui::UiBuilder::new().id(egui::Id::new("dashboard_model_distribution_rows_scope")), |ui| {
+                if short {
+                    ui.spacing_mut().interact_size.y=20.0;
+                    ui.spacing_mut().item_spacing.y=3.0;
+                }
+                let row_height = ui.spacing().interact_size.y.max(18.0) + ui.spacing().item_spacing.y;
                 let mut scroll_style = egui::style::ScrollStyle::solid();
                 scroll_style.dormant_handle_opacity = 0.75;
                 scroll_style.dormant_background_opacity = 0.25;
@@ -2008,6 +2095,97 @@ mod hourly_token_tests {
                         "closed disclosure reopened after resize: {label}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn dashboard_short_surface_keeps_period_live_and_channel_rows_visible() {
+        use super::compact_layout_test_support as layout;
+        let snap=Snapshot {ok:true,providers:(0..12).map(|i|crate::gateway::ProviderView {
+            name:format!("short-channel-{i:02}"),computed_status:if i==11 {"unhealthy".into()}else{"healthy".into()},
+            ..Default::default()
+        }).collect(),..Default::default()};
+        let usage=UsageView {range:DashboardRange::Day,
+            summary:crate::gateway::UsageSummary {
+                requests:1_266_000_000,success:1_265_999_000,errors:1_000,
+                total_tokens:3_575_000_000,reported_tokens:3_571_000_000,estimated_tokens:4_000_000,
+                ..Default::default()
+            },
+            models:(0..12).map(|i|crate::gateway::ModelUsage {
+                model_id:format!("short-model-{i:02}"),provider:"short-channel-00".into(),
+                total_tokens:303_456_789-i as u64,requests:123_456-i as u64,..Default::default()
+            }).collect(),..Default::default()};
+        let history=crate::gateway::UsageHistory::new(crate::kernel::repaint::repaint_fn(||{}));
+        let live=crate::ui::live_flow_page::LivePreview {active_attempts:3,upstream_recent:2,
+            downstream_recent:1,age_ms:700};
+        for dark in [false,true] {
+            let ctx=egui::Context::default();
+            theme::apply_light(&ctx);
+            theme::set_graphite(&ctx,dark);
+            ctx.all_styles_mut(|style|style.animation_time=0.0);
+            let mut range=DashboardRange::Day;
+            let mut heat=HeatRange::Year;
+            let mut changed=false;
+            let mut render=|events:Vec<egui::Event>| {
+                ctx.run_ui(egui::RawInput {
+                    // Exercise the real entry with an extra 70 px for the
+                    // outer app/fixture header, not an isolated child card.
+                    screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(900.0,560.0))),
+                    events,..Default::default()
+                },|ui| {
+                    ui.add_space(70.0);
+                    let (_,switched,_) = show_with_live(ui,&snap,Some(&usage),&history,false,None,None,None,None,
+                        &mut range,&mut heat,None,Some(live));
+                    changed|=switched;
+                })
+            };
+            let first=render(Vec::new());
+            let shapes=&first.shapes;
+            let heading=layout::text(shapes,i18n::t("仪表盘"));
+            let refresh=layout::text(shapes,i18n::t("刷新"));
+            assert!((heading.center().y-refresh.center().y).abs()<18.0,"refresh escaped compact toolbar");
+            for period in DashboardRange::ALL {
+                // Header scope label must be on this line, not the lower
+                // independent activity control of the same localized name.
+                let bounds=layout::text(shapes,period.label());
+                assert!((heading.center().y-bounds.center().y).abs()<18.0,"period escaped compact toolbar");
+            }
+            let kpi=layout::card(shapes,i18n::t("请求数"),dark);
+            layout::text_in(shapes,"1,266,000,000",Some(kpi));
+            let rate=layout::card(shapes,i18n::t("成功率"),dark);
+            layout::text_in(shapes,">99.9%",Some(rate));
+            assert!(kpi.height()<75.0,"short KPI exceeds density budget");
+            let flow=layout::card(shapes,hourly_tr("实时流摘要","Live flow"),dark);
+            for label in [format!("{} 3",hourly_tr("在途","In flight")),
+                format!("{} 2",hourly_tr("上游返回","Upstream")),
+                format!("{} 1",hourly_tr("下游入队","Enqueue"))] {
+                layout::text_in(shapes,&label,Some(flow));
+            }
+            let channels=layout::card(shapes,i18n::t("渠道健康"),dark);
+            let model=layout::card(shapes,i18n::t("模型分布"),dark);
+            for name in ["short-channel-11","short-channel-00","short-channel-01","short-channel-02"] {
+                layout::text_in(shapes,name,Some(channels));
+            }
+            layout::text_in(shapes,"short-model-00",Some(model));
+            assert!(flow.bottom()<340.0,"live summary not above first-fold budget");
+            let pos=layout::text(shapes,DashboardRange::Week.label()).center();
+            let pointer=|pressed|egui::Event::PointerButton {pos,button:egui::PointerButton::Primary,
+                pressed,modifiers:egui::Modifiers::NONE};
+            render(vec![egui::Event::PointerMoved(pos),pointer(true)]);
+            render(vec![pointer(false)]);
+            let frame=render(Vec::new());
+            drop(render);
+            assert_eq!(range,DashboardRange::Week);
+            assert_eq!(heat,HeatRange::Year);
+            assert!(changed,"range control emitted no actual scope change");
+            // The prior Day snapshot is still supplied, but must not paint
+            // its KPI on the newly selected Week scope.
+            fn has(shape:&egui::Shape,label:&str)->bool {
+                match shape {egui::Shape::Text(t)=>t.galley.text()==label,
+                    egui::Shape::Vec(shapes)=>shapes.iter().any(|s|has(s,label)),_=>false}
+            }
+            assert!(!frame.shapes.iter().any(|s|has(&s.shape,"1,266,000,000")),
+                "old day total escaped range validation");
         }
     }
 

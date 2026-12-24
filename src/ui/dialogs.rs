@@ -98,7 +98,7 @@ pub const MODAL_FRAME: fn() -> Frame = || {
 
 pub fn show(
     ctx: &egui::Context,
-    snap: &Snapshot,
+    _snap: &Snapshot,
     base: &str,
     cmd_tx: &Sender<crate::gateway::Cmd>,
     act_tx: &Sender<Result<String, String>>,
@@ -106,6 +106,11 @@ pub fn show(
     picker_tx: &Sender<PickerMsg>,
     kui: &mut KeysUi,
 ) {
+    // File drafts can never outlive the explicit local editor scope.
+    let local_path = kui.local_dir_display().unwrap_or_default();
+    if !kui.local_editor_active() || !kui.has_local_draft() {
+        kui.clear_file_drafts();
+    }
     // ── 添加密钥（模态） ──
     if let Some(mut add) = kui.adding.clone() {
         let mut do_add = false;
@@ -114,6 +119,7 @@ pub fn show(
             .frame(MODAL_FRAME())
             .show(ctx, |ui| {
                 ui.label(RichText::new(i18n::t("添加密钥")).heading().strong());
+                ui.monospace(&local_path);
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(i18n::t("选择提供方，粘贴该提供方的 API key。"))
@@ -123,14 +129,8 @@ pub fn show(
                 ui.add_space(10.0);
                 ui.label(RichText::new(i18n::t("提供方")).small().color(TEXT_MUTED));
                 ui.horizontal_wrapped(|ui| {
-                    // 渠道来源：网关已加载的 + config.yaml 里配了但网关还没加载的（如刚新建）
-                    let mut names: Vec<String> =
-                        snap.providers.iter().map(|p| p.name.clone()).collect();
-                    for n in kui.prov_enabled.keys() {
-                        if !names.contains(n) {
-                            names.push(n.clone());
-                        }
-                    }
+                    // Explicit local file only; never mix remote runtime names.
+                    let mut names: Vec<String> = kui.prov_enabled.keys().cloned().collect();
                     names.sort();
                     if names.is_empty() {
                         ui.label(
@@ -174,33 +174,24 @@ pub fn show(
             // 直写 keys.yaml（用户裁定 2026-11-03：不再走 /admin 的增删接口）
             let prov = add.provider.clone();
             let value = add.key.trim().to_string();
-            let result = (|| -> Result<(), String> {
-                if !kui.io.read_enabled()?.contains_key(&prov) {
-                    return Err(i18n::t("渠道尚未出现在本地配置，请核对部署目录").into());
-                }
-                let keys = kui.io.read_keys()?;
-                if keys.get(&prov).is_some_and(|ks| ks.iter().any(|k| k == &value)) {
-                    return Err(i18n::t("该渠道已配置这把密钥").into());
-                }
-                kui.io.ensure_provider(Target::Keys, &prov, |e| e.list_add("api_keys", &value))
-            })();
+            let result = add_local_key(kui,&prov,&value);
             match result {
                 Ok(()) => {
                     kui.io_error = None;
                     kui.focus_provider(&prov);
-                    let _ = act_tx.send(Ok(i18n::tf("已写入密钥配置：{}，待热加载后手动验证", &[&prov])));
-                    let _ = cmd_tx.send(crate::gateway::Cmd::Refresh);
-                    kui.adding = None;
+                    kui.clear_file_drafts();
+                    kui.reload();
+                    kui.note_local(Ok(ctl_text("已写入本地密钥文件，网关生效未确认","Local key file written; gateway application unconfirmed").into()));
                 }
                 Err(e) => {
-                    kui.io_error = Some(e.clone());
-                    let _ = act_tx.send(Err(e));
-                    kui.adding = Some(add); // 保留输入，便于重试
+                    kui.reload();
+                    if kui.has_local_draft() { kui.adding = Some(add); }
+                    kui.note_local(Err(e));
                 }
             }
         } else if cancel {
-            kui.adding = None;
-        } else {
+            kui.clear_file_drafts();
+        } else if kui.has_local_draft() {
             kui.adding = Some(add);
         }
     }
@@ -214,6 +205,7 @@ pub fn show(
             .show(ctx, |ui| {
                 ui.set_width(520.0);
                 ui.label(RichText::new(i18n::t("添加渠道")).heading().strong());
+                ui.monospace(&local_path);
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
@@ -338,20 +330,19 @@ pub fn show(
             match add_channel(kui, &add) {
                 Ok(()) => {
                     kui.focus_provider(add.name.trim());
-                    kui.navigate_to_provider = Some(add.name.trim().to_string());
-                    let _ = act_tx.send(Ok(i18n::tf("已写入渠道配置：{}，待热加载后手动验证", &[&add.name.trim()])));
-                    let _ = cmd_tx.send(crate::gateway::Cmd::Refresh);
-                    kui.add_provider = None;
+                    kui.clear_file_drafts();
+                    kui.reload();
+                    kui.note_local(Ok(ctl_text("已写入本地渠道配置，网关生效未确认","Local provider files written; gateway application unconfirmed").into()));
                 }
                 Err(e) => {
-                    kui.io_error = Some(e.clone());
-                    add.error = Some(e);
-                    kui.add_provider = Some(add); // 保留输入，便于重试
+                    kui.reload();
+                    if kui.has_local_draft() { add.error=Some(e.clone()); kui.add_provider=Some(add); }
+                    kui.note_local(Err(e));
                 }
             }
         } else if cancel {
-            kui.add_provider = None;
-        } else {
+            kui.clear_file_drafts();
+        } else if kui.has_local_draft() {
             kui.add_provider = Some(add);
         }
     }
@@ -365,6 +356,7 @@ pub fn show(
             .show(ctx, |ui| {
                 crate::theme::graphite::scope(ui, |ui| {
                     ui.label(RichText::new(ctl_text("更换凭据", "Replace credential")).heading().strong());
+                    ui.monospace(&local_path);
                     ui.label(RichText::new(format!("{} / {}", ed.provider, ed.masked)).small().monospace());
                     ui.add_space(8.0);
                     ui.label(ctl_text("输入新值；原值不会回显。", "Enter a new credential; the existing value is not shown."));
@@ -374,12 +366,13 @@ pub fn show(
                             .password(true)
                             .hint_text(ctl_text("粘贴新凭据", "Paste new credential")),
                     );
-                    if ed.keep_disabled {
-                        ui.label(RichText::new(ctl_text(
-                            "保留停用：新凭据先写入配置停用名单，不会因更换接收新请求。",
-                            "Keep disabled: the replacement stays disabled in configuration and will not take new requests.",
-                        )).small().color(crate::theme::graphite::AMBER));
-                    }
+                    ui.checkbox(&mut ed.keep_disabled,ctl_text(
+                        "默认将新凭据写为配置停用（运行态未知）",
+                        "Keep the replacement disabled in configuration (runtime unknown)"));
+                    ui.label(RichText::new(ctl_text(
+                        "原配置停用标记始终保留到新凭据；网关运行态及生效未确认。",
+                        "An existing configured disable is always preserved on the replacement; runtime application is unconfirmed.",
+                    )).small().color(crate::theme::graphite::AMBER));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui.add_enabled(!ed.draft.trim().is_empty(), Button::new(i18n::t("保存"))).clicked() {
@@ -393,26 +386,24 @@ pub fn show(
         if save && !ed.draft.trim().is_empty() {
             match replace_credential(kui, &ed) {
                 Ok(clean) => {
-                    kui.io_error = None;
+                    kui.clear_file_drafts();
                     kui.reload();
                     let msg = if clean {
-                        ctl_text("新凭据已写入，待网关热加载。", "Replacement written; waiting for the gateway to reload.")
+                        ctl_text("新凭据已写入本地文件，网关生效未确认。", "Replacement written to local files; gateway application unconfirmed.")
                     } else {
                         ctl_text("新凭据已写入并保持停用，旧的停用标记未清理。", "Replacement written and kept disabled; old disabled marker could not be removed.")
                     };
-                    let _ = act_tx.send(Ok(msg.into()));
-                    let _ = cmd_tx.send(crate::gateway::Cmd::Refresh);
-                    kui.editing = None;
+                    kui.note_local(if clean {Ok(msg.into())} else {Err(msg.into())});
                 }
                 Err(err) => {
-                    kui.io_error = Some(err.clone());
-                    let _ = act_tx.send(Err(err));
-                    kui.editing = Some(ed);
+                    kui.reload();
+                    if kui.has_local_draft() { kui.editing=Some(ed); }
+                    kui.note_local(Err(err));
                 }
             }
         } else if cancel {
-            kui.editing = None;
-        } else {
+            kui.clear_file_drafts();
+        } else if kui.has_local_draft() {
             kui.editing = Some(ed);
         }
     }
@@ -474,9 +465,10 @@ pub fn show(
             .show(ctx, |ui| {
                 ui.set_width(420.0);
                 ui.label(RichText::new(i18n::t("删除密钥")).heading().strong());
+                ui.monospace(&local_path);
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new(i18n::t("删除后该密钥将从 config.yaml 移除，且不可撤销。"))
+                    RichText::new(ctl_text("从本地 keys.yaml 删除凭据，再清理 config.yaml 停用指纹；网关生效未确认。","Remove credential from local keys.yaml, then clean its disabled marker in config.yaml; gateway application unconfirmed."))
                         .small()
                         .color(RED),
                 );
@@ -514,30 +506,25 @@ pub fn show(
             // 直写 keys.yaml（用户裁定 2026-11-03：不再走 /admin 的删除接口）
             let prov = del.provider.clone();
             let kid = del.key_id.clone();
-            let dmask = del.masked.clone();
             // 删值 = 删 keys.yaml + 清停用指纹（否则重新加同一把 key 会被静默停用）
-            let result = (|| -> Result<(), String> {
-                let value = kui.io.find_value(&prov, &kid)?;
-                kui.io
-                    .mutate(Target::Keys, &prov, |e| e.list_remove("api_keys", &value))?;
-                kui.io
-                    .mutate(Target::Config, &prov, |e| e.list_remove("disabled_keys", &kid))
-            })();
+            let result = delete_local_key(kui,&prov,&kid);
             match result {
-                Ok(()) => {
+                Ok(clean) => {
                     kui.io_error = None;
-                    let _ = act_tx.send(Ok(i18n::tf("已删除 {} 的密钥 {}", &[&prov, &dmask])));
-                    let _ = cmd_tx.send(crate::gateway::Cmd::Refresh);
-                    kui.delete_confirm = None;
+                    let msg=if clean {ctl_text("本地凭据已移除，网关生效未确认","Local credential removed; gateway application unconfirmed")}
+                        else {ctl_text("本地凭据已移除，停用指纹清理未确认","Local credential removed; disabled-marker cleanup unconfirmed")};
+                    kui.clear_file_drafts();
+                    kui.reload();
+                    kui.note_local(if clean {Ok(msg.into())} else {Err(msg.into())});
                 }
                 Err(e) => {
-                    kui.io_error = Some(e.clone());
-                    let _ = act_tx.send(Err(e));
-                    kui.delete_confirm = None; // 删除失败不弹着不动，错误走横幅
+                    kui.clear_file_drafts();
+                    kui.reload();
+                    kui.note_local(Err(e));
                 }
             }
         } else if cancel {
-            kui.delete_confirm = None;
+            kui.clear_file_drafts();
         }
     }
 
@@ -575,7 +562,7 @@ pub fn show(
     }
 
     // ── 刷新模型（多选启用） ──
-    if kui.picker.is_some() {
+    if !kui.local_editor_active() && kui.picker.is_some() {
         dlg_picker(ctx, base, cmd_tx, act_tx, picker_tx, kui);
     }
 }
@@ -792,7 +779,38 @@ const KEY_MODAL_FRAME: fn() -> Frame = || {
         .inner_margin(Margin::same(15))
 };
 
-fn replace_credential(kui: &KeysUi, ed: &EditKey) -> Result<bool, String> {
+fn local_mutation_error() -> String {
+    ctl_text("本地文件操作未确认，请核对配置。","Local file operation not confirmed; check configuration.").into()
+}
+
+fn add_local_key(kui: &mut KeysUi, prov: &str, value: &str) -> Result<(),String> {
+    let io=kui.prepare_local_draft_write()?;
+    if !io.read_enabled().map_err(|_|local_mutation_error())?.contains_key(prov) {
+        return Err(i18n::t("渠道尚未出现在本地配置，请核对部署目录").into());
+    }
+    let keys = io.read_keys().map_err(|_|local_mutation_error())?;
+    let new_id=key_fingerprint(value);
+    if value.is_empty() || keys.get(prov).is_some_and(|ks| ks.iter().any(|k| key_fingerprint(k)==new_id)) {
+        return Err(i18n::t("该渠道已配置这把密钥").into());
+    }
+    io.ensure_provider(Target::Keys,prov,|e| e.list_add_allow_empty("api_keys",value)).map_err(|_|local_mutation_error())
+}
+
+fn delete_local_key(kui: &mut KeysUi, prov: &str, kid: &str) -> Result<bool,String> {
+    let io=kui.prepare_local_draft_write()?;
+    let value=io.find_value(prov,kid).map_err(|_|local_mutation_error())?;
+    io.mutate(Target::Keys,prov,|e|e.list_remove_keep_empty("api_keys",&value)).map_err(|_|local_mutation_error())?;
+    // Never remove a disabled marker while the old credential still exists.
+    let remaining=io.read_keys().map_err(|_|local_mutation_error())?;
+    if remaining.get(prov).is_none_or(|ks|ks.iter().any(|k|key_fingerprint(k)==kid)) {
+        return Err(local_mutation_error());
+    }
+    Ok(io.mutate(Target::Config,prov,|e|e.list_remove_keep_empty("disabled_keys",kid)).is_ok()
+        && io.read_disabled_keys().is_ok_and(|m|m.get(prov).is_some_and(|ids|!ids.iter().any(|id|id==kid))))
+}
+
+fn replace_credential(kui: &mut KeysUi, ed: &EditKey) -> Result<bool, String> {
+    let io = kui.prepare_local_draft_write()?;
     let new = ed.draft.trim();
     let prov = &ed.provider;
     let kid = &ed.key_id;
@@ -802,40 +820,49 @@ fn replace_credential(kui: &KeysUi, ed: &EditKey) -> Result<bool, String> {
         return Err(ctl_text("新凭据不能为空", "A new credential is required.").into());
     }
     // Resolve the selected fingerprint only at the explicit file mutation boundary.
-    let old = kui.io.find_value(prov, kid).map_err(|_| failed())?;
+    let old = io.find_value(prov, kid).map_err(|_| failed())?;
     if new == old.as_str() { return Err(ctl_text("新凭据不能与原值相同", "The replacement must differ from the old credential.").into()); }
-    let existing = kui.io.read_keys().map_err(|_| failed())?;
-    if existing.get(prov).is_some_and(|keys| keys.iter().any(|value| value.as_str() == new)) {
+    let existing = io.read_keys().map_err(|_| failed())?;
+    let new_id = key_fingerprint(new);
+    if existing.get(prov).is_some_and(|keys| keys.iter().any(|value| key_fingerprint(value)==new_id)) {
         return Err(i18n::t("该渠道已配置这把密钥").into());
     }
-    let new_id = key_fingerprint(new);
-    let disabled = kui.io.read_disabled_keys().map_err(|_| failed())?;
+    let disabled = io.read_disabled_keys().map_err(|_| failed())?;
     let configured = disabled.get(prov);
     let old_locked = configured.is_some_and(|ids| ids.contains(kid));
     let stage_new = (old_locked || ed.keep_disabled)
         && !configured.is_some_and(|ids| ids.contains(&new_id));
     if stage_new {
         // Do not briefly admit a replacement to an already disabled Key.
-        kui.io.mutate(Target::Config, prov, |e| e.list_add("disabled_keys", &new_id))
+        io.mutate(Target::Config, prov, |e| e.list_add_allow_empty("disabled_keys", &new_id))
             .map_err(|_| failed())?;
+        if !io.read_disabled_keys().is_ok_and(|m|m.get(prov).is_some_and(|ids|ids.contains(&new_id))) {
+            return Err(failed());
+        }
     }
-    if kui.io.mutate(Target::Keys, prov, |e| {
+    if io.mutate(Target::Keys, prov, |e| {
         if e.list_contains("api_keys", new) {
             return Err(i18n::t("该渠道已配置这把密钥").into());
         }
         e.list_replace("api_keys", &old, new)
     }).is_err() {
         // Only undo a marker we added, when the replacement is proven absent.
-        if stage_new && kui.io.read_keys().is_ok_and(|ks| {
+        if stage_new && io.read_keys().is_ok_and(|ks| {
             !ks.get(prov).is_some_and(|items| items.iter().any(|value| value.as_str() == new))
         }) {
-            let _ = kui.io.mutate(Target::Config, prov, |e| e.list_remove("disabled_keys", &new_id));
+            let _ = io.mutate(Target::Config, prov, |e| e.list_remove_keep_empty("disabled_keys", &new_id));
         }
         return Err(failed());
     }
-    let clean = !old_locked || kui.io.mutate(Target::Config, prov, |e| {
-        e.list_remove("disabled_keys", kid)
-    }).is_ok();
+    let replaced=io.read_keys().map_err(|_| failed())?;
+    if !replaced.get(prov).is_some_and(|ks|ks.iter().any(|k|k.as_str()==new)
+        && !ks.iter().any(|k|key_fingerprint(k)==*kid)) {
+        // Unverified replacement: retain both markers; never re-admit old.
+        return Err(failed());
+    }
+    let clean = !old_locked || (io.mutate(Target::Config, prov, |e| {
+        e.list_remove_keep_empty("disabled_keys", kid)
+    }).is_ok() && io.read_disabled_keys().is_ok_and(|m|m.get(prov).is_some_and(|ids|!ids.contains(kid))));
     Ok(clean)
 }
 
@@ -868,6 +895,7 @@ mod key_metadata_export_tests {
 ///
 /// 失败语义：`keys.yaml` 写失败时回滚刚建的 `config.yaml` 块，避免留下半截渠道。
 fn add_channel(kui: &mut KeysUi, add: &AddProvider) -> Result<(), String> {
+    let io=kui.prepare_local_draft_write()?;
     let name = add.name.trim();
     if name.is_empty() {
         return Err(i18n::t("渠道名不能为空").into());
@@ -878,10 +906,21 @@ fn add_channel(kui: &mut KeysUi, add: &AddProvider) -> Result<(), String> {
     {
         return Err(i18n::t("渠道名只能包含字母、数字、下划线、连字符").into());
     }
-    if kui.io.read_enabled()?.contains_key(name) {
+    // ensure_provider writes a plain YAML key. ASCII alone does not prove
+    // a string identity (true, null, numbers, etc. are legal YAML scalars).
+    // Verify the exact emitted header before touching either file.
+    let sample=format!("providers:\n  {name}:\n    enabled: true\n");
+    let plain_name=serde_yaml::from_str::<serde_yaml::Value>(&sample).ok()
+        .is_some_and(|v|v.get("providers").and_then(|p|p.as_mapping())
+            .is_some_and(|m|m.len()==1 && m.iter().next().and_then(|(k,_)|k.as_str())==Some(name)));
+    if !plain_name {
+        return Err(ctl_text("渠道名无法作为普通 YAML 字符串安全写入，请使用含字母的非保留名称。",
+                            "Provider name is not a safe plain YAML string; use a non-reserved name containing letters.").into());
+    }
+    if io.read_enabled().map_err(|_|local_mutation_error())?.contains_key(name) {
         return Err(i18n::tf("渠道 `{}` 已存在于 config.yaml 的 providers", &[&name]));
     }
-    if kui.io.read_keys()?.contains_key(name) {
+    if io.read_keys().map_err(|_|local_mutation_error())?.contains_key(name) {
         return Err(i18n::tf("渠道 `{}` 已存在于 keys.yaml 的 providers", &[&name]));
     }
     let base = add.base_url.trim();
@@ -899,7 +938,7 @@ fn add_channel(kui: &mut KeysUi, add: &AddProvider) -> Result<(), String> {
     let base = yaml_scalar(base);
 
     // 1) config.yaml：建渠道块（只写非默认字段，其余交给网关默认值）
-    kui.io.ensure_provider(Target::Config, name, |e| {
+    io.ensure_provider(Target::Config, name, |e| {
         e.set_scalar("type", kind)?;
         e.set_scalar("enabled", if add.enabled { "true" } else { "false" })?;
         e.set_scalar("base_url", &base)?;
@@ -912,26 +951,163 @@ fn add_channel(kui: &mut KeysUi, add: &AddProvider) -> Result<(), String> {
             e.set_scalar("auth_header", "x-api-key")?;
         }
         Ok(())
-    })?;
+    }).map_err(|_|local_mutation_error())?;
 
     // 2) keys.yaml：渠道块 + 可选第一把 key
     let key = add.key.trim().to_string();
-    if let Err(e) = kui.io.ensure_provider(Target::Keys, name, |e| {
+    if io.ensure_provider(Target::Keys, name, |e| {
         e.set_scalar("base_url", &base)?;
         if !key.is_empty() {
-            e.list_add("api_keys", &key)?;
+            e.list_add_allow_empty("api_keys", &key)?;
         }
         Ok(())
-    }) {
-        return match kui.io.remove_provider(Target::Config, name) {
-            Ok(()) => Err(i18n::tf("写入 keys.yaml 失败，已回滚 config.yaml：{}", &[&e])),
-            Err(rollback) => Err(format!("keys.yaml write failed: {e}; config rollback failed: {rollback}")),
+    }).is_err() {
+        return match io.remove_provider(Target::Config, name) {
+            Ok(()) => Err(ctl_text("本地 keys.yaml 写入失败，已回滚渠道配置","Local keys.yaml write failed; provider configuration rolled back").into()),
+            Err(_) => Err(ctl_text("本地 keys.yaml 写入失败，渠道配置回滚未确认","Local keys.yaml write failed; provider configuration rollback unconfirmed").into()),
         };
     }
 
-    kui.reload();
-    kui.io_error = None;
     Ok(())
+}
+
+#[cfg(test)]
+mod local_file_revision_tests {
+    use super::*;
+    struct Fixture(std::path::PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+            let id=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+            let dir=std::env::temp_dir().join(format!("harbor-local-draft-{}-{id}-{}",std::process::id(),chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("config.yaml"),"providers:\n  p:\n    enabled: true\n    base_url: https://a.invalid/v1\n").unwrap();
+            std::fs::write(dir.join("keys.yaml"),"providers:\n  p:\n    api_keys:\n      - SYNTHETIC_OLD0\n").unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for Fixture { fn drop(&mut self) { let _=std::fs::remove_dir_all(&self.0); } }
+
+    #[test]
+    fn inline_disabled_key_delete_fails_closed_without_writes() {
+        let fixture=Fixture::new();
+        let id=key_fingerprint("SYNTHETIC_OLD0");
+        let config=format!("providers:\n  p:\n    enabled: true\n    disabled_keys:\n      - {id}\n");
+        let keys="providers:\n  p:\n    api_keys: [SYNTHETIC_OLD0]\n";
+        std::fs::write(fixture.0.join("config.yaml"),&config).unwrap();
+        std::fs::write(fixture.0.join("keys.yaml"),keys).unwrap();
+        let mut state=KeysUi::default();
+        state.io=crate::config_io::ConfigIo::new(fixture.0.clone());
+        // Test the actual save boundary even if a caller possessed a draft.
+        assert!(state.open_test_local_draft());
+        assert!(state.io_error.is_some());
+        assert!(delete_local_key(&mut state,"p",&id).is_err());
+        assert_eq!(std::fs::read(fixture.0.join("config.yaml")).unwrap(),config.as_bytes());
+        assert_eq!(std::fs::read(fixture.0.join("keys.yaml")).unwrap(),keys.as_bytes());
+        assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(),2);
+    }
+
+    #[test]
+    fn final_block_key_remove_keeps_typed_empty_lists_then_adds() {
+        let fixture=Fixture::new();
+        let id=key_fingerprint("SYNTHETIC_OLD0");
+        std::fs::write(fixture.0.join("config.yaml"),format!("providers:\n  p:\n    disabled_keys:\n      - {id}\n  q:\n    enabled: false\n")).unwrap();
+        let mut state=KeysUi::default();
+        state.io=crate::config_io::ConfigIo::new(fixture.0.clone());
+        assert!(state.open_test_local_draft());
+        assert_eq!(delete_local_key(&mut state,"p",&id),Ok(true));
+        assert!(state.io.read_keys().unwrap()["p"].is_empty());
+        assert!(state.io.read_disabled_keys().unwrap()["p"].is_empty());
+        assert!(!state.io.read_enabled().unwrap()["q"]);
+        assert!(std::fs::read_to_string(fixture.0.join("keys.yaml")).unwrap().contains("api_keys: []"));
+        assert!(state.open_test_local_draft());
+        assert!(state.io_error.is_none());
+        assert!(add_local_key(&mut state,"p","SYNTHETIC_NEW0").is_ok());
+        assert_eq!(state.io.read_keys().unwrap()["p"],["SYNTHETIC_NEW0"]);
+    }
+
+    #[test]
+    fn add_channel_rejects_nonstring_plain_yaml_names_before_writes() {
+        for name in ["true","false","null","123","0x123"] {
+            let fixture=Fixture::new();
+            let config=std::fs::read(fixture.0.join("config.yaml")).unwrap();
+            let keys=std::fs::read(fixture.0.join("keys.yaml")).unwrap();
+            let mut state=KeysUi::default();
+            state.io=crate::config_io::ConfigIo::new(fixture.0.clone());
+            assert!(state.open_test_local_draft());
+            let mut add=AddProvider::new();
+            add.name=name.into();
+            add.base_url="https://new.invalid/v1".into();
+            add.key="SYNTHETIC_NEW0".into();
+            assert!(add_channel(&mut state,&add).is_err(),"{name}");
+            assert_eq!(std::fs::read(fixture.0.join("config.yaml")).unwrap(),config);
+            assert_eq!(std::fs::read(fixture.0.join("keys.yaml")).unwrap(),keys);
+            assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(),2);
+        }
+    }
+
+    #[test]
+    fn add_channel_accepts_normal_plain_yaml_string_name() {
+        let fixture=Fixture::new();
+        let mut state=KeysUi::default();
+        state.io=crate::config_io::ConfigIo::new(fixture.0.clone());
+        assert!(state.open_test_local_draft());
+        let mut add=AddProvider::new();
+        add.name="new-provider2".into();
+        add.base_url="https://new.invalid/v1".into();
+        add.key="SYNTHETIC_NEW0".into();
+        assert!(add_channel(&mut state,&add).is_ok());
+        assert!(state.io.read_enabled().unwrap()["new-provider2"]);
+        assert_eq!(state.io.read_keys().unwrap()["new-provider2"],["SYNTHETIC_NEW0"]);
+        assert!(state.io.read_enabled().unwrap()["p"]);
+        assert_eq!(state.io.read_keys().unwrap()["p"],["SYNTHETIC_OLD0"]);
+        assert!(state.open_test_local_draft());
+        assert!(state.io_error.is_none());
+    }
+
+    #[test]
+    fn all_local_mutation_handlers_reject_stale_same_name_endpoint_or_key_revision() {
+        for kind in 0..4 {
+            for change_config in [true,false] {
+                let fixture=Fixture::new();
+                let mut state=KeysUi::default();
+                state.io=crate::config_io::ConfigIo::new(fixture.0.clone());
+                assert!(state.open_test_local_draft());
+                let edit=EditKey {provider:"p".into(),key_id:key_fingerprint("SYNTHETIC_OLD0"),
+                    masked:"••••OLD0".into(),draft:"SYNTHETIC_NEW0".into(),keep_disabled:true};
+                let mut provider=AddProvider::new();
+                provider.name="new-provider".into();
+                provider.base_url="https://c.invalid/v1".into();
+                // Simulate exactly the draft displayed in the modal.
+                match kind {
+                    0 => state.adding=Some(crate::keys_page::AddKey {provider:"p".into(),key:"SYNTHETIC_NEW0".into(),tier_paid:false}),
+                    1 => state.editing=Some(edit.clone()),
+                    2 => state.delete_confirm=Some(DeleteKey {provider:"p".into(),key_id:edit.key_id.clone(),masked:edit.masked.clone()}),
+                    _ => state.add_provider=Some(provider.clone()),
+                }
+                if change_config {
+                    // Same provider name and byte length; endpoint changes.
+                    std::fs::write(fixture.0.join("config.yaml"),"providers:\n  p:\n    enabled: true\n    base_url: https://b.invalid/v1\n").unwrap();
+                } else {
+                    std::fs::write(fixture.0.join("keys.yaml"),"providers:\n  p:\n    api_keys:\n      - SYNTHETIC_OLD1\n").unwrap();
+                }
+                let config=std::fs::read(fixture.0.join("config.yaml")).unwrap();
+                let keys=std::fs::read(fixture.0.join("keys.yaml")).unwrap();
+                let rejected=match kind {
+                    0=>add_local_key(&mut state,"p","SYNTHETIC_NEW0").is_err(),
+                    1=>replace_credential(&mut state,&edit).is_err(),
+                    2=>delete_local_key(&mut state,"p",&edit.key_id).is_err(),
+                    _=>add_channel(&mut state,&provider).is_err(),
+                };
+                assert!(rejected);
+                assert!(!state.has_local_draft() && state.adding.is_none() && state.editing.is_none()
+                    && state.delete_confirm.is_none() && state.add_provider.is_none());
+                assert_eq!(std::fs::read(fixture.0.join("config.yaml")).unwrap(),config);
+                assert_eq!(std::fs::read(fixture.0.join("keys.yaml")).unwrap(),keys);
+                assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(),2,"no temp/backup/mutation");
+            }
+        }
+    }
 }
 
 /// 表单左侧的弱化标签

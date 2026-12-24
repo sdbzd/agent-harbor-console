@@ -30,37 +30,36 @@ jobs:
               $head -cnotmatch '^[0-9a-f]{40}$' -or $head -cne $env:EXPECTED_HEAD -or
               $env:EXPECTED_PR -cne '36' -or $env:EXPECTED_BASE_REF -cne 'stage/daily-usage-console-test-011-1' -or
               $env:EXPECTED_BASE_SHA -cne '0e2d681c3e6776332e45ff17ffed5d4c646c2383') {
-            throw 'Unexpected Test.13 repository or exact PR identity'
+            throw 'Unexpected Test.14 repository or exact PR identity'
           }
-          $actualParent = 'fe89eff91a60a879eba5f406746b52d895b21d54'
+          $actualParent = 'b1fd319e8c17da3d129953ae1bea3220e41c2efd'
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
           if ($parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $actualParent -or
-              (git rev-parse "$actualParent^{tree}").Trim() -cne 'a31a0121c2e59a9478a535baef7a85f0ead7d66c') {
-            throw 'Unexpected Test.13 parent or published Test.12 tree'
+              (git rev-parse "$actualParent^{tree}").Trim() -cne '3a06fed270dc00ba7ace1f3a10b7244e78ab3729') {
+            throw 'Unexpected Test.14 parent or published Test.13 tree'
           }
           $previousMerge = @((git rev-list --parents -n 1 $actualParent).Trim() -split '\s+')
           if ($previousMerge.Count -ne 3 -or $previousMerge[0] -cne $actualParent -or
-              $previousMerge[1] -cne 'f9dce8e9f8baceb73272590a8f8039f2ebea324d' -or
-              $previousMerge[2] -cne '0a36915465d2f447eb048b55f138a4ae325ee988') {
-            throw 'Unexpected tested Test.12 source ancestry'
+              $previousMerge[1] -cne 'fe89eff91a60a879eba5f406746b52d895b21d54' -or
+              $previousMerge[2] -cne '404b98c21d4cbb0153639c7db6e07822427ab431') {
+            throw 'Unexpected tested Test.13 source ancestry'
           }
           $expectedBlobs = @{
-            'src/kernel/gateway/mod.rs' = '7591099d8c275bc00c83be20cf61a4a9dc910539'
-            'src/ui/mod.rs' = '1cfecc369fae2cd5c13f1416d849318a03af4817'
-            'src/ui/analytics_page.rs' = '5ae3f565e6aba3ad3fd547f0f78839ced4eb24af'
-            'src/main.rs' = '50fddc4da36bbf425367cc170963115159a646a8'
-            'src/kernel/gateway/context_inspector.rs' = 'db375a9cc5499f43999e9336fb3605dd1814ebbf'
-            'src/ui/context_inspector.rs' = 'a02c61b66c433d06d6b29cefc5e649c3d953cf5e'
+            'src/kernel/gateway/dto.rs' = '812c9c47a22bbe9fe91b9bbf9aed845b7332a920'
+            'src/kernel/gateway/api.rs' = '2b5947046b24b5a077d9aca6d4e059565c3a6da8'
+            'src/kernel/i18n.rs' = '61a65a898a9e07e044bba7a27b4cebca127ae688'
+            'src/ui/dashboard_page.rs' = '0a441147d4a3084c722a8473a2fc8ea78bf9128c'
+            'src/ui/context_inspector.rs' = 'ea5405969681eb0448c4f2a894657d75fdba2fd0'
           }
           $changed = @(git diff --name-only --no-renames $actualParent $head)
           $expectedPaths = @('.github/workflows/ci.yml') + @($expectedBlobs.Keys)
           if ($changed.Count -ne $expectedPaths.Count -or (Compare-Object $changed $expectedPaths -CaseSensitive)) {
-            throw 'Unexpected Test.13 candidate paths'
+            throw 'Unexpected Test.14 candidate paths'
           }
           foreach ($item in $expectedBlobs.GetEnumerator()) {
             $entry = (git ls-tree HEAD -- $item.Key).Trim()
             if ($entry -cne "100644 blob $($item.Value)`t$($item.Key)") {
-              throw "Unexpected independently reviewed Test.13 source: $($item.Key)"
+              throw "Unexpected independently reviewed Test.14 source: $($item.Key)"
             }
           }
           if ((git ls-tree HEAD -- '.github/workflows/ci.yml').Trim() -cnotmatch '^100644 blob [0-9a-f]{40}\t\.github/workflows/ci\.yml$' -or
@@ -69,11 +68,11 @@ jobs:
               (git rev-parse 'HEAD:build.rs').Trim() -cne 'e490745c5231b0b1c4fe29ade9b78c40e78bf013' -or
               (git rev-parse 'HEAD:src/build_identity.rs').Trim() -cne 'f2301ee1a08b1c5ae26405ac65707a36cf5a9089' -or
               (git rev-parse 'HEAD:tests/fixtures/owned_core_fixture.rs.txt').Trim() -cne '3d2ec421cf1a9cda894f32c18ade04f9beede645') {
-            throw 'Test.13 changed audited package, dependency lock, identity or HTTP fixture'
+            throw 'Test.14 changed audited package, dependency lock, identity or HTTP fixture'
           }
-          "HARBOR_BUILD_TAG=v0.1.2-test.13" | Add-Content -LiteralPath $env:GITHUB_ENV
+          "HARBOR_BUILD_TAG=v0.1.2-test.14" | Add-Content -LiteralPath $env:GITHUB_ENV
           "HARBOR_PACKAGE_SOURCE=$head" | Add-Content -LiteralPath $env:GITHUB_ENV
-          'Full Windows locked checks/tests and exact unpublished Test.13 build; read-only on-demand bounded context diagnostics, role byte composition and normalized advisory cache pairs; no Core, settings or credential changes.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          'Full Windows locked checks/tests and exact unpublished Test.14 build; measured hourly ledger input/output, ambiguous local-hour suppression, correct RTK effective-attempt ratio and context diagnostic launch guidance; no Core, settings, launch or credential changes.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
       - run: rustup update stable
       - run: cargo +stable check --locked --all-targets
       - run: cargo +stable test --locked --all-targets
@@ -84,7 +83,7 @@ jobs:
           cargo +stable build --locked --release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke exact Windows Console release executable without opening a GUI
-        if: ${{ env.HARBOR_BUILD_TAG == 'v0.1.2-test.13' }}
+        if: ${{ env.HARBOR_BUILD_TAG == 'v0.1.2-test.14' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -123,7 +122,7 @@ jobs:
             ForEach-Object { "$($_.Hash.ToLowerInvariant())  fag-console.exe" } |
             Set-Content -Encoding ascii dist/SHA256SUMS.txt
           if ($env:HARBOR_PACKAGE_SOURCE) {
-            if ($env:HARBOR_BUILD_TAG -cne 'v0.1.2-test.13') { throw 'Unexpected Test channel version' }
+            if ($env:HARBOR_BUILD_TAG -cne 'v0.1.2-test.14') { throw 'Unexpected Test channel version' }
             $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath 'dist/fag-console.exe').Path)
             if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4d -or $bytes[1] -ne 0x5a) { throw 'Console is not a PE executable' }
             $pe = [BitConverter]::ToInt32($bytes, 60)

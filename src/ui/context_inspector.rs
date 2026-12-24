@@ -17,6 +17,15 @@ pub struct ContextInspectorUi {
 }
 fn tr(zh: &'static str, en: &'static str) -> &'static str { if i18n::is_zh() { zh } else { en } }
 
+// A guide only: these are launch-time requirements, not verified live state.
+fn opt_in_guidance(zh: bool) -> &'static str {
+    if zh {
+        "如需诊断，在 Core 下次正常启动前显式设置启动环境 HARBOR_CONTEXT_DIAGNOSTICS=1，并允许 harbor.context_shape / harbor.context_usage 的 INFO 日志（遵循现有日志过滤配置）。当前是否启用未知；本页不会更改设置或重启服务。排查结束后建议撤销启动变量，下次启动恢复默认。"
+    } else {
+        "For diagnostics, explicitly set HARBOR_CONTEXT_DIAGNOSTICS=1 before the next normal Core launch and allow INFO for harbor.context_shape / harbor.context_usage under the existing log filter. Current enablement is unknown; this page changes no settings and does not restart Core. Remove the launch opt-in for the next launch after diagnosis."
+    }
+}
+
 impl ContextInspectorUi {
     pub fn reset(&mut self) { *self = Self::default(); }
 
@@ -65,6 +74,9 @@ impl ContextInspectorUi {
                 "Opt-in Core diagnostics only · request scope · no message content retained or shown"));
             skin::muted(ui,tr("默认关闭。仅记录较长请求；日志环形缓冲有限，未见诊断不代表零用量。",
                 "Off by default. Only larger requests are sampled; the log ring is bounded. No diagnostics does not mean zero usage."));
+            if self.data.as_ref().is_none_or(|d| d.observations.is_empty()) {
+                skin::muted(ui,opt_in_guidance(i18n::is_zh()));
+            }
             if let Some(at)=self.loaded {
                 skin::muted(ui,&format!("{} {}s",tr("上次成功读取", "Last successful read"),std::time::Instant::now().checked_duration_since(at).unwrap_or_default().as_secs()));
             }
@@ -221,6 +233,22 @@ mod tests {
         state.poll();
         assert_eq!(state.loaded,Some(completed));
         assert!(state.data.is_some() && state.worker.is_none() && state.error.is_some());
+    }
+    #[test]
+    fn empty_context_inspector_explains_launch_opt_in_without_starting_worker() {
+        for zh in [false,true] {
+            let text=opt_in_guidance(zh);
+            for fragment in ["HARBOR_CONTEXT_DIAGNOSTICS=1","harbor.context_shape","harbor.context_usage","INFO"] {
+                assert!(text.contains(fragment));
+            }
+        }
+        assert!(opt_in_guidance(true).contains("当前是否启用未知；本页不会更改设置或重启服务"));
+        assert!(opt_in_guidance(false).contains("Current enablement is unknown; this page changes no settings and does not restart Core."));
+        let mut state=ContextInspectorUi::default();
+        let frame=egui::Context::default().run_ui(egui::RawInput {screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,Vec2::new(1200.0,900.0))),..Default::default()},|ui| state.show(ui,""));
+        fn has(s:&egui::Shape,n:&str)->bool {match s {egui::Shape::Text(t)=>t.galley.text().contains(n),egui::Shape::Vec(xs)=>xs.iter().any(|x|has(x,n)),_=>false}}
+        assert!(frame.shapes.iter().any(|s|has(&s.shape,"HARBOR_CONTEXT_DIAGNOSTICS=1")));
+        assert!(state.worker.is_none() && state.data.is_none());
     }
     #[test]
     fn render_typed_samples_and_reset_discard_old_worker() {

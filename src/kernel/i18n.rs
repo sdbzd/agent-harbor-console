@@ -1137,7 +1137,7 @@ pub static EN: &[(&str, &str)] = &[
     ("未变化/失败", "Unchanged/Failed"),
     ("输出没变短或超时", "output not shorter, or timed out"),
     ("节省字符", "Characters Saved"),
-    ("压缩率 {} · 字符非 token", "{} rate · chars, not tokens"),
+    ("有效尝试比例 {} · 字符非 token", "Effective-attempt ratio {} · chars, not tokens"),
     ("总耗时", "Total Time"),
     ("{} 个请求参与", "across {} requests"),
     ("连接失败：{}", "Connection failed: {}"),

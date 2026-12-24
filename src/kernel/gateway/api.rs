@@ -959,18 +959,55 @@ mod daily_model_usage_tests {
 
 pub fn fetch_usage_hours(base: &str) -> Result<Vec<HourView>, String> {
     let v = get_json(base, "/admin/metadata/usage/hourly?hours=24")?;
+    parse_usage_hours(&v)
+}
+
+fn parse_usage_hours(v: &Value) -> Result<Vec<HourView>, String> {
     let rows = v["hours"].as_array().ok_or_else(|| "Missing hourly usage buckets".to_string())?;
-    for row in rows {
-        validate_usage_counts(row)?;
-        if !row["hour"].as_str().is_some_and(|h| !h.is_empty()) {
-            return Err("Missing hourly usage time".into());
+    let optional_count = |row: &Value, key: &str| -> Result<Option<u64>, String> {
+        match row.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value.as_u64().map(Some).ok_or_else(|| format!("Invalid hourly token field: {key}")),
         }
+    };
+    rows.iter().map(|row| {
+        validate_usage_counts(row)?;
+        let hour = row["hour"].as_str().filter(|h| !h.is_empty()).ok_or("Missing hourly usage time")?;
+        Ok(HourView {
+            hour: hour.to_owned(),
+            requests: u(&row["total_requests"]),
+            errors: u(&row["total_errors"]),
+            prompt_tokens: optional_count(row, "total_prompt_tokens")?,
+            completion_tokens: optional_count(row, "total_completion_tokens")?,
+        })
+    }).collect()
+}
+
+#[cfg(test)]
+mod hourly_token_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn hourly_parser_preserves_real_counts_and_legacy_unknowns() {
+        let mut row = json!({"hour":"2026-12-24 10:00:00","total_requests":2,"total_success":1,"total_errors":1,
+            "total_prompt_tokens":100,"total_completion_tokens":0});
+        let parse = |r: &Value| parse_usage_hours(&json!({"hours":[r]}));
+        let known = parse(&row).unwrap().remove(0);
+        assert_eq!((known.requests,known.errors,known.prompt_tokens,known.completion_tokens),(2,1,Some(100),Some(0)));
+        row.as_object_mut().unwrap().remove("total_prompt_tokens");
+        row["total_completion_tokens"]=Value::Null;
+        let unknown = parse(&row).unwrap().remove(0);
+        assert_eq!((unknown.requests,unknown.errors,unknown.prompt_tokens,unknown.completion_tokens),(2,1,None,None));
+        row["total_prompt_tokens"]=json!(0);
+        assert_eq!(parse(&row).unwrap()[0].prompt_tokens,Some(0));
+        for invalid in [json!(-1),json!("0"),json!(1.25),json!({})] {
+            row["total_prompt_tokens"]=invalid;
+            assert!(parse(&row).is_err());
+        }
+        assert!(parse_usage_hours(&json!({"hours":[]})).unwrap().is_empty());
+        assert!(parse_usage_hours(&json!({"error":"failed"})).is_err());
     }
-    Ok(rows.iter().map(|h| HourView {
-        hour: s(&h["hour"]),
-        requests: u(&h["total_requests"]),
-        errors: u(&h["total_errors"]),
-    }).collect())
 }
 
 // ── 可靠性 ───────────────────────────────────────────────────────────

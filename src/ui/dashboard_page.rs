@@ -2,7 +2,7 @@
 //! 真实数据：/admin/status（Snapshot）+ /admin/metadata/usage（汇总 · 模型 · 生命周期）
 
 use crate::kernel::i18n;
-use crate::gateway::{CircuitView, DashboardRange, DayView, HeatRange, RtkView, Snapshot, UsageView};
+use crate::gateway::{CircuitView, DashboardRange, DayView, HeatRange, HourView, RtkView, Snapshot, UsageView};
 use crate::theme::{self, graphite as g, *};
 use crate::widgets::{self, fmt_num, fmt_tokens, fmt_uptime, status_dot};
 use egui::{
@@ -295,8 +295,7 @@ fn usage_overview(
         if range == DashboardRange::Day {
             section_title(ui, i18n::t("今日 Token 构成"), i18n::t("今日按网关本地日期统计。"));
             if let Some(view) = usage {
-                // The hourly endpoint provides requests and errors, not Tokens.
-                // Show the actual current-day composition instead of a fake hourly chart.
+                // Today is a local-date summary, distinct from the rolling hourly view.
                 let s = &view.summary;
                 let composition = token_composition(Some(s.total_tokens), Some(s.reported_tokens), Some(s.estimated_tokens));
                 let mut entries = vec![
@@ -431,15 +430,20 @@ fn channel_overview(ui: &mut Ui, snap: &Snapshot) {
 
 // ── RTK 压缩累计统计（harbor 0.3.0 起 /admin/keys → rtk_totals）────────
 
+// This is a ratio of replaced attempts, not characters or tokens saved.
+fn rtk_effective_attempt_ratio(attempted: u64, replaced: u64) -> String {
+    if attempted > 0 && replaced <= attempted {
+        format!("{:.1}%", replaced as f64 / attempted as f64 * 100.0)
+    } else {
+        "—".to_string()
+    }
+}
+
 /// 与 web 管理台「RTK 压缩累计统计」卡同源同义：尝试/有效/失败/节省字符/总耗时。
 /// 旧网关（0.2.0）没有该端点 → `rtk=None` 不画卡，不出现假空态。
 fn rtk_card(ui: &mut Ui, rtk: Option<&RtkView>) {
     let Some(r) = rtk else { return }; // 旧网关：无此数据，直接不渲染
-    let rate = if r.attempted > 0 {
-        format!("{:.1}%", r.replaced as f64 / r.attempted as f64 * 100.0)
-    } else {
-        "—".to_string()
-    };
+    let rate = rtk_effective_attempt_ratio(r.attempted, r.replaced);
     let cards = [
         (
             i18n::t("压缩尝试"),
@@ -456,7 +460,7 @@ fn rtk_card(ui: &mut Ui, rtk: Option<&RtkView>) {
         (
             i18n::t("节省字符"),
             fmt_num(r.saved_chars),
-            i18n::tf("压缩率 {} · 字符非 token", &[&rate]),
+            i18n::tf("有效尝试比例 {} · 字符非 token", &[&rate]),
             GREEN,
         ),
         (
@@ -706,14 +710,138 @@ fn activity_card(ui: &mut Ui, history: &crate::gateway::UsageHistory, heat: &mut
         };
         if cells.is_empty() {
             muted(ui, i18n::t("暂无活跃数据"));
+            if *heat == HeatRange::Day {
+                draw_hourly_tokens(ui, history.hours.value.as_deref().unwrap_or(&[]));
+            }
             return;
         }
         ui.add_space(8.0);
         heatmap(ui, &cells);
         ui.add_space(8.0);
         heat_legend(ui);
+        if *heat == HeatRange::Day {
+            draw_hourly_tokens(ui, history.hours.value.as_deref().unwrap_or(&[]));
+        }
     });
     changed
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HourTokenBucket {
+    Known { input: u64, output: u64, total: u64 },
+    Unknown,
+    Inconsistent,
+    AmbiguousLocalHour,
+}
+
+fn hour_token_buckets(rows: &[HourView]) -> Vec<HourTokenBucket> {
+    // Core groups by local wall-clock hour without an offset. Around the
+    // repeated DST hour it can emit the aggregate once and then a synthetic
+    // zero under the same label. Never interpret either as a separate hour.
+    let mut times = std::collections::BTreeMap::new();
+    for row in rows { *times.entry(row.hour.as_str()).or_insert(0usize) += 1; }
+    rows.iter().map(|row| {
+        if times[row.hour.as_str()] != 1 { return HourTokenBucket::AmbiguousLocalHour; }
+        match (row.prompt_tokens,row.completion_tokens) {
+            (Some(input),Some(output)) => match input.checked_add(output) {
+                Some(total) => HourTokenBucket::Known { input,output,total },
+                None => HourTokenBucket::Inconsistent,
+            },
+            _ => HourTokenBucket::Unknown,
+        }
+    }).collect()
+}
+
+fn hourly_tr(zh: &'static str, en: &'static str) -> &'static str {
+    if i18n::is_zh() { zh } else { en }
+}
+
+fn draw_hourly_tokens(ui: &mut Ui, rows: &[HourView]) {
+    ui.separator();
+    section_title(ui, hourly_tr("逐小时输入 / 输出 Token","Hourly input / output tokens"),
+        hourly_tr("最近 24 个网关本地小时桶（无 UTC 偏移，夏令时边界可能合并）· 账本记录（含估算），非计费凭证",
+                  "Latest 24 gateway-local hour buckets (no UTC offsets; DST boundaries may merge) · ledger values (including estimates), not billing evidence"));
+    if rows.is_empty() {
+        muted(ui,hourly_tr("暂无逐小时数据","No hourly data"));
+        return;
+    }
+    let buckets = hour_token_buckets(rows);
+    let first=rows.len().saturating_sub(24);
+    let rows=&rows[first..];
+    let buckets=&buckets[first..];
+    let peak=buckets.iter().filter_map(|b| match b {
+        HourTokenBucket::Known { total,.. } => Some(*total), _ => None
+    }).max().unwrap_or(0).max(1);
+    ui.horizontal_wrapped(|ui| {
+        ui.colored_label(ink(ui,BLUE),hourly_tr("■ 输入","■ Input"));
+        ui.colored_label(ink(ui,GREEN),hourly_tr("■ 输出","■ Output"));
+        muted(ui,hourly_tr("0 = 已记录零 · — = 未知或异常","0 = recorded zero · — = unknown or inconsistent"));
+    });
+    if buckets.iter().any(|b| *b == HourTokenBucket::AmbiguousLocalHour) {
+        muted(ui,hourly_tr("重复本地小时缺少时区偏移，两格均不绘制（可能为夏令时切换）。",
+                         "Repeated local hour lacks UTC offset; both buckets omitted (possible DST transition)."));
+    }
+    if buckets.iter().any(|b| *b == HourTokenBucket::Inconsistent) {
+        ui.colored_label(ink(ui,AMBER),hourly_tr("部分小时 Token 构成超出有效范围，未绘制。",
+                                             "Some hourly token components exceed the valid range; not plotted."));
+    }
+    let width=ui.available_width();
+    if width < 52.0 { return; }
+    let (rect,_) = ui.allocate_exact_size(Vec2::new(width,116.0),Sense::hover());
+    let p=ui.painter_at(rect);
+    let area=Rect::from_min_max(rect.left_top()+Vec2::new(0.0,8.0),rect.right_bottom()-Vec2::new(0.0,20.0));
+    let unit=area.width()/rows.len() as f32;
+    p.hline(area.left()..=area.right(),area.bottom(),Stroke::new(1.0,ink(ui,BORDER)));
+    let font=egui::FontId::monospace(10.0);
+    for (index,(row,bucket)) in rows.iter().zip(buckets).enumerate() {
+        let x=area.left()+index as f32*unit;
+        let hit=Rect::from_min_size(Pos2::new(x,area.top()),Vec2::new(unit,area.height()));
+        let response=ui.interact(hit,ui.id().with(("dashboard_token_hour", index)),Sense::hover());
+        let w=(unit*0.75).max(0.4);
+        let label=match *bucket {
+            HourTokenBucket::Known {input,output,total} => {
+                let scale=(area.height()-5.0) as f64/peak as f64;
+                let ih=(input as f64*scale) as f32;
+                let oh=(output as f64*scale) as f32;
+                if ih>0.0 {
+                    p.rect_filled(Rect::from_min_size(Pos2::new(x,area.bottom()-ih),Vec2::new(w,ih)),1.0,ink(ui,BLUE));
+                }
+                if oh>0.0 {
+                    p.rect_filled(Rect::from_min_size(Pos2::new(x,area.bottom()-ih-oh),Vec2::new(w,oh)),1.0,ink(ui,GREEN));
+                }
+                if total==0 {
+                    p.text(Pos2::new(x+unit/2.0,area.bottom()-1.0),egui::Align2::CENTER_BOTTOM,
+                        "0",font.clone(),ink(ui,TEXT_MUTED));
+                }
+                format!("{} {} · {} {} · {} {}",hourly_tr("输入","Input"),fmt_num(input),
+                    hourly_tr("输出","Output"),fmt_num(output),hourly_tr("合计","Total"),fmt_num(total))
+            }
+            other => {
+                p.text(Pos2::new(x+unit/2.0,area.bottom()-1.0),egui::Align2::CENTER_BOTTOM,
+                    "—",font.clone(),ink(ui,TEXT_MUTED));
+                let count=|n: Option<u64>| n.map(fmt_num).unwrap_or_else(||"—".into());
+                match other {
+                    HourTokenBucket::Unknown => format!("{} {} · {} {} · {}",hourly_tr("输入","Input"),count(row.prompt_tokens),
+                        hourly_tr("输出","Output"),count(row.completion_tokens),hourly_tr("字段未完整提供","Incomplete fields")),
+                    HourTokenBucket::Inconsistent => format!("{} {} · {} {} · {}",hourly_tr("输入","Input"),count(row.prompt_tokens),
+                        hourly_tr("输出","Output"),count(row.completion_tokens),hourly_tr("合计溢出","Total overflow")),
+                    HourTokenBucket::AmbiguousLocalHour => hourly_tr("重复本地小时，无法区分","Repeated local hour, cannot disambiguate").to_string(),
+                    HourTokenBucket::Known { .. } => unreachable!(),
+                }
+            }
+        };
+        response.on_hover_text(format!("{} · {}",row.hour,label));
+    }
+    if let Some(row)=rows.first() {
+        p.text(Pos2::new(rect.left(),rect.bottom()-3.0),egui::Align2::LEFT_BOTTOM,
+            row.hour.get(5..16).unwrap_or(&row.hour),font.clone(),ink(ui,TEXT_MUTED));
+    }
+    if rows.len()>1 {
+        let row=&rows[rows.len()-1];
+        p.text(Pos2::new(rect.right(),rect.bottom()-3.0),egui::Align2::RIGHT_BOTTOM,
+            row.hour.get(5..16).unwrap_or(&row.hour),font,ink(ui,TEXT_MUTED));
+    }
 }
 
 /// 格子数 > 31 时用 7 行（周一→周日）× 周列，按首日星期对齐；
@@ -1026,6 +1154,42 @@ fn breaker_alert_card(ui: &mut Ui, alert: &BreakerAlert) {
             });
         }
     });
+}
+
+
+#[cfg(test)]
+mod hourly_token_tests {
+    use super::*;
+    fn hour(hour: &str, prompt_tokens: Option<u64>, completion_tokens: Option<u64>) -> HourView {
+        HourView { hour:hour.into(), requests:1, errors:0, prompt_tokens, completion_tokens }
+    }
+    #[test]
+    fn rtk_ratio_is_replaced_attempts_not_character_savings() {
+        assert_eq!(rtk_effective_attempt_ratio(10, 4), "40.0%");
+        assert_eq!(rtk_effective_attempt_ratio(10, 0), "0.0%");
+        assert_eq!(rtk_effective_attempt_ratio(0, 0), "—");
+        assert_eq!(rtk_effective_attempt_ratio(1, 2), "—");
+    }
+    #[test]
+    fn hourly_chart_distinguishes_measured_zero_unknown_overflow_and_repeated_hour() {
+        let rows = [
+            hour("2026-11-01 00:00:00",Some(0),Some(0)),
+            hour("2026-11-01 01:00:00",Some(80),Some(10)),
+            hour("2026-11-01 01:00:00",Some(0),Some(0)),
+            hour("2026-11-01 02:00:00",Some(100),Some(3)),
+            hour("2026-11-01 03:00:00",Some(2),None),
+            hour("2026-11-01 04:00:00",Some(u64::MAX),Some(1)),
+        ];
+        assert_eq!(hour_token_buckets(&rows), [
+            HourTokenBucket::Known { input:0,output:0,total:0 },
+            HourTokenBucket::AmbiguousLocalHour,
+            HourTokenBucket::AmbiguousLocalHour,
+            HourTokenBucket::Known { input:100,output:3,total:103 },
+            HourTokenBucket::Unknown,
+            HourTokenBucket::Inconsistent,
+        ]);
+        assert!(hour_token_buckets(&[]).is_empty());
+    }
 }
 
 #[cfg(test)]

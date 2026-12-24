@@ -5,6 +5,7 @@
 //! 由 `app/actions.rs` 统一执行（Phase 5 完成）。
 
 pub mod analytics_page;
+pub mod context_inspector;
 pub mod dashboard_page;
 pub mod dialogs;
 pub mod keys_page;

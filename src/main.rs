@@ -923,6 +923,7 @@ impl App {
                 self.usage_history.force_analytics(&self.base_url);
             }
             1 => self.tasks.force(&self.base_url, gateway::fetch_tasks),
+            4 => {}, // Context Inspector is manually refreshed only.
             _ => self.spawn_analytics(),
         }
     }
@@ -1135,6 +1136,7 @@ impl App {
     /// Revalidate visible data after an interruption, without losing cached
     /// values, pending mutations, or the user's paused log/trace selections.
     fn refresh_after_reconnect(&mut self) {
+        self.aui.reset_context_inspector();
         self.fetch_attempts.clear();
         self.usage_receipt_gate.on_reconnect(self.usage_loading);
         self.usage_history.retry_now();
@@ -1161,6 +1163,7 @@ impl App {
 
     /// 换地址后清空所有缓存
     fn invalidate(&mut self) {
+        self.aui.reset_context_inspector();
         // A response already in flight for the previous gateway must never
         // populate the current gateway's state or clipboard.
         (self.act_tx, self.act_rx) = std::sync::mpsc::channel();
@@ -1668,6 +1671,7 @@ impl eframe::App for App {
                             self.usage_history.ensure_analytics(&self.base_url);
                         }
                         1 => { self.tasks.ensure(&self.base_url, gateway::fetch_tasks); }
+                        4 => {} // No automatic context diagnostic request.
                         _ => {
                             if !self.analytics_loading && self.fetch_due("analytics", 30) { self.spawn_analytics(); }
                         }
@@ -2137,9 +2141,11 @@ impl eframe::App for App {
                     match self.aui.tab {
                         0 => self.usage_history.analytics_lifetime.loading,
                         1 => self.tasks.loading,
+                        4 => false,
                         _ => self.analytics_loading,
                     },
                     &mut self.aui,
+                    &self.base_url,
                 ));
                 if refresh {
                     self.refresh_analytics_tab();

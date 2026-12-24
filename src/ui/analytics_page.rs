@@ -18,6 +18,15 @@ pub struct AnalyticsUi {
     pub search: String,
     model_usage_selection: Option<(String, String)>,
     model_usage_date: Option<String>,
+    context: super::context_inspector::ContextInspectorUi,
+}
+
+fn context_tab_label() -> &'static str {
+    if i18n::is_zh() { "上下文检查" } else { "Context inspector" }
+}
+
+impl AnalyticsUi {
+    pub(crate) fn reset_context_inspector(&mut self) { self.context.reset(); }
 }
 
 pub fn show(
@@ -28,6 +37,7 @@ pub fn show(
     history: &crate::gateway::UsageHistory,
     loading: bool,
     aui: &mut AnalyticsUi,
+    base: &str,
 ) -> bool {
     let mut refresh = false;
     Frame::new()
@@ -44,16 +54,16 @@ pub fn show(
                 i18n::t("分析"),
                 i18n::t("用量、任务分布、模型失败与元数据统计"),
                 |ui| {
-                    if primary_button(ui, i18n::t("刷新")).clicked() {
+                    if aui.tab != 4 && primary_button(ui, i18n::t("刷新")).clicked() {
                         refresh = true;
                     }
-                    if loading {
+                    if loading && aui.tab != 4 {
                         ui.label(RichText::new(i18n::t("加载中…")).small().color(skin::color(ui, TEXT_MUTED)));
                     }
                 },
             );
             ui.add_space(10.0);
-            aui.tab = segmented(ui, &[i18n::t("用量"), i18n::t("任务分布"), i18n::t("模型失败"), i18n::t("元数据统计")], aui.tab);
+            aui.tab = segmented(ui, &[i18n::t("用量"), i18n::t("任务分布"), i18n::t("模型失败"), i18n::t("元数据统计"), context_tab_label()], aui.tab);
             ui.add_space(10.0);
             if aui.tab == 0 {
                 if let Some(t) = history.analytics_lifetime.loaded_at {
@@ -72,7 +82,8 @@ pub fn show(
                     0 => tab_usage(ui, history, aui),
                     1 => tab_tasks(ui, tasks, aui),
                     2 => tab_models(ui, analytics),
-                    _ => tab_meta(ui, snap, analytics),
+                    3 => tab_meta(ui, snap, analytics),
+                    _ => aui.context.show(ui, base),
                 });
         });
     refresh
@@ -725,7 +736,7 @@ mod daily_model_render_tests {
             ..Default::default()
         };
         let frame = egui::Context::default().run_ui(input, |ui| {
-            show(ui, &Snapshot::default(), None, None, &history, false, state);
+            show(ui, &Snapshot::default(), None, None, &history, false, state, "");
         });
         let mut words = Vec::new();
         for shape in &frame.shapes { text_from_shape(&shape.shape, &mut words); }

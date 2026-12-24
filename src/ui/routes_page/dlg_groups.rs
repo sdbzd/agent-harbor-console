@@ -311,6 +311,19 @@ pub(super) fn dlg_groups(
     None
 }
 
+// egui Grid cells are always vertically centered, including the initial
+// one-row allocation of horizontal_wrapped. For a tall wrapped cell this
+// shifts its *start* down by half the previous row height before wrapping.
+// Anchor the first chip row at the cell origin instead; the child min_rect
+// still reports its natural wrapped height back to Grid.
+fn group_wrapped_top(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    let available = ui.available_rect_before_wrap();
+    let rect = egui::Rect::from_min_size(available.min,
+        egui::vec2(available.width().max(1.0), ui.spacing().interact_size.y));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect)
+        .layout(Layout::left_to_right(Align::Center).with_main_wrap(true)), add_contents);
+}
+
 /// 单个组的完整编辑表单。保存只写这一个组。
 fn dlg_group_edit(
     ui: &mut Ui,
@@ -390,9 +403,11 @@ fn dlg_group_edit(
 
                     match e.kind {
                         GroupKind::Routing => {
-                            ui.label(RichText::new(i18n::t("渠道成员")).size(11.5).color(palette.text_muted));
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(i18n::t("渠道成员")).size(11.5).color(palette.text_muted));
+                            });
                             let mut ps = e.providers.clone();
-                            ui.horizontal_wrapped(|ui| {
+                            group_wrapped_top(ui, |ui| {
                                 let mut choices = names.to_vec();
                                 choices.extend(e.providers.iter().cloned());
                                 choices.sort(); choices.dedup();
@@ -464,11 +479,13 @@ fn dlg_group_edit(
                                 model_universe(&scope.io)
                             } else { Vec::new() };
                             if !universe.is_empty() {
-                                ui.label(
-                                    RichText::new(i18n::tf("模型勾选（{} 个可放行）", &[&universe.len()]))
-                                        .size(11.5)
-                                        .color(palette.text_muted),
-                                );
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(i18n::tf("模型勾选（{} 个可放行）", &[&universe.len()]))
+                                            .size(11.5)
+                                            .color(palette.text_muted),
+                                    );
+                                });
                                 let mut toks = split_csv(&e.models_text);
                                 egui::ScrollArea::vertical()
                                     .id_salt("grp_model_scroll")
@@ -516,9 +533,11 @@ fn dlg_group_edit(
                             );
                             ui.end_row();
 
-                            ui.label(RichText::new(i18n::t("优先路由组")).size(11.5).color(palette.text_muted));
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(i18n::t("优先路由组")).size(11.5).color(palette.text_muted));
+                            });
                             let mut gs = e.groups.clone();
-                            ui.horizontal_wrapped(|ui| {
+                            group_wrapped_top(ui, |ui| {
                                 if gnames.is_empty() {
                                     ui.label(
                                         RichText::new(i18n::t("（还没有路由组可引用）"))

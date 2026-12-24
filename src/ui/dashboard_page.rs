@@ -500,8 +500,9 @@ fn channel_usage_top(ui: &mut Ui, usage: Option<&UsageView>) {
                 let number_width = ui.painter().layout_no_wrap(display.clone(),
                     egui::FontId::monospace(12.0), Color32::WHITE).size().x + 4.0;
                 let label_width = (ui.available_width() - number_width - ui.spacing().item_spacing.x).max(1.0);
-                ui.add_sized([label_width, ui.spacing().interact_size.y],
-                    Label::new(RichText::new(provider).small()).truncate().halign(Align::Min)).on_hover_text(provider);
+                let height=ui.spacing().interact_size.y;
+                dashboard_aligned_cell(ui, label_width, height, false,
+                    Label::new(RichText::new(provider).small()).truncate()).on_hover_text(provider);
                 ui.label(RichText::new(&display).monospace().size(12.0)).on_hover_text(fmt_num(value));
             });
             let width = ui.available_width();
@@ -804,7 +805,8 @@ fn dense_channel_row(ui: &mut Ui, provider: &crate::gateway::ProviderView, stack
             ui.horizontal(|ui| {
                 status_dot(ui, color);
                 let name_width = (ui.available_width() - status_width - ui.spacing().item_spacing.x).max(1.0);
-                ui.add_sized([name_width,18.0], Label::new(RichText::new(&provider.name).strong()).truncate().halign(Align::Min)).on_hover_text(&provider.name);
+                dashboard_aligned_cell(ui, name_width, 18.0, false,
+                    Label::new(RichText::new(&provider.name).strong()).truncate()).on_hover_text(&provider.name);
                 ui.colored_label(color, status);
             });
         }
@@ -1470,12 +1472,16 @@ fn model_distribution(ui: &mut Ui, usage: Option<&UsageView>) {
         let max = top.iter().map(|m| val(m, sort)).max().unwrap_or(0).max(1) as f64;
         ui.add_space(6.0);
         let rows = |ui: &mut Ui| {
-            for m in &top {
-                let label = match sort {
-                    DistSort::Tokens => fmt_tokens(Some(m.total_tokens)),
-                    DistSort::Requests => fmt_num(m.requests),
-                };
-                dist_row(ui, &m.model_id, &m.provider, val(m, sort), max, &label);
+            let labels: Vec<_> = top.iter().map(|m| match sort {
+                DistSort::Tokens => fmt_tokens(Some(m.total_tokens)),
+                DistSort::Requests => fmt_num(m.requests),
+            }).collect();
+            let font = egui::TextStyle::Small.resolve(ui.style());
+            let val_w = labels.iter().map(|label|
+                ui.painter().layout_no_wrap(label.clone(), font.clone(), Color32::WHITE).size().x.ceil()+4.0
+            ).fold(44.0_f32,f32::max);
+            for (m,label) in top.iter().zip(&labels) {
+                dist_row(ui, &m.model_id, &m.provider, val(m, sort), max, label, val_w);
             }
         };
         if top.len() > 6 {
@@ -1504,17 +1510,24 @@ fn model_distribution(ui: &mut Ui, usage: Option<&UsageView>) {
     });
 }
 
-/// 模型行：模型名 + 渠道 + 条 + 数值
-///
-/// 【易错点 · 勿回退】列宽按比例分配，**不写死像素**。
-/// 旧实现写死 `[230.0]` / `[120.0]` / `(w - 400.0)` / `[72.0]`，
-/// 窗口一窄（1280 下卡片内宽约 1,190）条就只剩 790px，且模型名 230px
-/// 截断得厉害；窗口一宽又反过来留大片空白。按比例算才能跟着窗口走。
-fn dist_row(ui: &mut Ui, model: &str, provider: &str, value: u64, max: f64, label: &str) {
+// add_sized centers the widget itself (even when Label::halign is Min).
+// Allocate the whole cell and put its text at the intended edge instead.
+fn dashboard_aligned_cell(ui: &mut Ui, width: f32, height: f32, right: bool, label: Label) -> egui::Response {
+    let layout=if right { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) };
+    ui.allocate_ui_with_layout(Vec2::new(width,height),layout,|ui| {
+        ui.set_width(width);
+        ui.set_height(height);
+        ui.add(label)
+    }).inner
+}
+
+/// 模型行：模型名 + 渠道 + 条 + 数值。数值列按当前排序全部可见记录的最大文本宽度预留。
+fn dist_row(ui: &mut Ui, model: &str, provider: &str, value: u64, max: f64, label: &str, val_w: f32) {
     let w = ui.available_width();
-    // 数值列定宽（按文本量，不按像素猜），其余按比例分
+    let gap = ui.spacing().item_spacing.x * 3.0;
+    let identity_and_bar = w - val_w - gap;
     let ratio = if max > 0.0 { (value as f64 / max) as f32 } else { 0.0 };
-    if w < 360.0 {
+    if w < 360.0 || identity_and_bar < 198.0 {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(model).small()).on_hover_text(model);
             muted(ui, provider);
@@ -1523,24 +1536,18 @@ fn dist_row(ui: &mut Ui, model: &str, provider: &str, value: u64, max: f64, labe
         metric_strip(ui, w, ratio, BLUE);
         return;
     }
-    let val_w = (w * 0.075).clamp(44.0, 96.0);
-    let name_w = (w * 0.40).clamp(120.0, 420.0);
-    let prov_w = (w * 0.16).clamp(72.0, 200.0);
-    let bar_w = (w - name_w - prov_w - val_w - 24.0).max(60.0);
+    let bar_w = (identity_and_bar * 0.30).clamp(48.0, identity_and_bar - 150.0);
+    let ids_w = identity_and_bar - bar_w;
+    let name_w = (ids_w * 0.55).clamp(78.0, ids_w - 72.0);
+    let prov_w = ids_w - name_w;
     ui.horizontal(|ui| {
-        ui.add_sized(
-            [name_w, 18.0],
-            Label::new(RichText::new(model).small().color(ink(ui, TEXT))).truncate().halign(Align::Min),
-        ).on_hover_text(model);
-        ui.add_sized(
-            [prov_w, 18.0],
-            Label::new(RichText::new(provider).small().color(ink(ui, TEXT_MUTED))).truncate().halign(Align::Min),
-        ).on_hover_text(provider);
+        dashboard_aligned_cell(ui,name_w,18.0,false,
+            Label::new(RichText::new(model).small().color(ink(ui, TEXT))).truncate()).on_hover_text(model);
+        dashboard_aligned_cell(ui,prov_w,18.0,false,
+            Label::new(RichText::new(provider).small().color(ink(ui, TEXT_MUTED))).truncate()).on_hover_text(provider);
         metric_strip(ui, bar_w, ratio, BLUE);
-        ui.add_sized(
-            [val_w, 18.0],
-            Label::new(RichText::new(label).small().color(ink(ui, TEXT_MUTED))).halign(Align::Max),
-        ).on_hover_text(fmt_num(value));
+        dashboard_aligned_cell(ui,val_w,18.0,true,
+            Label::new(RichText::new(label).small().color(ink(ui,TEXT_MUTED)))).on_hover_text(fmt_num(value));
     });
 }
 
@@ -1767,6 +1774,37 @@ mod hourly_token_tests {
                 assert_eq!(usage.models[0].model_id,model);
                 assert_eq!(usage.models[0].provider,provider);
             }
+        }
+    }
+
+    #[test]
+    fn dense_dashboard_identities_start_left_and_large_values_fit() {
+        use super::compact_layout_test_support as layout;
+        let provider=crate::gateway::ProviderView{name:"channel-07".into(),computed_status:"healthy".into(),..Default::default()};
+        let value=1_266_000_000_u64;
+        let display=fmt_num(value);
+        for dark in [false,true] {
+            let ctx=egui::Context::default();
+            theme::apply_light(&ctx);
+            theme::set_graphite(&ctx,dark);
+            let mut lane=Rect::NOTHING;
+            let frame=ctx.run_ui(egui::RawInput {screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(500.0,260.0))),..Default::default()},|ui| {
+                g::scope(ui,|ui| {
+                    lane=ui.available_rect_before_wrap();
+                    dense_channel_row(ui,&provider,false,28.0);
+                    let font=egui::TextStyle::Small.resolve(ui.style());
+                    let width=ui.painter().layout_no_wrap(display.clone(),font,Color32::WHITE).size().x.ceil()+4.0;
+                    dist_row(ui,"model-07","provider-07",value,value as f64,&display,width.max(44.0));
+                });
+            });
+            let channel=layout::text(&frame.shapes,"channel-07");
+            let model=layout::text(&frame.shapes,"model-07");
+            let provider=layout::text(&frame.shapes,"provider-07");
+            let count=layout::text(&frame.shapes,&display);
+            assert!(channel.left()-lane.left()<32.0,"channel separated from status dot: {channel:?} / {lane:?}");
+            assert!(model.left()-lane.left()<8.0,"model cell not left anchored: {model:?} / {lane:?}");
+            assert!(model.right()<provider.left() && provider.right()<count.left(),"overlapping model row");
+            assert!((count.right()-lane.right()).abs()<10.0,"numeric cell not right anchored: {count:?} / {lane:?}");
         }
     }
 

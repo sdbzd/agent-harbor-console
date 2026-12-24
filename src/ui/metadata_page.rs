@@ -8,6 +8,9 @@ use crate::widgets::*;
 use egui::{Align, Frame, Label, Layout, Margin, RichText, Ui};
 use egui_extras::Column;
 
+const META_HEADER_H: f32 = 30.0;
+const META_ROW_H: f32 = 30.0;
+
 #[derive(Default)]
 pub struct MetaUi {
     pub tab: usize, // 0 元数据 1 同步 2 家族
@@ -135,16 +138,17 @@ fn tab_models(ui: &mut Ui, meta: Option<&Vec<MetaModelView>>, mui: &mut MetaUi) 
             return;
         }
         let w = ui.available_width();
-        data_table(
+        let visible_rows = list.len().min(600);
+        compact_data_table(
             ui,
             "meta_models",
             &[Column::initial(w * 0.25), Column::initial(w * 0.10),
               Column::initial(w * 0.075), Column::initial(w * 0.075),
               Column::initial(w * 0.085), Column::initial(w * 0.085),
               Column::initial(w * 0.13), Column::remainder()],
-            460.0,
+            META_ROW_H, visible_rows, 460.0,
         )
-        .header(30.0, |mut h| {
+        .header(META_HEADER_H, |mut h| {
             for t in [
                 i18n::t("模型"),
                 i18n::t("供应商"),
@@ -161,7 +165,7 @@ fn tab_models(ui: &mut Ui, meta: Option<&Vec<MetaModelView>>, mui: &mut MetaUi) 
             }
         })
         .body(|body| {
-            body.rows(30.0, list.len().min(600), |mut row| {
+            body.rows(META_ROW_H, visible_rows, |mut row| {
                 let m = &list[row.index()];
                 row.col(|ui| {
                     let name = if m.display_name.is_empty() {
@@ -227,8 +231,9 @@ fn tab_sync(ui: &mut Ui, sync: Option<&Vec<SyncView>>) {
             muted(ui, i18n::t("暂无同步记录"));
             return;
         }
-        data_table(ui, "meta_sync", &[Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::remainder()], 300.0)
-            .header(30.0, |mut h| {
+        compact_data_table(ui, "meta_sync", &[Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::remainder()],
+            META_ROW_H, list.len(), 300.0)
+            .header(META_HEADER_H, |mut h| {
                 for t in [i18n::t("来源"), i18n::t("发现"), i18n::t("更新"), i18n::t("最近同步"), i18n::t("错误")] {
                     h.col(|ui| {
                         ui.label(RichText::new(t).size(12.0).strong().color(TEXT));
@@ -236,7 +241,7 @@ fn tab_sync(ui: &mut Ui, sync: Option<&Vec<SyncView>>) {
                 }
             })
             .body(|body| {
-                body.rows(30.0, list.len(), |mut row| {
+                body.rows(META_ROW_H, list.len(), |mut row| {
                     let s = &list[row.index()];
                     row.col(|ui| {
                         ui.add(Label::new(RichText::new(&s.source).size(12.5)).truncate());
@@ -343,6 +348,58 @@ fn metadata_summary_cards_fit_narrow_and_keep_following_toolbar_spacing() {
             let first_row = cards.iter().filter(|r| (r.top() - cards[0].top()).abs() < 4.0).count();
             if width >= 1200.0 { assert_eq!(first_row, 4); }
             else { assert!(first_row < 4, "fixed four-column layout survived at {width}"); }
+        }
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn metadata_lists_use_natural_sparse_height_and_preserve_dense_caps() {
+    use crate::ui::dashboard_page::compact_layout_test_support as layout;
+    for dark in [false, true] {
+        for width in [1600.0, 500.0] {
+            for sync in [false, true] {
+                for count in [0usize, 1, 4, 120] {
+                    let ctx = egui::Context::default();
+                    crate::theme::apply_light(&ctx);
+                    crate::theme::set_graphite(&ctx, dark);
+                    let models = (0..count).map(|n| MetaModelView {
+                        model_id: format!("model-{n:03}"), provider: "p".into(), ..Default::default()
+                    }).collect::<Vec<_>>();
+                    let sources = (0..count).map(|n| SyncView {
+                        source: format!("sync-{n:03}"), ..Default::default()
+                    }).collect::<Vec<_>>();
+                    let mut mui = MetaUi::default();
+                    let render = |mui: &mut MetaUi| ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1200.0))),
+                        ..Default::default()
+                    }, |ui| {
+                        crate::theme::graphite::scope(ui, |ui| {
+                            if sync { tab_sync(ui, Some(&sources)); }
+                            else { tab_models(ui, Some(&models), mui); }
+                        });
+                    });
+                    let _ = render(&mut mui);
+                    let frame = render(&mut mui);
+                    let case = format!("dark={dark} width={width} sync={sync} count={count}");
+                    // Metadata retains its existing shared card fill in both
+                    // themes; the test checks geometry, not a palette change.
+                    let id = if count == 0 {
+                        if sync { i18n::t("暂无同步记录") } else { i18n::t("暂无元数据") }
+                    } else if sync { "sync-000" } else { "model-000" };
+                    let panel = layout::card(&frame.shapes, id, false);
+                    let max_h = if count == 0 { if sync { 130.0 } else { 60.0 } }
+                        else if count <= 4 { 30.0 + count as f32 * 40.0 + if sync { 110.0 } else { 45.0 } }
+                        else if sync { 420.0 } else { 550.0 };
+                    assert!(panel.height() <= max_h, "{case}: metadata card wastes body space: {panel:?}");
+                    if (1..=4).contains(&count) {
+                        let name = format!("{}-{:03}", if sync { "sync" } else { "model" }, count-1);
+                        let last = layout::text_in(&frame.shapes, &name, Some(panel));
+                        assert!(panel.bottom()-last.bottom() <= 55.0, "{case}: blank band after final row");
+                    }
+                }
+            }
         }
     }
 }

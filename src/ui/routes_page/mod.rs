@@ -51,8 +51,8 @@ pub fn show(
     let fb_groups = (rui.tab == 1 && groups.is_none()).then(|| file_groups(&rui.io));
     Frame::new()
         .inner_margin(Margin {
-            left: 28,
-            right: 28,
+            left: page_margin_x(ui),
+            right: page_margin_x(ui),
             top: 14,
             bottom: 20,
             ..Default::default()
@@ -195,3 +195,53 @@ use tab_groups::*;
 use tab_hot::*;
 use tab_providers::*;
 use tab_routes::*;
+
+#[cfg(test)]
+mod responsive_route_layout_tests {
+    use super::*;
+    use crate::dashboard_page::compact_layout_test_support as layout;
+    use egui::{Pos2, Rect, Vec2};
+
+    #[test]
+    fn route_header_and_hot_reload_action_survive_responsive_page_inset() {
+        for dark in [false,true] {
+            for width in [1600.0,900.0] {
+                let ctx=egui::Context::default();
+                crate::theme::apply_light(&ctx);
+                crate::theme::set_graphite(&ctx,dark);
+                // No calls that read or write config: the hot reload tab
+                // renders supplied state and returns an inert action value.
+                let mut rui=RoutesUi {tab:3,search:String::new(),open:Default::default(),
+                    io:ConfigIo::new(std::env::temp_dir().join("fag-route-layout-inert")),
+                    cfg:None,gm:None};
+                let snap=Snapshot::default();
+                let hot=vec![("fixture-key".into(),"fixture-value".into())];
+                let mut render=|events| {
+                    let mut action=RoutesAction::None;
+                    let out=ctx.run_ui(egui::RawInput {
+                        screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(width,1100.0))),
+                        events,..Default::default()
+                    },|ui| {
+                        crate::theme::graphite::scope(ui,|ui| {
+                            action=show(ui,&snap,None,None,Some(&hot),None,&mut rui);
+                        });
+                    });
+                    (out,action)
+                };
+                let (first,act)=render(Vec::new());
+                assert!(matches!(act,RoutesAction::None));
+                for label in [i18n::t("刷新"),i18n::t("配置"),i18n::t("分组管理"),"fixture-value"] {
+                    layout::text(&first.shapes,label);
+                }
+                let pos=layout::text(&first.shapes,i18n::t("立即重载")).center();
+                assert!(pos.x>0.0 && pos.x<width,"hot reload control outside viewport");
+                let pointer=|pressed|egui::Event::PointerButton {pos,button:egui::PointerButton::Primary,
+                    pressed,modifiers:egui::Modifiers::NONE};
+                render(vec![egui::Event::PointerMoved(pos),pointer(true)]);
+                let (_,act)=render(vec![pointer(false)]);
+                assert!(matches!(act,RoutesAction::Post(path) if path=="/admin/hot-reload/reload"),
+                    "hot reload control did not yield its existing intent");
+            }
+        }
+    }
+}

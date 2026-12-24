@@ -362,11 +362,14 @@ fn show_catalog(ui: &mut Ui, models: &[ModelView], loading: bool, err: Option<&s
         } else {
             vec![Column::remainder(), Column::initial(110.0)]
         };
+        const CATALOG_HEADER_H: f32 = 28.0;
+        const CATALOG_ROW_H: f32 = 33.0;
         let table_height = if mui.inspected_id.is_some() { 390.0 } else { 540.0 };
         control_card(ui, |ui| {
             let max_h = ui.available_height().clamp(140.0, table_height);
-            let table = crate::widgets::data_table(ui, "model_catalog_groups", &cols, max_h).sense(Sense::click());
-            let table = table.header(28.0, |mut header| {
+            let table = compact_data_table(ui, "model_catalog_groups", &cols, CATALOG_ROW_H, rows.len(), max_h)
+                .sense(Sense::click());
+            let table = table.header(CATALOG_HEADER_H, |mut header| {
                 header.col(|ui| { ui.label(RichText::new(ctl_text("模型 ID", "Model ID")).small().color(palette.text_muted)); });
                 if wide {
                     header.col(|ui| { ui.label(RichText::new(ctl_text("目录渠道", "Catalog providers")).small().color(palette.text_muted)); });
@@ -374,7 +377,7 @@ fn show_catalog(ui: &mut Ui, models: &[ModelView], loading: bool, err: Option<&s
                 header.col(|ui| { ui.label(RichText::new(ctl_text("目录可用", "Catalog available")).small().color(palette.text_muted)); });
             });
             table.body(|body| {
-                body.rows(33.0, rows.len(), |mut row| {
+                body.rows(CATALOG_ROW_H, rows.len(), |mut row| {
                     let (id, providers) = rows[row.index()];
                     let selected = mui.inspected_id.as_deref() == Some(*id);
                     let (ready, unknown) = catalog_summary(providers);
@@ -497,6 +500,50 @@ mod model_catalog_tests {
         assert_eq!(groups["m"].len(), 1);
         assert_eq!(catalog_summary(&groups["m"]), (0, 1));
     }
+    #[test]
+    fn model_catalog_sparse_rows_keep_inspection_close_and_dense_height_bounded() {
+        use crate::ui::dashboard_page::compact_layout_test_support as layout;
+        for dark in [false, true] {
+            for width in [1600.0, 500.0] {
+                for count in [0usize, 1, 4, 120] {
+                    let ctx = egui::Context::default();
+                    crate::theme::apply_light(&ctx);
+                    crate::theme::set_graphite(&ctx, dark);
+                    let rows = (0..count).map(|n| ModelView {
+                        model: format!("test-model-{n:03}"), provider: "test".into(),
+                        enabled: true, overall_status: "available".into(),
+                        available_keys: 1, supported_keys: 1, ..Default::default()
+                    }).collect::<Vec<_>>();
+                    let mut mui = ModelsUi::default();
+                    if count == 4 { mui.inspected_id = Some("test-model-003".into()); }
+                    let render = |mui: &mut ModelsUi| ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1200.0))),
+                        ..Default::default()
+                    }, |ui| { let _ = show_catalog(ui, &rows, false, None, mui); });
+                    let _ = render(&mut mui);
+                    let frame = render(&mut mui);
+                    if count == 0 {
+                        layout::text(&frame.shapes, i18n::t("没有匹配的模型"));
+                    } else {
+                        let panel = layout::card(&frame.shapes, "test-model-000", dark);
+                        let max_h = if count <= 4 { 28.0 + count as f32 * 42.0 + 40.0 } else { 600.0 };
+                        assert!(panel.height() <= max_h, "catalog retains blank table space: {panel:?}, count={count}, width={width}, dark={dark}");
+                        if count <= 4 {
+                            let last = layout::text_in(&frame.shapes, &format!("test-model-{:03}", count-1), Some(panel));
+                            assert!(panel.bottom()-last.bottom() <= 55.0, "sparse catalog bottom has blank band");
+                        }
+                        if count == 4 {
+                            let action = layout::text(&frame.shapes, ctl_text("管理这些渠道", "Manage matching deployments"));
+                            assert!(action.top() >= panel.bottom()-1.0 && action.top()-panel.bottom() < 100.0,
+                                "selected model controls stranded below sparse catalog");
+                            assert_eq!(mui.inspected_id.as_deref(), Some("test-model-003"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
 }
 
 /// Existing per-provider deployment editor; action signatures are unchanged.

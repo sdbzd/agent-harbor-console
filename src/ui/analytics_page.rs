@@ -4,7 +4,7 @@
 use crate::kernel::i18n;
 use crate::gateway::{AnalyticsView, ModelUsageDay, Snapshot, TaskView};
 use crate::theme::*;
-use crate::widgets::{ago, data_table, fmt_latency, fmt_num, fmt_uptime};
+use crate::widgets::{ago, compact_data_table, data_table, fmt_latency, fmt_num, fmt_uptime};
 use super::trace_page::observation_skin::{
     self as skin, badge, bar_chart, card, divider, fetch_freshness, hbar, kv,
     muted, page_header, primary_button, section_title, segmented, stat_grid,
@@ -635,11 +635,11 @@ fn tab_tasks(ui: &mut Ui, tasks: Option<&Vec<TaskView>>, aui: &mut AnalyticsUi) 
             muted(ui, i18n::t("暂无任务记录（近 7 天）"));
             return;
         }
-        data_table(
+        compact_data_table(
             ui,
             "ana_tasks",
             &[Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::remainder()],
-            460.0,
+            30.0, list.len().min(300), 460.0,
         )
         .header(30.0, |mut h| {
             for t in [

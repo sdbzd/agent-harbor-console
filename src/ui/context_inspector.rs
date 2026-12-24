@@ -356,7 +356,7 @@ mod tests {
                 crate::theme::set_graphite(&ctx, dark);
                 let frame = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 1500.0))),
-                    ..Default::default(),
+                    ..Default::default()
                 }, |ui| {
                     crate::theme::graphite::scope(ui, |ui| state.show(ui, ""));
                 });

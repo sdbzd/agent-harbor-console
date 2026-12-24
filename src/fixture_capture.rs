@@ -193,8 +193,33 @@ impl eframe::App for FixtureApp {
         ctx.request_repaint_after(Duration::from_millis(100));
     }
 }
+// Runtime identity is a structured receipt, not a raw optimized PE substring.
+fn is_build_identity_request(args: &[String]) -> bool {
+    args.len() == 1 && args[0] == "--fixture-build-identity"
+}
+fn build_identity() -> serde_json::Value {
+    serde_json::json!({
+        "schema": "harbor-console-fixture-build-v1",
+        "synthetic_only": true,
+        "build_version": env!("HARBOR_CONSOLE_BUILD_VERSION"),
+        "build_sha": env!("HARBOR_CONSOLE_BUILD_SHA"),
+        "fixture_command": "--fixture-frame-export",
+    })
+}
 pub(crate) fn run() -> Result<(),eframe::Error> {
     let args:Vec<String>=std::env::args().skip(1).collect();
+    // The exact metadata-only command never initializes a viewport, resolves
+    // a fixture/output path, loads settings or constructs the normal App.
+    if is_build_identity_request(&args) {
+        let stdout = std::io::stdout();
+        let mut writer = stdout.lock();
+        if serde_json::to_writer(&mut writer, &build_identity()).is_err()
+            || writer.write_all(b"\n").is_err() || writer.flush().is_err()
+        {
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
     let Some(selection)=parse(&args) else {eprintln!("Invalid fixed fixture arguments");std::process::exit(2)};
     let dir=match std::env::current_exe().map_err(|e|e.to_string()).and_then(|exe|output_dir(&exe,&selection)) {
         Ok(d)=>d,Err(e)=>{eprintln!("{e}");std::process::exit(2)}
@@ -227,6 +252,22 @@ mod tests {
     use super::*;
     fn args(case:&str,width:&str,theme:&str,nonce:&str)->Vec<String> {
         ["--fixture-frame-export",case,width,theme,nonce].into_iter().map(str::to_owned).collect()
+    }
+    #[test]
+    fn fixture_identity_request_is_exact_and_compile_time_only() {
+        let command = "--fixture-build-identity".to_owned();
+        assert!(is_build_identity_request(&[command.clone()]));
+        assert!(!is_build_identity_request(&[]));
+        assert!(!is_build_identity_request(&[command.clone(), "extra".into()]));
+        assert!(!is_build_identity_request(&["--FIXTURE-BUILD-IDENTITY".into()]));
+        assert!(parse(&[command]).is_none());
+        assert_eq!(build_identity(), serde_json::json!({
+            "schema": "harbor-console-fixture-build-v1",
+            "synthetic_only": true,
+            "build_version": env!("HARBOR_CONSOLE_BUILD_VERSION"),
+            "build_sha": env!("HARBOR_CONSOLE_BUILD_SHA"),
+            "fixture_command": "--fixture-frame-export",
+        }));
     }
     #[test]
     fn fixed_fixture_arguments_are_strict() {

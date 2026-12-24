@@ -922,6 +922,22 @@ fn compact_stat_grid(ui: &mut Ui, stats: &[(&str, String, String, Color32)]) {
     }
 }
 
+// The displayed one-decimal rate must not erase a real nonzero success
+// or nonzero failure remainder. Work in tenths of a percent with integer
+// arithmetic so the u64 endpoints remain distinct even above f64 precision.
+fn success_rate_text(requests: u64, success: u64) -> String {
+    if requests == 0 || success > requests { return "—".into(); }
+    if success == 0 { return "0.0%".into(); }
+    if success == requests { return "100.0%".into(); }
+    let denominator = requests as u128;
+    let tenths = (success as u128 * 1000 + denominator / 2) / denominator;
+    match tenths {
+        0 => "<0.1%".into(),
+        1000 => ">99.9%".into(),
+        n => format!("{}.{}%", n / 10, n % 10),
+    }
+}
+
 fn metric_grid(ui: &mut Ui, usage: Option<&UsageView>) {
     let Some(u) = usage else {
         card(ui, |ui| {
@@ -933,11 +949,7 @@ fn metric_grid(ui: &mut Ui, usage: Option<&UsageView>) {
         return;
     };
     let s = &u.summary;
-    let rate = if s.requests > 0 {
-        format!("{:.1}%", s.success as f64 / s.requests as f64 * 100.0)
-    } else {
-        "—".to_string()
-    };
+    let rate = success_rate_text(s.requests, s.success);
     let cards = [
         (i18n::t("总 Token"), fmt_tokens(Some(s.total_tokens)), i18n::t("已记录合计").into(), TEXT),
         (i18n::t("请求数"), fmt_num(s.requests), i18n::tf("{} 次成功", &[&fmt_num(s.success)]), BLUE),
@@ -1996,6 +2008,53 @@ mod hourly_token_tests {
                         "closed disclosure reopened after resize: {label}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn dashboard_success_rate_preserves_exact_endpoints_and_rounding_boundaries() {
+        for (requests, success, expected) in [
+            (0, 0, "—"), (0, 1, "—"), (1, 2, "—"),
+            (100, 0, "0.0%"), (100, 100, "100.0%"),
+            (10_000, 1, "<0.1%"), (10_000, 4, "<0.1%"),
+            (10_000, 5, "0.1%"), (10_000, 9_994, "99.9%"),
+            (10_000, 9_995, ">99.9%"), (10_000, 9_999, ">99.9%"),
+            (1_266_000_000, 1_265_999_000, ">99.9%"),
+            (3, 1, "33.3%"), (3, 2, "66.7%"),
+            (u64::MAX, 0, "0.0%"), (u64::MAX, 1, "<0.1%"),
+            (u64::MAX, u64::MAX-1, ">99.9%"),
+            (u64::MAX, u64::MAX, "100.0%"),
+        ] {
+            assert_eq!(success_rate_text(requests,success),expected,
+                "requests={requests}, success={success}");
+        }
+        use super::compact_layout_test_support as layout;
+        // Exercise the actual dashboard KPI renderer in both themes, not only
+        // the formatter. Errors are shown independently, not used to infer
+        // success. The exact recorded numerator and denominator remain visible.
+        let usage = UsageView {
+            range: DashboardRange::Day,
+            summary: crate::gateway::UsageSummary {
+                requests:1_266_000_000, success:1_265_999_000, errors:1_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for dark in [false,true] {
+            let ctx=egui::Context::default();
+            theme::apply_light(&ctx);
+            theme::set_graphite(&ctx,dark);
+            let frame=ctx.run_ui(egui::RawInput {
+                screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(900.0,560.0))),
+                ..Default::default()
+            },|ui| g::scope(ui,|ui| metric_grid(ui,Some(&usage))));
+            let rate=layout::card(&frame.shapes,i18n::t("成功率"),dark);
+            let requests=layout::card(&frame.shapes,i18n::t("请求数"),dark);
+            let errors=layout::card(&frame.shapes,i18n::t("错误"),dark);
+            layout::text_in(&frame.shapes,">99.9%",Some(rate));
+            layout::text_in(&frame.shapes,"1,266,000,000",Some(requests));
+            layout::text_in(&frame.shapes,&i18n::tf("{} 次成功",&[&fmt_num(usage.summary.success)]),Some(requests));
+            layout::text_in(&frame.shapes,"1,000",Some(errors));
         }
     }
 

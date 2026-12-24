@@ -36,8 +36,8 @@ jobs:
           # W is a normal two-parent integration wrapper over the existing integration
           # branch; P is the clean, single-parent production commit. Build only their
           # identical reviewed tree, and identify the resulting binary by P, not W.
-          $previousTip = '8183299fc609872ddc5707192e7fe607308cce2a'
-          $productionBase = '6e1ebe482580843348b5709e70675ace29be4739'
+          $previousTip = '0e875262b3a0594d5c6246210218fa2d6ab0e554'
+          $productionBase = '89e55406151455b63b334a43accad9f12a15cfcb'
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
           if ($parents.Count -ne 3 -or $parents[0] -cne $head -or
               $parents[1] -cne $previousTip -or $parents[2] -cnotmatch '^[0-9a-f]{40}$') {
@@ -47,18 +47,16 @@ jobs:
           $productionParents = @((git rev-list --parents -n 1 $production).Trim() -split '\s+')
           if ($productionParents.Count -ne 2 -or $productionParents[0] -cne $production -or
               $productionParents[1] -cne $productionBase -or
-              (git rev-parse "$productionBase^{tree}").Trim() -cne '9516b5eafab21e345afd8808ca90b10a684c1bf7' -or
+              (git rev-parse "$productionBase^{tree}").Trim() -cne '283e6429cc5fd2987c933ebfc5884c14b440b342' -or
               (git rev-parse "$production^{tree}").Trim() -cne (git rev-parse 'HEAD^{tree}').Trim()) {
             throw 'Unexpected Test.20 clean production parent or wrapper/production tree mismatch'
           }
           $expectedBlobs = @{
-            'src/main.rs' = '5437a4c8c03ec68804551c8b6dd401d586f6c1e6'
-            'src/ui/dashboard_page.rs' = '02cfcd00140baed863524bbd569befb04b244e40'
-            'src/ui/keys_page.rs' = '346792b120af120ec65c6b17c87fed79d2da0cd9'
-            'src/ui/dialogs.rs' = '031f0b2dad378e0da698e89e74e5515b08a04635'
-            'src/ui/live_flow_page.rs' = 'ac2e043bec0293f4e6f710f6a0b929cfc81d1f7c'
+            'src/ui/dashboard_page.rs' = 'a3a51b894a99f7f545db7e39abe2b8a9af4f0151'
+            'src/ui/keys_page.rs' = 'dabd7a527c5e943080fc98451bcd7f10df9b4d15'
+            'src/ui/dialogs.rs' = '21d315fc70512db2f125289f928fb5afdd72996b'
           }
-          # Compare P to the preceding clean Test.19 production baseline, not W to its integration
+          # Compare P to the preceding clean Test.20 initial production baseline, not W to its integration
           # first parent. This excludes every fixture-only or unrelated change.
           $changed = @(git diff --name-only --no-renames $productionBase $production)
           $expectedPaths = @('.github/workflows/ci.yml') + @($expectedBlobs.Keys)

@@ -1115,23 +1115,25 @@ fn provider_actions(
     let palette=theme::graphite::palette(ui.ctx());
     let (provider_status,_)=theme::provider_status_meta(&p.computed_status);
     let provider_color=provider_tone(p,palette);
+    let runtime_accessible = kui.key_runtime_accessible;
     if ui
-        .add(
+        .add_enabled(runtime_accessible,
             Button::new(RichText::new(i18n::t("刷新模型")).small().color(palette.text_muted))
                 .fill(Color32::TRANSPARENT)
                 .stroke(Stroke::new(1.0_f32, palette.border)),
         )
         .on_hover_text(i18n::t("刷新该渠道的模型清单，并多选要启用的模型"))
+        .on_disabled_hover_text(ctl_text("网关未连接，不能刷新模型", "Gateway disconnected; cannot refresh models."))
         .clicked()
     {
         open_picker(kui, base, &p.name, picker_tx);
     }
     ui.menu_button("···", |ui| {
-        if ui.button(i18n::t("刷新模型清单")).clicked() {
+        if ui.add_enabled(runtime_accessible, Button::new(i18n::t("刷新模型清单"))).clicked() {
             ui.close();
             open_picker(kui, base, &p.name, picker_tx);
         }
-        if ui.button(i18n::t("测试连通性")).clicked() {
+        if ui.add_enabled(runtime_accessible, Button::new(i18n::t("测试连通性"))).clicked() {
             ui.close();
             let b = base.to_string();
             let name = p.name.clone();
@@ -1679,7 +1681,20 @@ fn draw_key_controls(
     let palette = theme::graphite::palette(ui.ctx());
     ui.push_id((&p.name, &k.key_id), |ui| {
         ui.horizontal(|ui| {
-            if kui.key_display(&p.name,k).0.is_some() {
+            let (runtime_disabled, _, _) = kui.key_display(&p.name, k);
+            if !kui.key_runtime_accessible {
+                // A retained snapshot is not an active switch. Preserve its
+                // last confirmed admission state as muted, read-only text.
+                let provider_off = p.computed_status == "disabled" || p.status == "disabled";
+                let label = match runtime_disabled {
+                    Some(off) if off || provider_off => ctl_text("上次：停用", "Last: disabled"),
+                    Some(_) => ctl_text("上次：启用", "Last: enabled"),
+                    None => ctl_text("上次：未知", "Last: unknown"),
+                };
+                ui.label(RichText::new(label).small().color(palette.text_muted))
+                    .on_hover_text(ctl_text("离线快照，仅供参考；连接后才能切换密钥。",
+                        "Offline snapshot for reference only; reconnect to change Key admission."));
+            } else if runtime_disabled.is_some() {
                 let (response, displayed_on) = kui.key_switch_widget(ui, p, k);
                 if response.changed() {
                     let masked = key_mask_for_display(&k.masked);
@@ -1736,7 +1751,7 @@ fn draw_key_controls(
                         let _ = cmd.send(Cmd::Refresh);
                     });
                 }
-                if with_models && ui.button(i18n::t("刷新模型")).clicked() {
+                if with_models && ui.add_enabled(kui.key_runtime_accessible, Button::new(i18n::t("刷新模型"))).clicked() {
                     ui.close();
                     open_picker(kui, base, &p.name, picker_tx);
                 }
@@ -2278,9 +2293,18 @@ mod runtime_workbench_tests {
                 assert_eq!(state.workspace_provider.as_deref(),Some("fixture-provider-b"));
                 assert_eq!(state.workspace_key.as_deref(),Some("fp-b2"));
                 layout::text(&frame.shapes,i18n::t("刷新模型"));
+                layout::text(&frame.shapes,ctl_text("上次：启用","Last: enabled"));
                 layout::text(&frame.shapes,i18n::t("密钥详情"));
                 layout::text(&frame.shapes,"1,303,000,000");
             }
+            // An offline model-refresh button is painted but cannot send
+            // anything; cached details remain navigable.
+            render(&mut state,1600.0,Vec::new());
+            let offline=render(&mut state,1600.0,Vec::new());
+            let refresh=layout::text(&offline.shapes,i18n::t("刷新模型")).center();
+            render(&mut state,1600.0,vec![egui::Event::PointerMoved(refresh),pointer(refresh,true)]);
+            render(&mut state,1600.0,vec![pointer(refresh,false)]);
+            assert!(state.picker.is_none());
             assert!(state.detail.is_none() && state.loaded_at.is_none() && state.configured_keys.is_empty());
             assert!(cmd_rx.try_recv().is_err()&&act_rx.try_recv().is_err()&&picker_rx.try_recv().is_err());
         }

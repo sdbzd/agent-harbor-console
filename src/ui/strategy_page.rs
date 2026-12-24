@@ -253,10 +253,7 @@ fn show_surface(
         .show(ui, |ui| {
             // The bottom fallback editor belongs to this outer scroll area.
             // Make its scrollbar as discoverable as the nested score table.
-            let mut scroll = egui::style::ScrollStyle::solid();
-            scroll.dormant_handle_opacity = 0.75;
-            scroll.dormant_background_opacity = 0.25;
-            ui.style_mut().spacing.scroll = scroll;
+            ui.style_mut().spacing.scroll = crate::theme::readable_solid_scroll();
             ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .scroll_bar_visibility(ScrollBarVisibility::AlwaysVisible)

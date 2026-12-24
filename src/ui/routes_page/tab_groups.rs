@@ -2,14 +2,12 @@
 
 
 use crate::kernel::i18n;
-use crate::config_io::Target;
 use crate::gateway::RouteGroupView;
 use egui::{
     Align, Label, Layout, RichText, Sense,
     Ui,
 };
 use egui_extras::Column;
-use serde_yaml::Value;
 
 
 use super::*;
@@ -23,17 +21,11 @@ pub(super) fn tab_groups(
     act: &mut RoutesAction,
 ) {
     let palette = palette_for_ui(ui);
-    // ConfigIo 只有一个 PathBuf，克隆一份当作局部只读句柄：
-    // 直接 &rui.io 会和下面 rui.open 的可变借用打架（E0502）
-    let io = rui.io.clone();
-    let fb: Vec<RouteGroupView>;
-    let list: &[RouteGroupView] = match groups {
-        Some(v) => v.as_slice(),
-        None => {
-            fb = file_groups(&io);
-            &fb
-        }
-    };
+    // Selected-gateway rows never fall back to another local file and the
+    // current runtime group DTO has no independent group enabled field.
+    let revision = rui.local.as_ref().map(|s| s.revision);
+    let config_groups = rui.local.as_ref().map(|s| s.views.group_cfg.clone());
+    let list = groups.map(|v| v.as_slice()).unwrap_or(&[]);
     if list.is_empty() {
         skin::card(ui, |ui| {
             skin::muted(ui, i18n::t("暂无路由组"));
@@ -71,37 +63,37 @@ pub(super) fn tab_groups(
             // 组启停放在展开区里：整行点了是「展开/收起」，开关混在行头会跟它抢点击。
             // 状态取 config.yaml（文件才是意图真值），和分组管理弹窗里那个开关同源同值。
             ui.horizontal(|ui| {
-                let mut on = load_groups(&io)
-                    .iter()
-                    .find(|x| x.name == g.name)
-                    .map(|x| x.enabled)
-                    .unwrap_or(true);
-                let flipped = route_switch_sized(ui, &mut on, 30.0, 17.0, true).changed();
-                ui.add_space(6.0);
-                ui.label(RichText::new(i18n::t("组启停")).size(11.5).color(palette.text_muted));
-                ui.label(
-                    RichText::new(if on { i18n::t("参与路由") } else { i18n::t("已停用") })
-                        .size(11.5)
-                        .color(if on { palette.green } else { palette.text_muted }),
-                );
-                if flipped {
-                    let path = [
-                        "adaptive_routing",
-                        "routing_groups",
-                        g.name.as_str(),
-                        "enabled",
-                    ];
-                    match io.set_path(Target::Config, &path, &Value::Bool(on)) {
-                        Ok(()) => {
-                            *act = RoutesAction::Note(Ok(i18n::tf("已{}路由组 {}", &[&if on { i18n::t("已启用") } else { i18n::t("已停用") }, &g.name])));
+                let on = config_groups.as_ref().and_then(|groups| groups.iter().find(|x| x.name == g.name)).map(|x| x.enabled);
+                if let (Some(scope), Some(expected), Some(mut on)) = (rui.local.as_mut(), revision, on) {
+                    let flipped = route_switch_sized(ui, &mut on, 30.0, 17.0, true).changed();
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(i18n::t("组启停（本地配置）")).size(11.5).color(palette.text_muted));
+                    ui.label(RichText::new(if on { i18n::t("参与路由") } else { i18n::t("已停用") })
+                        .size(11.5).color(if on { palette.green } else { palette.text_muted }));
+                    if flipped {
+                        let path=EditPath::set(&["adaptive_routing","routing_groups",&g.name,"enabled"]);
+                        match scope.apply(&rui.io, expected, &[path], |io| toggle_group(io, GroupKind::Routing, &g.name, on)) {
+                            Ok(()) => *act = RoutesAction::Note(Ok(i18n::tf("已{}路由组 {}", &[&if on { i18n::t("已启用") } else { i18n::t("已停用") }, &g.name]))),
+                            Err(e) => *act = RoutesAction::Note(Err(e)),
                         }
-                        Err(e) => *act = RoutesAction::Note(Err(e)),
                     }
+                } else {
+                    skin::muted(ui, i18n::t("组启停状态未知（运行态接口未提供；本地配置独立编辑）"));
                 }
             });
             ui.add_space(6.0);
             skin::divider(ui);
             ui.add_space(8.0);
+            if revision.is_some() {
+                // File groups contain membership/configuration only, not
+                // provider health or measured Key/model counters.
+                for p in &g.providers {
+                    ui.horizontal(|ui| {
+                        ui.label(&p.name);
+                        skin::muted(ui, if p.configured { i18n::t("已配置") } else { i18n::t("未配置") });
+                    });
+                }
+            } else {
             data_table(
                 ui,
                 "routes_providers",
@@ -158,6 +150,7 @@ pub(super) fn tab_groups(
                     });
                 });
             });
+            }
             if !g.agents.is_empty() {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {

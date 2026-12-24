@@ -1227,7 +1227,11 @@ pub fn fetch_tasks(base: &str) -> Result<Vec<TaskView>, String> {
 
 pub fn fetch_routes(base: &str) -> Result<Vec<RouteView>, String> {
     let v = get_json(base, "/admin/routing/routes")?;
-    Ok(v["routes"]
+    Ok(parse_route_rows(&v))
+}
+
+fn parse_route_rows(v: &Value) -> Vec<RouteView> {
+    v["routes"]
         .as_array()
         .map(|a| {
             a.iter()
@@ -1240,10 +1244,31 @@ pub fn fetch_routes(base: &str) -> Result<Vec<RouteView>, String> {
                     providers: strs(&x["providers"]),
                     agents: strs(&x["agents"]),
                     enabled: x["enabled"].as_bool().unwrap_or(true),
+                    reported_enabled: x["enabled"].as_bool(),
                 })
                 .collect()
         })
-        .unwrap_or_default())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod route_reported_enabled_tests {
+    use super::*;
+    #[test]
+    fn runtime_route_enabled_preserves_missing_invalid_false_and_true() {
+        let data = serde_json::json!({"routes":[
+            {"name":"missing"},
+            {"name":"invalid","enabled":"true"},
+            {"name":"null","enabled":null},
+            {"name":"disabled","enabled":false},
+            {"name":"enabled","enabled":true}
+        ]});
+        let rows = parse_route_rows(&data);
+        assert_eq!(rows.iter().map(|r|r.reported_enabled).collect::<Vec<_>>(),
+            vec![None,None,None,Some(false),Some(true)]);
+        assert_eq!(rows.iter().map(|r|r.name.as_str()).collect::<Vec<_>>(),
+            vec!["missing","invalid","null","disabled","enabled"]);
+    }
 }
 
 pub fn fetch_groups(base: &str) -> Result<Vec<RouteGroupView>, String> {

@@ -586,6 +586,9 @@ pub struct RouteView {
     pub providers: Vec<String>,
     pub agents: Vec<String>,
     pub enabled: bool,
+    /// Selected-gateway reported value only. Local-file derived rows use None.
+    /// The legacy bool remains for existing file/intention callers.
+    pub reported_enabled: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default)]

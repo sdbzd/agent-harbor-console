@@ -1426,10 +1426,3 @@ mod daily_model_render_tests {
         assert!(!old.iter().any(|text| text.contains("0 Token")), "{old:?}");
     }
 }
-
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-pub(crate) fn fixture_week_request_overview(ui: &mut Ui, history: &crate::gateway::UsageHistory) {
-    // Capture a lower, normally scrolled production block by its exact renderer.
-    // The caller applies the same theme boundary as the Analytics page.
-    week_request_overview(ui, history);
-}

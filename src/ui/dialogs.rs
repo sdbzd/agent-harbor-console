@@ -826,10 +826,8 @@ fn provider_modal(ctx:&egui::Context,local_path:&str,add:&mut AddProvider,
                 .small().color(p.text_muted)).wrap());
             ui.separator();
             let scroll_needed=ui.scope(|ui| {
-                let mut scroll=egui::style::ScrollStyle::solid();
+                let mut scroll=crate::theme::readable_solid_scroll();
                 scroll.bar_width=10.0;
-                scroll.dormant_handle_opacity=1.0;
-                scroll.dormant_background_opacity=0.45;
                 ui.style_mut().spacing.scroll=scroll;
                 let body=ScrollArea::vertical().id_salt("dlg_add_channel_form")
                     .max_height(body_height).min_scrolled_height(0.0).auto_shrink([false,true])
@@ -1321,14 +1319,4 @@ mod provider_modal_layout_tests {
             }
         }
     }
-}
-
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-pub(crate) fn fixture_provider_dialog(ctx: &egui::Context) {
-    let mut state=AddProvider::new();
-    state.name="fixture-new-provider".into();
-    state.base_url="https://fixture.invalid/v1".into();
-    state.enabled=false;
-    let (mut do_add, mut cancel)=(false,false);
-    let _=provider_modal(ctx,"fixture-only/config.yaml",&mut state,&mut do_add,&mut cancel);
 }

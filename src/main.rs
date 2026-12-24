@@ -8,10 +8,6 @@ mod ready_marker;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod update_paint;
-#[cfg(all(not(windows), feature = "fixture-frame-export"))]
-compile_error!("fixture-frame-export is a Windows-only synthetic diagnostic");
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-mod fixture_capture;
 
 // 内核层（纯逻辑，零 egui）。用 `pub use` 把旧路径原样保留，
 // 让 UI 文件在 Phase 1 一行都不用改：
@@ -987,6 +983,7 @@ impl App {
     fn sync_auto_catalog_owner(&mut self) {
         if self.auto_catalog_gate.sync_owner(self.svc.auto_file_owner_generation()) {
             self.kui.leave_local_editor();
+            self.rtu.leave_local_editor();
             self.reset_auto_catalog();
         }
     }
@@ -1173,6 +1170,7 @@ impl App {
     /// values, pending mutations, or the user's paused log/trace selections.
     fn refresh_after_reconnect(&mut self) {
         self.kui.leave_local_editor();
+        self.rtu.leave_local_editor();
         self.aui.reset_context_inspector();
         self.fetch_attempts.clear();
         self.usage_receipt_gate.on_reconnect(self.usage_loading);
@@ -1730,7 +1728,7 @@ impl eframe::App for App {
                         }
                     }
                 }
-                Page::Routes => {
+                Page::Routes if !self.rtu.local_editor_active() => {
                     let base = self.base_url.clone();
                     self.rt.ensure(&base, gateway::fetch_routes);
                     self.rtg.ensure(&base, gateway::fetch_groups);
@@ -1819,7 +1817,7 @@ impl eframe::App for App {
                 Page::Settings => self.spawn_config(),
                 Page::Strategy => self.spawn_strategy(),
                 Page::Reliability => self.refresh_reliability_tab(),
-                Page::Routes => {
+                Page::Routes if !self.rtu.local_editor_active() => {
                     let base = self.base_url.clone();
                     self.rt.force(&base, gateway::fetch_routes);
                     self.rtg.force(&base, gateway::fetch_groups);
@@ -1863,6 +1861,7 @@ impl eframe::App for App {
         }
         // File-only drafts never survive leaving the explicit Keys editor.
         if self.page != Page::Keys { self.kui.leave_local_editor(); }
+        if self.page != Page::Routes { self.rtu.leave_local_editor(); }
         // Without any validated snapshot, do not render invented zero counts
         // or enable runtime operations. Offline configuration remains accessible.
         if self.snapshot.is_none() && !self.page.file_backed() && self.page != Page::Radar {
@@ -2118,34 +2117,13 @@ impl eframe::App for App {
                             let _ = tx.send(gateway::post_url(&base, &path));
                         });
                     }
-                    routes_page::RoutesAction::SaveCfg(d) => {
-                        // 用 self.io（启动目录），不是 ConfigIo::default() —— 见上。
-                        let io = self.io.clone();
-                        match d.save(&io) {
-                            Ok(n) => {
-                                self.toast = Some((
-                                    i18n::tf("路由配置已写入（{} 项），待网关热加载", &[&n]),
-                                    theme::AMBER,
-                                    Instant::now(),
-                                ));
-                                let base = self.base_url.clone();
-                                self.hot.force(&base, gateway::fetch_hot_reload);
-                                self.rtg.force(&base, gateway::fetch_groups);
-                            }
-                            Err(e) => self.toast = Some((e, theme::RED, Instant::now())),
-                        }
-                    }
                     routes_page::RoutesAction::Note(Err(e)) => {
                         self.toast = Some((e, theme::RED, Instant::now()));
                     }
                     routes_page::RoutesAction::Note(Ok(msg)) => {
-                        self.toast = Some((i18n::tf("本地配置已写入，待网关热加载：{}", &[&msg]), theme::AMBER, Instant::now()));
-                        let base = self.base_url.clone();
-                        // 启停是写 config.yaml 的，写complete后三张表都要跟新：
-                        // 路由卡（rtt）、分组（rtg）、热重载视图（hot）
-                        self.rt.force(&base, gateway::fetch_routes);
-                        self.hot.force(&base, gateway::fetch_hot_reload);
-                        self.rtg.force(&base, gateway::fetch_groups);
+                        // File receipt never implies that the selected (possibly remote)
+                        // runtime accepted it and never schedules a remote refresh.
+                        self.toast = Some((i18n::tf("本地配置写入结果：{}", &[&msg]), theme::AMBER, Instant::now()));
                     }
                 }
             }
@@ -2859,6 +2837,7 @@ impl App {
             }
             A::Start | A::Stop | A::Restart => {
                 self.kui.leave_local_editor();
+                self.rtu.leave_local_editor();
                 match self.svc.begin(a) {
                     Ok(()) => Some((i18n::t("正在执行本机服务操作…").into(), theme::AMBER)),
                     Err(e) => Some((e, theme::RED)),
@@ -3069,10 +3048,6 @@ mod connection_notice_tests {
     }
 }
 
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-fn main() -> Result<(), eframe::Error> { fixture_capture::run() }
-
-#[cfg(not(all(windows, feature = "fixture-frame-export")))]
 fn main() -> Result<(), eframe::Error> {
     // 诊断开关：打印控制台实际会读写的那份配置目录，然后退出。
     // 用来核对「写的是哪份 config.yaml」—— 部署目录和仓库目录不是一回事，

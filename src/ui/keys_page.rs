@@ -1219,10 +1219,8 @@ fn workbench_card(ui:&mut egui::Ui,compact:bool,add:impl FnOnce(&mut egui::Ui)) 
 
 fn workbench_scroll(ui:&mut egui::Ui,id:egui::Id,max_height:f32,add:impl FnOnce(&mut egui::Ui)) {
     ui.scope_builder(egui::UiBuilder::new().id(id),|ui| {
-        let mut scroll=egui::style::ScrollStyle::solid();
+        let mut scroll=crate::theme::readable_solid_scroll();
         scroll.bar_width=10.0;
-        scroll.dormant_handle_opacity=1.0;
-        scroll.dormant_background_opacity=0.40;
         ui.style_mut().spacing.scroll=scroll;
         egui::ScrollArea::vertical().id_salt("workbench-rows")
             .max_height(max_height).min_scrolled_height(0.0).auto_shrink([false,true])
@@ -1355,7 +1353,11 @@ fn workbench_keys(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&str,
                                 }
                                 draw_key_state(ui,&state); key_error(ui,k);
                                 if compact {
-                                    ui.label(RichText::new(i18n::t("冷却")).small().color(palette.text_muted));
+                                    // The status may itself be "冷却"; name just the remaining
+                                    // duration here rather than repeating the state.
+                                    ui.label(RichText::new(ctl_text("剩余","Remaining")).small().color(palette.text_muted))
+                                        .on_hover_text(ctl_text("冷却剩余；— 表示无可信计时器",
+                                            "Cooldown remaining; — means no confirmed timer"));
                                 }
                                 show_cooldown(ui,kui,p,k);
                                 // Keep actual admission controls beside status in the short
@@ -2480,16 +2482,20 @@ mod runtime_workbench_tests {
             layout::text(&first.shapes,"HTTP 429");
             layout::text(&first.shapes,ctl_text("上次：启用","Last: enabled"));
             let fixed=layout::text(&first.shapes,ctl_text("所选密钥详情","Selected key details"));
-            fn visible_text(shape:&egui::Shape,clip:Rect,label:&str)->bool {
+            fn painted_text_count(shape:&egui::Shape,clip:Rect,label:&str)->usize {
                 match shape {
                     egui::Shape::Text(t) if t.galley.text()==label =>
-                        clip.expand(1.0).contains_rect(t.galley.rect.translate(t.pos.to_vec2())),
-                    egui::Shape::Vec(shapes)=>shapes.iter().any(|s|visible_text(s,clip,label)),
-                    _=>false,
+                        clip.expand(1.0).contains_rect(t.galley.rect.translate(t.pos.to_vec2())) as usize,
+                    egui::Shape::Vec(shapes)=>shapes.iter().map(|s|painted_text_count(s,clip,label)).sum(),
+                    _=>0,
                 }
             }
-            assert!(!first.shapes.iter().any(|s|visible_text(&s.shape,s.clip_rect,"••••K014")),
-                "dense list should require scrolling");
+            let count=|label:&str|first.shapes.iter()
+                .map(|s|painted_text_count(&s.shape,s.clip_rect,label)).sum::<usize>();
+            assert_eq!(count("••••K014"),0,"dense list should require scrolling");
+            assert_eq!(count(i18n::t("冷却")),1,
+                "cooldown status should occur once; remaining time has its own caption");
+            assert!(count(ctl_text("剩余","Remaining"))>=4,"remaining timer caption missing");
             let wheel=|phase,delta|egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,
                 delta,phase,modifiers:egui::Modifiers::NONE};
             render(&mut state,vec![egui::Event::PointerMoved(first_mask.center()),
@@ -2517,9 +2523,4 @@ mod runtime_workbench_tests {
             assert!(cmd_rx.try_recv().is_err() && act_rx.try_recv().is_err() && picker_rx.try_recv().is_err());
         }
     }
-}
-
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-pub(crate) fn fixture_workbench_state() -> KeysUi {
-    KeysUi { workspace_provider: Some("fixture-channel-00".into()), workspace_key: Some("synthetic-id-00-00".into()), ..Default::default() }
 }

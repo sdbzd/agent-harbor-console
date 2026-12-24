@@ -4,7 +4,6 @@
 use crate::kernel::i18n;
 use crate::theme::*;
 use egui::containers::scroll_area::ScrollBarVisibility;
-use egui::style::ScrollStyle;
 use egui::{
     Align, Button, Color32, CornerRadius, FontId, Frame, Label, Layout, Margin, Pos2, Rect,
     Response, RichText, ScrollArea, Sense, Stroke, Ui, Vec2,
@@ -766,12 +765,9 @@ fn data_table_with_height<'a>(
     scrollbar: ScrollBarVisibility,
 ) -> TableBuilder<'a> {
     let (max_h, shrink_y) = height.viewport(ui.spacing().item_spacing.y);
-    // 表格滚动条：实心、占宽度、常驻可见（egui 0.34 的默认是 floating 且休眠时完全透明，
-    // 所以表格看起来i18n::t("没有滚动条")）。这里显式把休眠透明度调回可见。
-    let mut scroll = ScrollStyle::solid();
-    scroll.dormant_handle_opacity = 0.75;
-    scroll.dormant_background_opacity = 0.25;
-    ui.style_mut().spacing.scroll = scroll;
+    // Native solid scrollbar retains the same allocation and caller-specified
+    // visibility. Solid opacity is fixed; readable foreground is what matters.
+    ui.style_mut().spacing.scroll = readable_solid_scroll();
     ui.spacing_mut().item_spacing.x = 8.0;
     let key = format!("visual-v2|{id}|{}", ui.available_width() as i32);
     let mut tb = TableBuilder::new(ui)
@@ -820,7 +816,7 @@ pub fn page(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 /// `AlwaysHidden` = 不显示页面滚动条（滚轮滚动仍可用）。
 pub fn page_v(ui: &mut Ui, scrollbar: ScrollBarVisibility, add: impl FnOnce(&mut Ui)) {
     page_frame(ui).show(ui, |ui| {
-        ui.style_mut().spacing.scroll = ScrollStyle::floating();
+        ui.style_mut().spacing.scroll = readable_floating_scroll();
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .scroll_bar_visibility(scrollbar)

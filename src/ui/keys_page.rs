@@ -25,6 +25,9 @@ pub struct KeysUi {
     pub search: String,
     pub filter: usize, // 0 全部 1 健康 2 有问题 3 已停用
     pub open: HashMap<String, bool>,
+    // Runtime-only visual selection. Never identify a key by displayed suffix.
+    workspace_provider: Option<String>,
+    workspace_key: Option<String>,
     /// 渠道级启停 —— `config.yaml` 的 `providers.<name>.enabled`
     pub prov_enabled: HashMap<String, bool>,
     /// key 级停用 —— `config.yaml` 的 `providers.<name>.disabled_keys`（存指纹）
@@ -123,6 +126,8 @@ impl Default for KeysUi {
             search: String::new(),
             filter: 0,
             open: HashMap::new(),
+            workspace_provider: None,
+            workspace_key: None,
             prov_enabled: HashMap::new(),
             key_disabled: HashMap::new(),
             configured_keys: HashMap::new(),
@@ -162,6 +167,8 @@ impl KeysUi {
         self.search = name.to_string();
         self.filter = 0;
         self.open.insert(name.to_string(), true);
+        self.workspace_provider=Some(name.to_string());
+        self.workspace_key=None;
         // Show even a newly created provider whose runtime key list is not loaded yet.
         self.list_mode = false;
     }
@@ -179,6 +186,7 @@ impl KeysUi {
     fn clear_scoped_dialogs(&mut self) {
         self.clear_file_drafts();
         self.detail = None; self.exporting = None; self.picker = None;
+        self.workspace_provider=None; self.workspace_key=None;
         self.navigate_to_provider = None;
     }
     pub fn leave_local_editor(&mut self) {
@@ -1051,7 +1059,11 @@ pub fn show(
                 } else if n_prov == 0 {
                     ui.add_space(30.0);
                     ui.label(RichText::new(i18n::t("没有匹配的提供方")).color(palette.text_muted));
+                } else if !kui.list_mode {
+                    runtime_workspace(ui,&visible,base,cmd_tx,act_tx,picker_tx,kui);
                 } else {
+                    // Preserve the legacy compact grouped fallback for flat
+                    // list preference in an exceptionally narrow window.
                     for (p, keys) in &visible {
                         provider_section(ui, p, keys, base, cmd_tx, act_tx, picker_tx, kui);
                         ui.add_space(14.0);
@@ -1083,6 +1095,306 @@ pub fn open_picker(kui: &mut KeysUi, base: &str, name: &str, picker_tx: &Sender<
         let r = crate::gateway::refresh_provider_models(&b, &pname);
         let _ = ptx.send(PickerMsg::Rows(request_id, r));
     });
+}
+
+
+fn provider_tone(p:&ProviderView,palette:theme::graphite::Palette)->Color32 {
+    match p.computed_status.as_str() {
+        "healthy"=>palette.green,
+        "degraded"=>palette.amber,
+        "exhausted"|"unhealthy"=>palette.red,
+        _=>palette.text_muted,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn provider_actions(
+    ui:&mut egui::Ui,p:&ProviderView,base:&str,cmd_tx:&Sender<Cmd>,
+    act_tx:&Sender<Result<String,String>>,picker_tx:&Sender<PickerMsg>,kui:&mut KeysUi,
+) {
+    let palette=theme::graphite::palette(ui.ctx());
+    let (provider_status,_)=theme::provider_status_meta(&p.computed_status);
+    let provider_color=provider_tone(p,palette);
+    if ui
+        .add(
+            Button::new(RichText::new(i18n::t("刷新模型")).small().color(palette.text_muted))
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::new(1.0_f32, palette.border)),
+        )
+        .on_hover_text(i18n::t("刷新该渠道的模型清单，并多选要启用的模型"))
+        .clicked()
+    {
+        open_picker(kui, base, &p.name, picker_tx);
+    }
+    ui.menu_button("···", |ui| {
+        if ui.button(i18n::t("刷新模型清单")).clicked() {
+            ui.close();
+            open_picker(kui, base, &p.name, picker_tx);
+        }
+        if ui.button(i18n::t("测试连通性")).clicked() {
+            ui.close();
+            let b = base.to_string();
+            let name = p.name.clone();
+            let act = act_tx.clone();
+            let cmd = cmd_tx.clone();
+            std::thread::spawn(move || {
+                let r =
+                    crate::gateway::post_url(&b, &format!("/admin/providers/{}/test",crate::gateway::enc_segment(&name)))
+                        .map(|body| i18n::tf("测试 {}：{}", &[&name, &brief(&body)]));
+                let _ = act.send(r);
+                let _ = cmd.send(Cmd::Refresh);
+            });
+        }
+        ui.separator();
+        ui.label(
+            RichText::new(i18n::tf("状态：{} · 延迟 {}", &[&provider_status, &fmt_latency(p.latency_ms)]))
+                .small()
+                .color(provider_color),
+        );
+        if let Some(err) = &p.last_error {
+            ui.label(RichText::new(short(err, 80)).small().color(palette.red));
+        }
+    });
+}
+
+// Resolve against the currently filtered snapshot, rather than retaining a
+// stale DTO or choosing by a possibly colliding four-character display mask.
+fn workspace_provider_index(kui:&mut KeysUi, visible:&[(&ProviderView,Vec<&KeyView>)])->usize {
+    let selected=kui.workspace_provider.as_deref()
+        .and_then(|name|visible.iter().position(|(p,_)|p.name==name)).unwrap_or(0);
+    let Some((p,_))=visible.get(selected) else {
+        kui.workspace_provider=None; kui.workspace_key=None; return 0;
+    };
+    if kui.workspace_provider.as_deref()!=Some(p.name.as_str()) {
+        kui.workspace_provider=Some(p.name.clone()); kui.workspace_key=None;
+    }
+    selected
+}
+
+fn workspace_unique_key(keys:&[&KeyView], id:&str)->bool {
+    !id.is_empty() && keys.iter().filter(|k|k.key_id==id).count()==1
+}
+
+fn workspace_current_key<'a>(kui:&mut KeysUi,keys:&[&'a KeyView])->Option<&'a KeyView> {
+    let mut counts=HashMap::<&str,usize>::new();
+    for k in keys { if !k.key_id.is_empty() { *counts.entry(k.key_id.as_str()).or_default()+=1; } }
+    let usable=|k:&KeyView|counts.get(k.key_id.as_str())==Some(&1);
+    let selected=kui.workspace_key.as_deref()
+        .and_then(|id|keys.iter().copied().find(|k|k.key_id==id&&usable(k)));
+    let current=selected.or_else(||keys.iter().copied().find(|k|usable(k)));
+    kui.workspace_key=current.map(|k|k.key_id.clone());
+    current
+}
+
+fn workbench_scroll(ui:&mut egui::Ui,id:egui::Id,max_height:f32,add:impl FnOnce(&mut egui::Ui)) {
+    ui.scope_builder(egui::UiBuilder::new().id(id),|ui| {
+        let mut scroll=egui::style::ScrollStyle::solid();
+        scroll.dormant_handle_opacity=0.75;
+        scroll.dormant_background_opacity=0.25;
+        ui.style_mut().spacing.scroll=scroll;
+        egui::ScrollArea::vertical().id_salt("workbench-rows")
+            .max_height(max_height).min_scrolled_height(0.0).auto_shrink([false,true])
+            .scroll_bar_visibility(ScrollBarVisibility::VisibleWhenNeeded).show(ui,add);
+    });
+}
+
+fn workbench_provider_rail(ui:&mut egui::Ui,visible:&[(&ProviderView,Vec<&KeyView>)],
+    kui:&mut KeysUi,max_height:f32,stacked:bool) {
+    let palette=theme::graphite::palette(ui.ctx());
+    control_card(ui,|ui| {
+        ui.strong(ctl_text("渠道","Providers"));
+        ui.label(RichText::new(i18n::tf("{} 个提供方", &[&visible.len()])).small().color(palette.text_muted));
+        let select=|kui:&mut KeysUi,p:&ProviderView|{
+            if kui.workspace_provider.as_deref()!=Some(p.name.as_str()) {
+                kui.workspace_provider=Some(p.name.clone()); kui.workspace_key=None;
+            }
+        };
+        if stacked {
+            let idx=workspace_provider_index(kui,visible);
+            egui::ComboBox::from_id_salt("keys-workbench-provider-select")
+                .width(ui.available_width().min(320.0))
+                .selected_text(visible[idx].0.name.as_str())
+                .show_ui(ui,|ui| {
+                    workbench_scroll(ui,egui::Id::new("keys-workbench-provider-popup"),260.0,|ui| {
+                        for (p,keys) in visible {
+                            let text=format!("{} · {}",p.name,keys.len());
+                            if ui.selectable_label(kui.workspace_provider.as_deref()==Some(p.name.as_str()),text).clicked() {
+                                select(kui,p);
+                            }
+                        }
+                    });
+                });
+        } else {
+            workbench_scroll(ui,egui::Id::new("keys-workbench-provider-rail"),max_height,|ui| {
+                for (p,keys) in visible {
+                    let selected=kui.workspace_provider.as_deref()==Some(p.name.as_str());
+                    let (status,_)=theme::provider_status_meta(&p.computed_status);
+                    Frame::new().fill(if selected {palette.selected}else{Color32::TRANSPARENT})
+                        .corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(6,4))
+                        .show(ui,|ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                theme::dot(ui,provider_tone(p,palette),3.5);
+                                if ui.selectable_label(selected,RichText::new(&p.name).size(12.5).color(palette.text))
+                                    .on_hover_text(&p.name).clicked() { select(kui,p); }
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(status).small().color(provider_tone(p,palette)));
+                                ui.label(RichText::new(i18n::tf("{} 个密钥",&[&keys.len()])).small().color(palette.text_muted));
+                            });
+                        });
+                }
+            });
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn workbench_keys(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&str,
+    cmd_tx:&Sender<Cmd>,act_tx:&Sender<Result<String,String>>,picker_tx:&Sender<PickerMsg>,
+    kui:&mut KeysUi,max_height:f32) {
+    let palette=theme::graphite::palette(ui.ctx());
+    control_card(ui,|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(&p.name).size(17.0).strong().color(palette.text));
+            badge(ui,&p.total_keys.to_string());
+            let (status,_)=theme::provider_status_meta(&p.computed_status);
+            theme::dot(ui,provider_tone(p,palette),3.5);
+            ui.label(RichText::new(status).small().color(provider_tone(p,palette)));
+        });
+        ui.label(RichText::new(ctl_text("配额范围未知","Quota scope unknown")).small().color(palette.text_muted))
+            .on_hover_text(ctl_text("网关未提供共享池归属；不合计、也不推断独占额度",
+                "The gateway does not report pool membership; no aggregate or exclusive quota is inferred."));
+        ui.horizontal_wrapped(|ui|provider_actions(ui,p,base,cmd_tx,act_tx,picker_tx,kui));
+        ui.separator();
+        if keys.is_empty() {
+            ui.label(RichText::new(i18n::t("（无密钥）")).small().color(palette.text_muted));
+            return;
+        }
+        workspace_current_key(kui,keys);
+        workbench_scroll(ui,egui::Id::new(("keys-workbench-keys",p.name.as_str())),max_height,|ui| {
+            for (idx,k) in keys.iter().enumerate() {
+                let k=*k;
+                ui.push_id((idx,&k.key_id),|ui| {
+                    let state=key_state_meta(kui,p,k);
+                    let selected=kui.workspace_key.as_deref()==Some(k.key_id.as_str()) &&
+                        workspace_unique_key(keys,&k.key_id);
+                    Frame::new().fill(if selected {palette.selected}else{Color32::TRANSPARENT})
+                        .corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(6,4))
+                        .show(ui,|ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.selectable_label(selected,RichText::new(key_mask_for_display(&k.masked))
+                                    .monospace().color(palette.text)).on_hover_text(i18n::t("密钥详情")).clicked() {
+                                    if workspace_unique_key(keys,&k.key_id) {kui.workspace_key=Some(k.key_id.clone());}
+                                    else {show_key_detail(kui,p,k,&state.0);}
+                                }
+                                draw_key_state(ui,&state); key_error(ui,k); show_cooldown(ui,kui,p,k);
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(quota_counters(k)).monospace().small().color(palette.text_muted));
+                                // Exact existing admission control and menu. No inferred toggle,
+                                // pool totals, plaintext endpoint or local file mutation.
+                                draw_key_controls(ui,p,k,&state.0,base,cmd_tx,act_tx,picker_tx,kui,false);
+                            });
+                        });
+                });
+            }
+        });
+    });
+}
+
+fn workbench_detail(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],kui:&mut KeysUi) {
+    let palette=theme::graphite::palette(ui.ctx());
+    let selected=workspace_current_key(kui,keys);
+    control_card(ui,|ui| {
+        ui.strong(i18n::t("密钥详情"));
+        let Some(k)=selected else {
+            ui.label(RichText::new(ctl_text("选择一个可识别的密钥；无标识记录可使用行内详情。",
+                "Select an identifiable key; rows without one retain their details action.")).small().color(palette.text_muted));
+            return;
+        };
+        ui.label(RichText::new(key_mask_for_display(&k.masked)).monospace().size(17.0).strong().color(palette.text));
+        ui.add(egui::Label::new(RichText::new(&p.name).small().color(palette.text_muted)).truncate()).on_hover_text(&p.name);
+        let state=key_state_meta(kui,p,k);
+        draw_key_state(ui,&state);
+        ui.separator();
+        let value=|n:Option<u64>|n.map(fmt_num).unwrap_or_else(||"—".into());
+        let render=|ui:&mut egui::Ui,label:&str,v:&str| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(label).small().color(palette.text_muted));
+                ui.label(RichText::new(v).monospace().small().color(palette.text));
+            });
+        };
+        render(ui,i18n::t("分级"),k.tier.as_deref().unwrap_or("—"));
+        for (label,n) in [("RPM",k.rpm_used),("RPD",k.rpd_used),("TPM",k.tpm_used),("TPD",k.tpd_used)] {
+            render(ui,label,&value(n));
+        }
+        render(ui,ctl_text("在途","In flight"),&value(kui.key_display(&p.name,k).2));
+        render(ui,i18n::t("最近错误"),&k.last_error_status.map(|n|format!("HTTP {n}")).unwrap_or_else(||"—".into()));
+        render(ui,ctl_text("最近成功","Last success"),&crate::widgets::fmt_time(k.last_success_at));
+        render(ui,i18n::t("下次探测"),&fmt_time(k.next_probe_at));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(i18n::t("冷却")).small().color(palette.text_muted)); show_cooldown(ui,kui,p,k);
+        });
+        ui.separator();
+        ui.label(RichText::new(ctl_text("仅显示脱敏运行态元数据；配额范围未知。",
+            "Redacted runtime metadata only; quota scope unknown.")).small().color(palette.text_muted));
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn runtime_workspace(ui:&mut egui::Ui,visible:&[(&ProviderView,Vec<&KeyView>)],base:&str,
+    cmd_tx:&Sender<Cmd>,act_tx:&Sender<Result<String,String>>,picker_tx:&Sender<PickerMsg>,kui:&mut KeysUi) {
+    if visible.is_empty(){return;}
+    workspace_provider_index(kui,visible);
+    let width=ui.available_width();
+    let gap=ui.spacing().item_spacing.x;
+    // Outer page may have unbounded available_height; use its visible clip.
+    let rows_h=(ui.clip_rect().height()-250.0).clamp(180.0,500.0);
+    let hint=rows_h+180.0;
+    let middle=|ui:&mut egui::Ui,kui:&mut KeysUi| {
+        let idx=workspace_provider_index(kui,visible);
+        let (p,keys)=&visible[idx];
+        workbench_keys(ui,p,keys,base,cmd_tx,act_tx,picker_tx,kui,rows_h);
+    };
+    let detail=|ui:&mut egui::Ui,kui:&mut KeysUi| {
+        let idx=workspace_provider_index(kui,visible);
+        let (p,keys)=&visible[idx];
+        workbench_detail(ui,p,keys,kui);
+    };
+    if width>=1160.0 {
+        let content=(width-2.0*gap).max(1.0);
+        let left=(content*0.18).clamp(190.0,250.0);
+        let right=(content*0.27).clamp(270.0,350.0);
+        let center=content-left-right;
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(egui::vec2(left,hint),egui::Layout::top_down(egui::Align::Min),|ui|{
+                ui.set_width(left); workbench_provider_rail(ui,visible,kui,rows_h,false);
+            });
+            ui.allocate_ui_with_layout(egui::vec2(center,hint),egui::Layout::top_down(egui::Align::Min),|ui|{
+                ui.set_width(center); middle(ui,kui);
+            });
+            ui.allocate_ui_with_layout(egui::vec2(right,hint),egui::Layout::top_down(egui::Align::Min),|ui|{
+                ui.set_width(right); detail(ui,kui);
+            });
+        });
+    } else if width>=740.0 {
+        let content=(width-gap).max(1.0);
+        let left=(content*0.23).clamp(165.0,220.0);
+        let center=content-left;
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(egui::vec2(left,hint),egui::Layout::top_down(egui::Align::Min),|ui|{
+                ui.set_width(left);workbench_provider_rail(ui,visible,kui,rows_h,false);
+            });
+            ui.allocate_ui_with_layout(egui::vec2(center,hint),egui::Layout::top_down(egui::Align::Min),|ui|{
+                ui.set_width(center);middle(ui,kui); ui.add_space(8.0); detail(ui,kui);
+            });
+        });
+    } else {
+        workbench_provider_rail(ui,visible,kui,rows_h,true);
+        ui.add_space(8.0); middle(ui,kui); ui.add_space(8.0); detail(ui,kui);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1132,46 +1444,7 @@ fn provider_section(
                 let e = kui.open.entry(p.name.clone()).or_insert(true);
                 *e = !*e;
             }
-            if ui
-                .add(
-                    Button::new(RichText::new(i18n::t("刷新模型")).small().color(palette.text_muted))
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::new(1.0_f32, palette.border)),
-                )
-                .on_hover_text(i18n::t("刷新该渠道的模型清单，并多选要启用的模型"))
-                .clicked()
-            {
-                open_picker(kui, base, &p.name, picker_tx);
-            }
-            ui.menu_button("···", |ui| {
-                if ui.button(i18n::t("刷新模型清单")).clicked() {
-                    ui.close();
-                    open_picker(kui, base, &p.name, picker_tx);
-                }
-                if ui.button(i18n::t("测试连通性")).clicked() {
-                    ui.close();
-                    let b = base.to_string();
-                    let name = p.name.clone();
-                    let act = act_tx.clone();
-                    let cmd = cmd_tx.clone();
-                    std::thread::spawn(move || {
-                        let r =
-                            crate::gateway::post_url(&b, &format!("/admin/providers/{}/test",crate::gateway::enc_segment(&name)))
-                                .map(|body| i18n::tf("测试 {}：{}", &[&name, &brief(&body)]));
-                        let _ = act.send(r);
-                        let _ = cmd.send(Cmd::Refresh);
-                    });
-                }
-                ui.separator();
-                ui.label(
-                    RichText::new(i18n::tf("状态：{} · 延迟 {}", &[&provider_status, &fmt_latency(p.latency_ms)]))
-                        .small()
-                        .color(provider_color),
-                );
-                if let Some(err) = &p.last_error {
-                    ui.label(RichText::new(short(err, 80)).small().color(palette.red));
-                }
-            });
+            provider_actions(ui,p,base,cmd_tx,act_tx,picker_tx,kui);
         });
     });
     ui.add_space(6.0);
@@ -1933,6 +2206,83 @@ mod key_switch_ui_tests {
             frame(&ctx, &state, &provider, &key, click_event(pos, true));
             let (_, desired, newly_on) = frame(&ctx, &state, &provider, &key, click_event(pos, false));
             assert_eq!((desired, newly_on), (None, on));
+        }
+    }
+}
+
+#[cfg(test)]
+mod runtime_workbench_tests {
+    use super::*;
+    use crate::dashboard_page::compact_layout_test_support as layout;
+    use egui::{Pos2,Rect,Vec2};
+
+    fn key(id:&str,masked:&str,n:Option<u64>)->KeyView {
+        KeyView{key_id:id.into(),masked:masked.into(),status:"available".into(),
+            operator_disabled:Some(false),disabled_by_config:Some(false),
+            rpm_used:n, rpd_used:Some(0),tpm_used:None,tpd_used:Some(0),..Default::default()}
+    }
+
+    #[test]
+    fn workspace_key_identity_reconciles_by_provider_and_unique_fingerprint() {
+        let a=key("fingerprint-a","••••SAME",Some(1));
+        let b=key("fingerprint-b","••••SAME",Some(2));
+        let duplicate=key("fingerprint-b","••••DIFF",Some(3));
+        let no_id=key("","legacy-unmasked-canary",None);
+        let mut state=KeysUi::default();
+        state.workspace_key=Some(b.key_id.clone());
+        assert_eq!(workspace_current_key(&mut state,&[&a,&b]).unwrap().rpm_used,Some(2));
+        assert_eq!(workspace_current_key(&mut state,&[&b,&a]).unwrap().rpm_used,Some(2));
+        assert_eq!(workspace_current_key(&mut state,&[&a,&b,&duplicate]).unwrap().key_id,a.key_id);
+        assert!(workspace_current_key(&mut state,&[&no_id,&b,&duplicate]).is_none());
+        assert!(state.workspace_key.is_none());
+    }
+
+    #[test]
+    fn runtime_workbench_keeps_masked_selection_and_actions_across_widths() {
+        for dark in [false,true] {
+            let ctx=egui::Context::default();
+            crate::theme::apply_light(&ctx);
+            crate::theme::set_graphite(&ctx,dark);
+            let snap=Snapshot {ok:true,providers:vec![
+                ProviderView{name:"fixture-provider-a".into(),computed_status:"healthy".into(),total_keys:2,
+                    keys:vec![key("fp-a1","••••A001",Some(11)),key("fp-a2","••••A002",Some(22))],..Default::default()},
+                ProviderView{name:"fixture-provider-b".into(),computed_status:"degraded".into(),total_keys:2,
+                    keys:vec![key("fp-b1","••••B001",Some(33)),key("fp-b2","••••B002",Some(1_303_000_000))],..Default::default()},
+            ],..Default::default()};
+            let mut state=KeysUi{io:ConfigIo::new("fixture-only-local-config"),..Default::default()};
+            let (cmd,cmd_rx)=std::sync::mpsc::channel();
+            let (act,act_rx)=std::sync::mpsc::channel();
+            let (ex,_ex_rx)=std::sync::mpsc::channel();
+            let (copy,_copy_rx)=std::sync::mpsc::channel();
+            let (legacy,_legacy_rx)=std::sync::mpsc::channel();
+            let (picker,picker_rx)=std::sync::mpsc::channel();
+            let render=|state:&mut KeysUi,width:f32,events|ctx.run_ui(egui::RawInput{
+                screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(width,1400.0))),
+                events,..Default::default()
+            },|ui|show(ui,&snap,"fixture-only",false,&cmd,&act,&ex,&copy,&legacy,&picker,state));
+            render(&mut state,1600.0,Vec::new());
+            let first=render(&mut state,1600.0,Vec::new());
+            let target=layout::text(&first.shapes,"fixture-provider-b").center();
+            let pointer=|pos,pressed|egui::Event::PointerButton{pos,pressed,
+                button:egui::PointerButton::Primary,modifiers:egui::Modifiers::NONE};
+            render(&mut state,1600.0,vec![egui::Event::PointerMoved(target),pointer(target,true)]);
+            render(&mut state,1600.0,vec![pointer(target,false)]);
+            let after_provider=render(&mut state,1600.0,Vec::new());
+            assert_eq!(state.workspace_provider.as_deref(),Some("fixture-provider-b"));
+            let target=layout::text(&after_provider.shapes,"••••B002").center();
+            render(&mut state,1600.0,vec![egui::Event::PointerMoved(target),pointer(target,true)]);
+            render(&mut state,1600.0,vec![pointer(target,false)]);
+            for width in [1600.0,900.0,560.0] {
+                render(&mut state,width,Vec::new());
+                let frame=render(&mut state,width,Vec::new());
+                assert_eq!(state.workspace_provider.as_deref(),Some("fixture-provider-b"));
+                assert_eq!(state.workspace_key.as_deref(),Some("fp-b2"));
+                layout::text(&frame.shapes,i18n::t("刷新模型"));
+                layout::text(&frame.shapes,i18n::t("密钥详情"));
+                layout::text(&frame.shapes,"1,303,000,000");
+            }
+            assert!(state.detail.is_none() && state.loaded_at.is_none() && state.configured_keys.is_empty());
+            assert!(cmd_rx.try_recv().is_err()&&act_rx.try_recv().is_err()&&picker_rx.try_recv().is_err());
         }
     }
 }

@@ -8,10 +8,6 @@ mod ready_marker;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod update_paint;
-#[cfg(all(not(windows), feature = "fixture-frame-export"))]
-compile_error!("fixture-frame-export is a Windows-only synthetic diagnostic");
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-mod fixture_capture;
 
 // 内核层（纯逻辑，零 egui）。用 `pub use` 把旧路径原样保留，
 // 让 UI 文件在 Phase 1 一行都不用改：
@@ -1781,7 +1777,8 @@ impl eframe::App for App {
             ctx.request_repaint_after(fresh_for - age + Duration::from_millis(1));
         }
         let status = ToolbarStatus::current(self.conn_ok, status_age, fresh_for, &self.connection);
-        let nav = show_navigation(ui, self.page, &status);
+        let alerts = provider_alerts(self.snapshot.as_deref(), self.conn_ok && status_age.is_some_and(|age| age < fresh_for));
+        let nav = show_navigation(ui, self.page, &status, alerts);
         if let Some(page) = nav.page {
             self.page = page;
             if page == Page::Analytics {
@@ -1915,7 +1912,10 @@ impl eframe::App for App {
                 if self.conn_ok {
                     self.rtk.ensure(&self.base_url, gateway::fetch_rtk);
                 }
-                let (refresh, range_changed, heat_changed) = dashboard_page::show(
+                let live_preview = if self.conn_ok {
+                    self.live_flow.dashboard_preview(ui.ctx(), &self.base_url)
+                } else { None };
+                let (refresh, range_changed, heat_changed) = dashboard_page::show_with_live(
                     ui,
                     &snap,
                     self.usage.as_ref(),
@@ -1928,6 +1928,7 @@ impl eframe::App for App {
                     &mut self.dash_range,
                     &mut self.heat_range,
                     self.rtk.value.as_ref().and_then(|v| v.as_ref()),
+                    live_preview,
                 );
                 if refresh || range_changed { self.spawn_usage(); }
                 if refresh {
@@ -2411,14 +2412,14 @@ impl eframe::App for App {
     }
 }
 
-// The six redesigned destinations are directly accessible in a wide window.
+// Seven primary destinations. Related tools keep their own state and renderer.
 const OBSERVATION_PAGES: &[Page] = &[Page::Dashboard, Page::LiveFlow, Page::Trace, Page::Analytics];
-const CONTROL_PAGES: &[Page] = &[Page::Keys, Page::Models];
+const CONTROL_PAGES: &[Page] = &[Page::Keys, Page::Models, Page::Routes];
 const UTILITY_GROUPS: &[(&str, &[Page])] = &[
-    ("资源管理", &[Page::Radar, Page::Metadata]),
-    ("路由调度", &[Page::Routes, Page::Strategy]),
     ("运行诊断", &[Page::Reliability, Page::Logs]),
-    ("工作台", &[Page::Playground]),
+    ("资源管理", &[Page::Radar]),
+    ("工作台", &[Page::Metadata, Page::Playground]),
+    ("路由调度", &[Page::Strategy]),
     ("系统", &[Page::Settings]),
 ];
 
@@ -2428,14 +2429,45 @@ fn nav_copy(zh: &'static str, en: &'static str) -> &'static str {
 
 fn nav_label(page: Page) -> &'static str {
     match page {
-        Page::Dashboard => nav_copy("首页用量", "Overview"),
-        Page::LiveFlow => nav_copy("实时双向流", "Live flow"),
-        Page::Trace => i18n::t("请求轨迹"),
-        Page::Analytics => nav_copy("逐日模型 Token", "Daily model tokens"),
-        Page::Keys => nav_copy("Key 管理", "Key management"),
-        Page::Models => nav_copy("模型管理", "Models"),
+        Page::Dashboard => nav_copy("总览", "Overview"),
+        Page::LiveFlow => nav_copy("实时流", "Live"),
+        Page::Keys => nav_copy("Key管理", "Keys"),
+        Page::Models => nav_copy("模型", "Models"),
         page => page.label(),
     }
+}
+
+fn nav_primary(page: Page) -> Page {
+    match page {
+        Page::Reliability | Page::Logs => Page::Trace,
+        Page::Radar => Page::Keys,
+        Page::Metadata | Page::Playground => Page::Models,
+        Page::Strategy => Page::Routes,
+        _ => page,
+    }
+}
+
+fn primary_label(page: Page) -> &'static str {
+    if page == Page::Trace { nav_copy("排障", "Triage") } else { nav_label(page) }
+}
+
+fn related_pages(page: Page) -> &'static [Page] {
+    match nav_primary(page) {
+        Page::Trace => &[Page::Trace, Page::Reliability, Page::Logs],
+        Page::Keys => &[Page::Keys, Page::Radar],
+        Page::Models => &[Page::Models, Page::Metadata, Page::Playground],
+        Page::Routes => &[Page::Routes, Page::Strategy],
+        _ => &[],
+    }
+}
+
+// Count only provider states explicitly reported as needing attention. A stale or
+// unauthenticated snapshot must not be presented as a current zero.
+fn provider_alerts(snapshot: Option<&Snapshot>, current: bool) -> Option<usize> {
+    let snap = snapshot.filter(|s| current && s.ok)?;
+    Some(snap.providers.iter().filter(|p| matches!(
+        p.computed_status.as_str(), "unhealthy" | "degraded" | "exhausted"
+    )).count())
 }
 
 struct ToolbarStatus {
@@ -2504,13 +2536,13 @@ fn nav_lane(ui: &mut egui::Ui, id: &'static str, rect: egui::Rect, layout: egui:
     lane
 }
 
-fn nav_tab(ui: &mut egui::Ui, page: Page, active: bool) -> bool {
+fn nav_tab(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
     let palette = theme::graphite::palette(ui.ctx());
     let response = ui.add(
-        egui::Button::new(RichText::new(nav_label(page)).size(13.0).color(if active { palette.text } else { palette.text_muted }))
+        egui::Button::new(RichText::new(label).size(13.0).color(if active { palette.text } else { palette.text_muted }))
             .fill(if active { palette.selected } else { Color32::TRANSPARENT })
             .stroke(Stroke::NONE)
-            .min_size(egui::vec2(0.0, 32.0))
+            .min_size(egui::vec2(0.0, 28.0))
             .corner_radius(egui::CornerRadius::same(7)),
     );
     if active {
@@ -2537,18 +2569,22 @@ fn menu_pages(ui: &mut egui::Ui, group: &str, pages: &[Page], active: Page, inte
     ui.separator();
 }
 
-fn nav_menu(ui: &mut egui::Ui, active: Page, compact: bool, refresh_in_menu: bool, intent: &mut NavIntent) {
-    let is_primary = OBSERVATION_PAGES.contains(&active) || CONTROL_PAGES.contains(&active);
-    let label = if compact || !is_primary { nav_label(active) } else { nav_copy("更多", "More") };
+fn nav_menu(ui: &mut egui::Ui, active: Page, compact: bool, intent: &mut NavIntent) {
+    let label = if compact { primary_label(nav_primary(active)) } else { "⋯" };
     ui.menu_button(RichText::new(label).size(13.0), |ui| {
         if compact {
-            menu_pages(ui, nav_copy("观测", "Observe"), OBSERVATION_PAGES, active, intent);
-            menu_pages(ui, nav_copy("控制面", "Control"), CONTROL_PAGES, active, intent);
+            for &page in OBSERVATION_PAGES.iter().chain(CONTROL_PAGES) {
+                if ui.selectable_label(nav_primary(active) == page, primary_label(page)).clicked() {
+                    intent.page = Some(page);
+                    ui.close();
+                }
+            }
+            ui.separator();
         }
         for &(group, pages) in UTILITY_GROUPS {
-            menu_pages(ui, i18n::t(group), pages, active, intent);
+            if group != "系统" { menu_pages(ui, i18n::t(group), pages, active, intent); }
         }
-        if refresh_in_menu && ui.button(i18n::t("刷新")).clicked() {
+        if ui.button(i18n::t("刷新")).clicked() {
             intent.refresh = true;
             ui.close();
         }
@@ -2559,17 +2595,16 @@ fn nav_menu(ui: &mut egui::Ui, active: Page, compact: bool, refresh_in_menu: boo
     });
 }
 
-fn show_navigation(ui: &mut egui::Ui, active: Page, status: &ToolbarStatus) -> NavIntent {
+fn show_navigation(ui: &mut egui::Ui, active: Page, status: &ToolbarStatus, alerts: Option<usize>) -> NavIntent {
     use theme::graphite as g;
     let palette = g::palette(ui.ctx());
-    egui::Panel::top("navbar")
-        .exact_size(56.0)
+    let mut intent = egui::Panel::top("navbar")
+        .exact_size(44.0)
         .frame(Frame::new().fill(palette.card).stroke(Stroke::new(1.0, palette.border))
-            .inner_margin(Margin::symmetric(14, 6)))
+            .inner_margin(Margin::symmetric(10, 5)))
         .show_inside(ui, |ui| g::scope(ui, |ui| {
             let mut intent = NavIntent::default();
-            let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 42.0), egui::Sense::hover());
-            let refresh_in_menu = row.width() < 660.0;
+            let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::hover());
             let age_label = status.age.map(|age| i18n::tf("上次成功读取：{} 秒前", &[&age.as_secs()]));
             let mut headline = status.label.to_owned();
             if let Some(age) = status.age.filter(|_| row.width() >= 760.0) {
@@ -2577,39 +2612,52 @@ fn show_navigation(ui: &mut egui::Ui, active: Page, status: &ToolbarStatus) -> N
             }
             let detail = if let Some(age_label) = age_label { format!("{}\n{age_label}", status.detail) }
                 else { status.detail.to_owned() };
-            let status_width = text_width(ui, &headline, 12.0) + 44.0
-                + if refresh_in_menu { 0.0 } else { text_width(ui, i18n::t("刷新"), 12.0) + 28.0 };
-            let split = row.right() - status_width.min(row.width() * 0.57);
+            let alert_label = format!("{} {}", nav_copy("异常", "Alerts"),
+                alerts.map(|n| n.to_string()).unwrap_or_else(|| "—".into()));
+            let settings_label = i18n::t("设置");
+            let action_width = text_width(ui, &alert_label, 12.0)
+                + text_width(ui, settings_label, 12.0) + 58.0;
+            let status_width = text_width(ui, &headline, 12.0) + 18.0;
+            let direct_width: f32 = OBSERVATION_PAGES.iter().chain(CONTROL_PAGES)
+                .map(|&p| text_width(ui, primary_label(p), 13.0) + 18.0).sum::<f32>() + 32.0;
+            // Prefer seven short direct tabs over branding. Keep status and
+            // alerts visible; only very small windows use the compact picker.
+            let right_width = (action_width + status_width).min(row.width() * 0.68);
+            let split = row.right() - right_width;
             let left_rect = egui::Rect::from_min_max(row.min, egui::pos2(split, row.bottom()));
             let right_rect = egui::Rect::from_min_max(egui::pos2(split, row.top()), row.max);
             let mut left = nav_lane(ui, "primary", left_rect, egui::Layout::left_to_right(egui::Align::Center));
+            left.spacing_mut().item_spacing.x = 3.0;
+            left.spacing_mut().button_padding.x = 5.0;
+            let compact = left_rect.width() < direct_width;
             let brand = "Harbor Console";
-            let observe = nav_copy("观测", "Observe");
-            let control = nav_copy("控制面", "Control");
-            let utility_label = if OBSERVATION_PAGES.contains(&active) || CONTROL_PAGES.contains(&active) {
-                nav_copy("更多", "More")
-            } else { nav_label(active) };
-            let tabs_width: f32 = OBSERVATION_PAGES.iter().chain(CONTROL_PAGES)
-                .map(|&p| text_width(ui, nav_label(p), 13.0) + 25.0).sum();
-            let wide_width = text_width(ui, brand, 15.0) + tabs_width
-                + text_width(ui, observe, 11.0) + text_width(ui, control, 11.0)
-                + text_width(ui, utility_label, 13.0) + 108.0;
-            let compact = left_rect.width() < wide_width;
-            if !compact || left_rect.width() >= text_width(ui, brand, 15.0) + text_width(ui, nav_label(active), 13.0) + 72.0 {
-                left.label(RichText::new(brand).size(15.0).strong().color(palette.text));
+            let brand_full_width = text_width(ui, brand, 13.0) + 14.0;
+            if !compact && left_rect.width() >= direct_width + brand_full_width {
+                left.label(RichText::new(brand).size(13.0).strong().color(palette.text));
+                left.separator();
             }
             if !compact {
-                for (group, pages) in [(observe, OBSERVATION_PAGES), (control, CONTROL_PAGES)] {
-                    left.separator();
-                    left.label(RichText::new(group).size(11.0).color(palette.text_muted));
-                    for &p in pages {
-                        if nav_tab(&mut left, p, p == active) { intent.page = Some(p); }
-                    }
+                for &p in OBSERVATION_PAGES {
+                    if nav_tab(&mut left, primary_label(p), p == nav_primary(active)) { intent.page = Some(p); }
+                }
+                left.separator();
+                for &p in CONTROL_PAGES {
+                    if nav_tab(&mut left, primary_label(p), p == nav_primary(active)) { intent.page = Some(p); }
                 }
             }
-            nav_menu(&mut left, active, compact, refresh_in_menu, &mut intent);
+            nav_menu(&mut left, active, compact, &mut intent);
 
             let mut right = nav_lane(ui, "status", right_rect, egui::Layout::right_to_left(egui::Align::Center));
+            right.spacing_mut().item_spacing.x = 4.0;
+            right.spacing_mut().button_padding.x = 5.0;
+            if right.add(egui::Button::new(RichText::new(settings_label).size(12.0)).selected(active == Page::Settings)).clicked() {
+                intent.page = Some(Page::Settings);
+            }
+            let alert_color = if alerts.is_some_and(|n| n > 0) { g::AMBER } else { palette.text_muted };
+            let alert_response = right.add(egui::Button::new(RichText::new(alert_label).size(12.0)
+                .color(g::semantic_color(ui.ctx(), alert_color))))
+                .on_hover_text(nav_copy("当前异常渠道：降级、耗尽或不可用；未知数据以 — 表示", "Current degraded, exhausted or unhealthy channels; — means unknown"));
+            if alert_response.clicked() { intent.page = Some(Page::Reliability); }
             let status_color = g::semantic_color(ui.ctx(), status.color);
             let label = RichText::new(headline).size(12.0).color(status_color);
             if status.inspectable {
@@ -2617,15 +2665,25 @@ fn show_navigation(ui: &mut egui::Ui, active: Page, status: &ToolbarStatus) -> N
             } else {
                 right.add(egui::Label::new(label).truncate()).on_hover_text(detail);
             }
-            theme::dot(&mut right, status_color, 3.0);
-            if !refresh_in_menu {
-                intent.refresh = right.add(
-                    egui::Button::new(RichText::new(i18n::t("刷新")).size(12.0).color(palette.text_muted))
-                        .fill(Color32::TRANSPARENT)
-                ).clicked();
-            }
             intent
-        })).inner
+        })).inner;
+    // All secondary tools remain independently navigable without a popup or
+    // changing their refresh/selection state. Show this strip only on related pages.
+    let related = related_pages(active);
+    if !related.is_empty() {
+        egui::Panel::top("navbar_related")
+            .exact_size(32.0)
+            .frame(Frame::new().fill(palette.card).stroke(Stroke::new(1.0, palette.border))
+                .inner_margin(Margin::symmetric(10, 2)))
+            .show_inside(ui, |ui| g::scope(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for &page in related {
+                        if nav_tab(ui, nav_label(page), active == page) { intent.page = Some(page); }
+                    }
+                });
+            }));
+    }
+    intent
 }
 
 fn show_footer(ui: &mut egui::Ui, endpoint: &str, version: Option<&str>, poll_secs: u64, toast: Option<(&str, Color32)>) {
@@ -2676,6 +2734,28 @@ mod navigation_tests {
     }
 
     #[test]
+    fn grouped_navigation_keeps_seven_primary_and_every_related_destination() {
+        assert_eq!(OBSERVATION_PAGES.len() + CONTROL_PAGES.len(), 7);
+        for page in [Page::Reliability, Page::Logs, Page::Radar, Page::Metadata, Page::Playground, Page::Strategy] {
+            assert!(related_pages(page).contains(&page));
+            assert!(OBSERVATION_PAGES.contains(&nav_primary(page)) || CONTROL_PAGES.contains(&nav_primary(page)));
+        }
+        assert!(related_pages(Page::Dashboard).is_empty());
+        assert!(related_pages(Page::LiveFlow).is_empty());
+    }
+
+    #[test]
+    fn nav_alerts_never_treat_stale_or_unknown_as_a_current_healthy_value() {
+        let snap = Snapshot { ok: true, providers: ["healthy", "degraded", "exhausted", "unhealthy", "disabled", "unknown"]
+            .iter().map(|s| gateway::ProviderView { computed_status: (*s).to_owned(), ..Default::default() }).collect(),
+            ..Default::default() };
+        assert_eq!(provider_alerts(Some(&snap), true), Some(3));
+        assert_eq!(provider_alerts(Some(&snap), false), None);
+        assert_eq!(provider_alerts(None, true), None);
+        assert_eq!(provider_alerts(Some(&Snapshot::default()), true), None);
+    }
+
+    #[test]
     fn status_requires_authenticated_fresh_snapshot() {
         use theme::graphite as g;
         let mut notice = ConnectionNotice::default();
@@ -2713,19 +2793,19 @@ mod navigation_tests {
             age: Some(Duration::from_secs(3)),
             inspectable: false,
         };
-        for width in [500.0, 860.0, 1280.0, 1600.0] {
+        for width in [500.0, 900.0, 1280.0, 1600.0] {
             let frame = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 560.0))),
                 ..Default::default()
-            }, |ui| { show_navigation(ui, Page::Dashboard, &status); });
+            }, |ui| { show_navigation(ui, Page::Dashboard, &status, Some(2)); });
             let count = |s| frame.shapes.iter().map(|x| fully_visible_text(&x.shape, x.clip_rect, s)).sum::<usize>();
             // Both wide tabs and compact picker show the current page exactly once.
-            assert_eq!(count(nav_label(Page::Dashboard)), 1, "at {width} points");
+            assert_eq!(count(primary_label(Page::Dashboard)), 1, "at {width} points");
             let label = if width >= 860.0 { "Gateway connected · 3s" } else { "Gateway connected" };
             assert_eq!(count(label), 1, "at {width} points");
-            if width >= 1280.0 {
+            if width >= 900.0 {
                 for &page in OBSERVATION_PAGES.iter().skip(1).chain(CONTROL_PAGES) {
-                    assert_eq!(count(nav_label(page)), 1, "at {width} points");
+                    assert_eq!(count(primary_label(page)), 1, "at {width} points");
                 }
             }
         }
@@ -2985,13 +3065,6 @@ mod connection_notice_tests {
     }
 }
 
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-fn main() -> Result<(), eframe::Error> {
-    // The feature artifact is diagnostic-only; even missing/invalid args never enter normal App.
-    fixture_capture::run()
-}
-
-#[cfg(not(all(windows, feature = "fixture-frame-export")))]
 fn main() -> Result<(), eframe::Error> {
     // 诊断开关：打印控制台实际会读写的那份配置目录，然后退出。
     // 用来核对「写的是哪份 config.yaml」—— 部署目录和仓库目录不是一回事，

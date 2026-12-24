@@ -279,6 +279,15 @@ impl SnapshotReceipt {
     }
 }
 
+/// Counts from the fresh sampled request list, not throughput or delivery receipts.
+#[derive(Clone, Copy)]
+pub(crate) struct LivePreview {
+    pub active_attempts: usize,
+    pub upstream_recent: usize,
+    pub downstream_recent: usize,
+    pub age_ms: u64,
+}
+
 #[derive(Default)]
 pub struct LiveUi {
     snapshot: Option<Snapshot>,
@@ -366,6 +375,29 @@ impl LiveUi {
         }
         if !self.paused { ctx.request_repaint_after(Duration::from_millis(500)); }
     }
+    /// Dashboard shares this sampler; never launch a second worker for the same base.
+    /// A paused, stale or failed sample is not evidence of current traffic.
+    pub(crate) fn dashboard_preview(&mut self, ctx: &egui::Context, base: &str) -> Option<LivePreview> {
+        self.sync_base(base);
+        self.poll(ctx, base);
+        self.fresh_dashboard_preview()
+    }
+
+    fn fresh_dashboard_preview(&self) -> Option<LivePreview> {
+        let age_ms = u64::try_from(self.received?.elapsed().as_millis()).ok()?;
+        if self.paused || self.awaiting_resumed_snapshot || self.error.is_some() || age_ms >= RECENT_MS {
+            return None;
+        }
+        let s = self.snapshot.as_ref()?;
+        if !s.available { return None; }
+        Some(LivePreview {
+            active_attempts: s.requests.iter().filter(|r| r.active_attempt().is_some()).count(),
+            upstream_recent: s.requests.iter().filter(|r| r.upstream_returning(age_ms)).count(),
+            downstream_recent: s.requests.iter().filter(|r| r.returning(age_ms)).count(),
+            age_ms,
+        })
+    }
+
     pub fn show(&mut self, ui: &mut Ui, base: &str) {
         self.sync_base(base);
         ui.add_space(8.0);
@@ -932,6 +964,29 @@ mod tests {
         });
         row.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         serde_json::from_value(row).unwrap()
+    }
+
+    #[test]
+    fn dashboard_preview_requires_fresh_observed_events() {
+        let active = request_with(serde_json::json!({
+            "status":"responding", "last_response_ms":0, "last_upstream_ms":0,
+            "attempts":[{"provider":"local","model":"m","status":"upstream_ready","index":1}]
+        }));
+        let historical = request_with(serde_json::json!({"status":"finished","last_response_ms":0,"last_upstream_ms":0}));
+        let mut ui = LiveUi {
+            snapshot: Some(Snapshot { available:true, counters:None, dropped:0, requests:vec![active,historical] }),
+            received:Some(Instant::now()), ..Default::default()
+        };
+        let got=ui.fresh_dashboard_preview().unwrap();
+        assert_eq!((got.active_attempts,got.upstream_recent,got.downstream_recent),(1,1,1));
+        ui.paused=true;
+        assert!(ui.fresh_dashboard_preview().is_none());
+        ui.paused=false;
+        ui.received=Some(Instant::now()-Duration::from_secs(6));
+        assert!(ui.fresh_dashboard_preview().is_none());
+        ui.received=Some(Instant::now());
+        ui.error=Some("unavailable".into());
+        assert!(ui.fresh_dashboard_preview().is_none());
     }
 
     #[test]
@@ -1504,34 +1559,4 @@ mod tests {
             assert!(!row.upstream_returning(0));
         }
     }
-}
-
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-pub(crate) fn fixture_live_frozen(ui: &mut Ui) {
-    // Paused and isolated: no polling, exact-trace fetch or live freshness claim.
-    // The fixture's raw-input guard prevents the pause control being toggled.
-    let snapshot: Snapshot=serde_json::from_value(serde_json::json!({
-        "available":true,"dropped":0,
-        "requests":[
-            {"id":"synthetic-flow-wait","elapsed_ms":880,"last_response_ms":null,
-             "chunks":0,"bytes":0,"status":"waiting","attempts":[
-                {"provider":"fixture-primary","model":"fixture/text-model","status":"waiting","index":1}]},
-            {"id":"synthetic-flow-return","elapsed_ms":1800,"first_data_ms":400,
-             "first_useful_output_ms":410,"max_useful_output_gap_ms":200,"useful_output_events":4,
-             "last_response_ms":100,"last_upstream_ms":80,"upstream_bytes":18000,
-             "chunks":4,"bytes":12000,"status":"responding","attempts":[
-                {"provider":"fixture-backup","model":"fixture/reasoning-model","status":"upstream_ready","index":1}]},
-            {"id":"synthetic-flow-limited","elapsed_ms":520,"last_response_ms":null,
-             "chunks":0,"bytes":0,"status":"failed","attempts":[
-                {"provider":"fixture-limited","model":"fixture/text-model","status":"failed","index":1,
-                 "upstream_response_status":429}]},
-            {"id":"synthetic-flow-dispatch","elapsed_ms":900,"last_response_ms":null,
-             "chunks":0,"bytes":0,"status":"failed","attempts":[
-                {"provider":"fixture-offline","model":"fixture/text-model","status":"failed","index":1}]}
-        ]
-    })).expect("fixed synthetic LiveFlow DTO");
-    let mut state=LiveUi {snapshot:Some(snapshot),paused:true,
-        base:"fixture-only".into(),motion:false,selected:Some("synthetic-flow-limited".into()),
-        ..Default::default()};
-    state.show(ui,"fixture-only");
 }

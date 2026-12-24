@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 5
+          fetch-depth: 7
       - name: Bind the exact synthetic whole-site fixture to the clean Test17 product tree
         shell: pwsh
         env:
@@ -29,11 +29,14 @@ jobs:
               $env:EXPECTED_BASE_SHA -cne '0e2d681c3e6776332e45ff17ffed5d4c646c2383') {
             throw 'Unexpected internal fixture repository or exact PR identity'
           }
+          $priorFixture = 'ca0d2142c661497b82a1130f7bd9a12ce0ac1209'
           $wrapper = '89c1dfb652c5284f329a13d3c734c1a521dfeda9'
           $production = 'ad518b62bd5843f8700dd376c140704818760afd'
           $cleanTree = '3718c6b900f2460320704e08b806c14736b6de4b'
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
-          if ($parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $wrapper -or
+          if ($parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $priorFixture -or
+              (git rev-parse "$priorFixture^{tree}").Trim() -cne 'f5059e5d95e8e8e4da9094cf8807130a6f5da175' -or
+              (git rev-parse "$priorFixture^1").Trim() -cne $wrapper -or
               (git rev-parse "$wrapper^{tree}").Trim() -cne $cleanTree) {
             throw 'Unexpected exact Test17 clean wrapper parent'
           }
@@ -49,6 +52,8 @@ jobs:
               $productionParents[1] -cne '855d7fdb6e5ef286f2b225f13f183afe7e69757f') {
             throw 'Unexpected clean production main ancestry'
           }
+          $correctionPaths = @(git diff --name-only --no-renames $priorFixture $head)
+          if ($correctionPaths.Count -ne 2 -or (Compare-Object $correctionPaths @('.github/workflows/ci.yml','src/fixture_capture.rs') -CaseSensitive)) { throw 'Unexpected theme fixture correction paths' }
           $expectedBlobs = @{
             'Cargo.toml' = '7a86e843dbaa209def06e553629e73c5f6f65b2a'
             'Cargo.lock' = 'f6602cd283eeec75eabd25089871de5e3a233024'
@@ -56,7 +61,7 @@ jobs:
             'src/ui/context_inspector.rs' = '0e2f4b405f2efda6deee5b922e821f47f0a4857e'
             'src/ui/live_flow_page.rs' = '5b9d4ac0232650f4c319d25f76f73e84e7437505'
             'src/ui/settings_page.rs' = '865530a80d6037e06c8576732b432903c4b0597d'
-            'src/fixture_capture.rs' = '4f02a3f1c29bea2772b1036120534c5f74094e09'
+            'src/fixture_capture.rs' = 'ea29d91b724e5bc0870d2ebfda531c4d2384d8d9'
           }
           $changed = @(git diff --name-only --no-renames $wrapper $head)
           $expectedPaths = @('.github/workflows/ci.yml') + @($expectedBlobs.Keys)

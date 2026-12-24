@@ -470,6 +470,9 @@ fn key_fixture_isolated(dir: &Path) -> bool {
 }
 
 impl eframe::App for FixtureApp {
+    fn clear_color(&self, _visuals:&egui::Visuals)->[f32;4] {
+        [0.988,0.988,0.988,1.0] // match production App::clear_color
+    }
     fn raw_input_hook(&mut self, _ctx:&Context, raw:&mut egui::RawInput) {
         suppress_fixture_input(raw);
     }
@@ -586,10 +589,18 @@ impl eframe::App for FixtureApp {
         ui.label("SYNTHETIC VISUAL FIXTURE — actual component frame, no user data");
         ui.add_space(6.0);
         let mut content_width=f32::NAN;
-        crate::theme::graphite::scope(ui, |ui| {
+        // Mirror the production route's theme boundary, not a blanket dark scope.
+        // Dashboard, keys and models own their theme scope; metadata and settings
+        // retain their legacy light presentation even when graphite is selected.
+        let mut render=|ui:&mut Ui| {
             content_width=ui.available_width();
             self.selection.case.show(ui);
-        });
+        };
+        match self.selection.case {
+            Case::AnalyticsDaily | Case::Context | Case::LiveFrozen | Case::Trace =>
+                crate::theme::graphite::page(ui,render),
+            _ => render(ui),
+        }
         o=Observation::current(&ctx,frame,content_width);
         self.observe(o);
         self.last_layout=Some(o.geometry);

@@ -778,43 +778,49 @@ fn provider_form_label(ui:&mut egui::Ui,text:&str) {
     let p=crate::theme::graphite::palette_for_ui(ui);
     ui.label(RichText::new(text).small().color(p.text_muted));
 }
-fn provider_text_field(ui:&mut egui::Ui,label:&str,value:&mut String,hint:&str,password:bool) {
+fn provider_text_field(ui:&mut egui::Ui,label:&str,value:&mut String,hint:&str,password:bool,height:f32) {
     provider_form_label(ui,label);
-    ui.add_sized([ui.available_width().max(1.0),29.0],
+    ui.add_sized([ui.available_width().max(1.0),height],
         egui::TextEdit::singleline(value).hint_text(hint).password(password)
             .font(egui::TextStyle::Monospace));
 }
 
 fn provider_modal(ctx:&egui::Context,local_path:&str,add:&mut AddProvider,
     do_add:&mut bool,cancel:&mut bool)->egui::containers::modal::ModalResponse<()> {
-    let (width,body_height)=provider_modal_limits(ctx.viewport_rect());
+    let viewport=ctx.viewport_rect();
+    let (width,body_height)=provider_modal_limits(viewport);
+    let compact=viewport.height()<700.0;
+    let field_height=if compact {25.0} else {29.0};
+    let gap=if compact {3.0} else {8.0};
     let p=crate::theme::graphite::palette(ctx);
     Modal::new(Id::new("dlg_add_channel"))
         .frame(Frame::new().fill(p.card).stroke(Stroke::new(1.0,p.border))
-            .corner_radius(CornerRadius::same(12)).inner_margin(Margin::same(18)))
+            .corner_radius(CornerRadius::same(12)).inner_margin(Margin::same(if compact {12} else {18})))
         .show(ctx,|ui|crate::theme::graphite::scope(ui,|ui| {
             ui.set_width(width);
+            if compact { ui.spacing_mut().item_spacing.y=3.0; }
             let p=crate::theme::graphite::palette_for_ui(ui);
-            ui.label(RichText::new(i18n::t("添加渠道")).size(20.0).strong().color(p.text));
+            ui.label(RichText::new(i18n::t("添加渠道")).size(if compact {18.0} else {20.0}).strong().color(p.text));
             ui.add(egui::Label::new(RichText::new(local_path).monospace().small().color(p.text_muted))
                 .truncate()).on_hover_text(local_path);
             ui.add(egui::Label::new(RichText::new(
                 i18n::t("在 config.yaml 的 providers 段新建一个自定义渠道，可同时把第一把 key 写进 keys.yaml。"))
                 .small().color(p.text_muted)).wrap());
             ui.separator();
-            ui.scope(|ui| {
+            let scroll_needed=ui.scope(|ui| {
                 let mut scroll=egui::style::ScrollStyle::solid();
-                scroll.dormant_handle_opacity=0.75;
-                scroll.dormant_background_opacity=0.25;
+                scroll.bar_width=10.0;
+                scroll.dormant_handle_opacity=1.0;
+                scroll.dormant_background_opacity=0.45;
                 ui.style_mut().spacing.scroll=scroll;
-                ScrollArea::vertical().id_salt("dlg_add_channel_form")
+                let body=ScrollArea::vertical().id_salt("dlg_add_channel_form")
                     .max_height(body_height).min_scrolled_height(0.0).auto_shrink([false,true])
                     .scroll_bar_visibility(egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                     .show(ui,|ui| {
                         ui.set_width(ui.available_width());
                         let name=|ui:&mut egui::Ui,value:&mut String|
                             provider_text_field(ui,i18n::t("渠道名"),value,
-                                i18n::t("例如 my_provider（字母 / 数字 / 下划线 / 连字符）"),false);
+                                i18n::t("例如 my_provider（字母 / 数字 / 下划线 / 连字符）"),false,field_height);
                         let kind=|ui:&mut egui::Ui,value:&mut usize| {
                             provider_form_label(ui,i18n::t("类型"));
                             egui::ComboBox::from_id_salt("dlg_add_channel_kind")
@@ -832,16 +838,16 @@ fn provider_modal(ctx:&egui::Context,local_path:&str,add:&mut AddProvider,
                                 kind(&mut cols[1],&mut add.kind);
                             });
                         } else {
-                            name(ui,&mut add.name); ui.add_space(6.0); kind(ui,&mut add.kind);
+                            name(ui,&mut add.name); ui.add_space(gap); kind(ui,&mut add.kind);
                         }
-                        ui.add_space(8.0);
+                        ui.add_space(gap);
                         // Endpoint is the most error-prone long value: never
                         // put it in a narrow label/value grid.
-                        provider_text_field(ui,"Base URL",&mut add.base_url,"https://api.example.com/v1",false);
-                        ui.add_space(8.0);
+                        provider_text_field(ui,"Base URL",&mut add.base_url,"https://api.example.com/v1",false,field_height);
+                        ui.add_space(gap);
                         let health=|ui:&mut egui::Ui,value:&mut String|
                             provider_text_field(ui,i18n::t("健康检查模型"),value,
-                                i18n::t("可留空，留空则用渠道第一把模型探测"),false);
+                                i18n::t("可留空，留空则用渠道第一把模型探测"),false,field_height);
                         let timeout=|ui:&mut egui::Ui,value:&mut u32| {
                             provider_form_label(ui,i18n::t("超时（秒）"));
                             ui.add(egui::DragValue::new(value).range(5..=600));
@@ -852,21 +858,32 @@ fn provider_modal(ctx:&egui::Context,local_path:&str,add:&mut AddProvider,
                                 timeout(&mut cols[1],&mut add.timeout_secs);
                             });
                         } else {
-                            health(ui,&mut add.health_model); ui.add_space(6.0); timeout(ui,&mut add.timeout_secs);
+                            health(ui,&mut add.health_model); ui.add_space(gap); timeout(ui,&mut add.timeout_secs);
                         }
-                        ui.add_space(8.0);
-                        provider_form_label(ui,i18n::t("认证方式"));
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.selectable_label(add.auth==0,"Authorization: Bearer").clicked(){add.auth=0;}
-                            if ui.selectable_label(add.auth==1,"x-api-key").clicked(){add.auth=1;}
-                        });
-                        ui.add_space(8.0);
-                        provider_form_label(ui,i18n::t("密钥分级"));
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.selectable_label(!add.paid,i18n::t("免费")).clicked(){add.paid=false;}
-                            if ui.selectable_label(add.paid,i18n::t("付费")).clicked(){add.paid=true;}
-                        });
-                        ui.add_space(8.0);
+                        ui.add_space(gap);
+                        let auth=|ui:&mut egui::Ui,value:&mut usize| {
+                            provider_form_label(ui,i18n::t("认证方式"));
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.selectable_label(*value==0,"Authorization: Bearer").clicked(){*value=0;}
+                                if ui.selectable_label(*value==1,"x-api-key").clicked(){*value=1;}
+                            });
+                        };
+                        let tier=|ui:&mut egui::Ui,paid:&mut bool| {
+                            provider_form_label(ui,i18n::t("密钥分级"));
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.selectable_label(!*paid,i18n::t("免费")).clicked(){*paid=false;}
+                                if ui.selectable_label(*paid,i18n::t("付费")).clicked(){*paid=true;}
+                            });
+                        };
+                        if compact && ui.available_width()>=520.0 {
+                            ui.columns(2,|cols| {
+                                auth(&mut cols[0],&mut add.auth);
+                                tier(&mut cols[1],&mut add.paid);
+                            });
+                        } else {
+                            auth(ui,&mut add.auth); ui.add_space(gap); tier(ui,&mut add.paid);
+                        }
+                        ui.add_space(gap);
                         ui.horizontal_wrapped(|ui| {
                             provider_form_label(ui,i18n::t("启用"));
                             let mut on=add.enabled;
@@ -874,11 +891,16 @@ fn provider_modal(ctx:&egui::Context,local_path:&str,add:&mut AddProvider,
                             ui.label(RichText::new(if on{i18n::t("启用")}else{i18n::t("停用")})
                                 .small().color(if on{p.green}else{p.text_muted}));
                         });
-                        ui.add_space(8.0);
+                        ui.add_space(gap);
                         provider_text_field(ui,i18n::t("第一把 API Key"),&mut add.key,
-                            i18n::t("可留空，之后在密钥页添加"),true);
+                            i18n::t("可留空，之后在密钥页添加"),true,field_height);
                     });
-            });
+                body.content_size.y > body.inner_rect.height()+1.0
+            }).inner;
+            if scroll_needed {
+                ui.label(RichText::new(ctl_text("↓ 滚动查看完整表单 / API Key", "↓ Scroll for all fields / API Key"))
+                    .small().color(p.text_muted));
+            }
             // Errors and real actions stay visible even when the form must scroll.
             if let Some(err)=&add.error {
                 ui.add(egui::Label::new(RichText::new(err).small().color(p.red)).truncate()).on_hover_text(err);
@@ -1163,7 +1185,7 @@ mod provider_modal_layout_tests {
     #[test]
     fn provider_modal_full_width_url_and_fixed_actions_survive_narrow_scroll() {
         for dark in [false,true] {
-            for (width,height) in [(1200.0,900.0),(520.0,560.0)] {
+            for (width,height) in [(1200.0,900.0),(900.0,560.0),(520.0,560.0)] {
                 let ctx=egui::Context::default();
                 crate::theme::apply_light(&ctx);
                 crate::theme::set_graphite(&ctx,dark);
@@ -1191,6 +1213,7 @@ mod provider_modal_layout_tests {
                 assert!(url.left()>=0.0&&url.right()<=width&&footer.bottom()<=height,
                     "provider controls outside viewport");
                 if width<600.0 {
+                    layout::text(&first.shapes,ctl_text("↓ 滚动查看完整表单 / API Key", "↓ Scroll for all fields / API Key"));
                     let wheel=|phase,delta|egui::Event::MouseWheel {unit:egui::MouseWheelUnit::Point,
                         delta,phase,modifiers:egui::Modifiers::NONE};
                     render(vec![egui::Event::PointerMoved(url.center()),
@@ -1201,6 +1224,10 @@ mod provider_modal_layout_tests {
                     let current=layout::text(&after.shapes,i18n::t("添加"));
                     assert!((footer.top()-current.top()).abs()<=2.0,"form scroll moved the action footer");
                     layout::text(&after.shapes,"fixture-validation-failure");
+                } else {
+                    // Compact 900×560 and ordinary desktop both fit the full
+                    // form, including the optional secret input label.
+                    layout::text(&first.shapes,i18n::t("第一把 API Key"));
                 }
                 let pos=footer.center();
                 let pointer=|pressed|egui::Event::PointerButton {pos,pressed,
@@ -1218,14 +1245,4 @@ mod provider_modal_layout_tests {
             }
         }
     }
-}
-
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-pub(crate) fn fixture_provider_dialog(ctx: &egui::Context) {
-    let mut state=AddProvider::new();
-    state.name="fixture-new-provider".into();
-    state.base_url="https://fixture.invalid/v1".into();
-    state.enabled=false;
-    let (mut do_add, mut cancel)=(false,false);
-    let _=provider_modal(ctx,"fixture-only/config.yaml",&mut state,&mut do_add,&mut cancel);
 }

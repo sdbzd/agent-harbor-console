@@ -242,8 +242,6 @@ fn dashboard_blocks(
             health_snapshot(ui, snap);
             ui.add_space(6.0);
         }
-        live_overview(ui, live);
-        ui.add_space(6.0);
         if let Some(r) = rtk {
             let summary = format!("RTK · {} · {} {} / {}",
                 if r.enabled { hourly_tr("启用", "Enabled") } else { hourly_tr("停用", "Disabled") },
@@ -255,54 +253,58 @@ fn dashboard_blocks(
         }
         resource_foldout(ui, resource_scope, snap, rtk, snap.ok);
     };
+    // Independent vertical stacks eliminate the former row's tallest-card
+    // whitespace without moving state or replacing any actual data renderer.
+    // Keep LiveFlow preview above channel detail on both desktop and short
+    // windows; it is a real observation and must be available at a glance.
     if width >= 1160.0 {
         let lane = (width - gap * 2.0) / 3.0;
         ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(Vec2::new(lane, 300.0), Layout::top_down(Align::Min), |ui| {
+            ui.allocate_ui_with_layout(Vec2::new(lane, 500.0), Layout::top_down(Align::Min), |ui| {
                 usage_overview(ui, range, usage, history, usage_loaded_at);
-            });
-            ui.allocate_ui_with_layout(Vec2::new(lane, 300.0), Layout::top_down(Align::Min), |ui| {
-                model_distribution(ui, usage);
-            });
-            ui.allocate_ui_with_layout(Vec2::new(lane, 300.0), Layout::top_down(Align::Min), |ui| {
-                channel_overview(ui, snap);
-                channel_usage_top(ui, usage);
-            });
-        });
-        ui.add_space(8.0);
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(Vec2::new(lane * 2.0 + gap, 350.0), Layout::top_down(Align::Min), |ui| {
+                ui.add_space(8.0);
                 heat_changed = dashboard_activity(ui, history, heat);
             });
-            ui.allocate_ui_with_layout(Vec2::new(lane, 350.0), Layout::top_down(Align::Min), status);
+            ui.allocate_ui_with_layout(Vec2::new(lane, 500.0), Layout::top_down(Align::Min), |ui| {
+                model_distribution(ui, usage);
+                channel_usage_top(ui, usage);
+            });
+            ui.allocate_ui_with_layout(Vec2::new(lane, 500.0), Layout::top_down(Align::Min), |ui| {
+                live_overview(ui, live);
+                ui.add_space(8.0);
+                channel_overview(ui, snap);
+                ui.add_space(8.0);
+                status(ui);
+            });
         });
     } else if width >= 760.0 {
         let lane = (width-gap)/2.0;
         ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(Vec2::new(lane, 300.0), Layout::top_down(Align::Min), |ui| {
+            ui.allocate_ui_with_layout(Vec2::new(lane, 500.0), Layout::top_down(Align::Min), |ui| {
                 usage_overview(ui, range, usage, history, usage_loaded_at);
-            });
-            ui.allocate_ui_with_layout(Vec2::new(lane, 300.0), Layout::top_down(Align::Min), |ui| {
-                channel_overview(ui, snap);
-                channel_usage_top(ui, usage);
-            });
-        });
-        ui.add_space(8.0);
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(Vec2::new(lane, 320.0), Layout::top_down(Align::Min), |ui| {
+                ui.add_space(8.0);
                 model_distribution(ui, usage);
+                channel_usage_top(ui, usage);
+                ui.add_space(8.0);
+                heat_changed = dashboard_activity(ui, history, heat);
             });
-            ui.allocate_ui_with_layout(Vec2::new(lane, 320.0), Layout::top_down(Align::Min), status);
+            ui.allocate_ui_with_layout(Vec2::new(lane, 500.0), Layout::top_down(Align::Min), |ui| {
+                live_overview(ui, live);
+                ui.add_space(8.0);
+                channel_overview(ui, snap);
+                ui.add_space(8.0);
+                status(ui);
+            });
         });
-        ui.add_space(8.0);
-        heat_changed = dashboard_activity(ui, history, heat);
     } else {
-        usage_overview(ui, range, usage, history, usage_loaded_at);
+        live_overview(ui, live);
         ui.add_space(8.0);
         channel_overview(ui, snap);
-        channel_usage_top(ui, usage);
+        ui.add_space(8.0);
+        usage_overview(ui, range, usage, history, usage_loaded_at);
         ui.add_space(8.0);
         model_distribution(ui, usage);
+        channel_usage_top(ui, usage);
         ui.add_space(8.0);
         status(ui);
         ui.add_space(8.0);
@@ -347,19 +349,32 @@ fn live_overview(ui: &mut Ui, live: Option<crate::ui::live_flow_page::LivePrevie
                 label, egui::FontId::proportional(10.0), fg);
             p.circle_filled(Pos2::new(x, y), 3.0, muted_color);
         }
-        let arrow = |from: f32, to: f32, row: f32, count: usize, color: Color32, label: &str| {
+        let arrow = |from: f32, to: f32, row: f32, count: usize, color: Color32, label: &str, dashed: bool| {
             let start = Pos2::new(from, row);
             let end = Pos2::new(to, row);
             let stroke = Stroke::new(if count > 0 { 1.5 } else { 0.7 },
                 if count > 0 { ink(ui, color) } else { muted_color });
-            p.arrow(start, end - start, stroke);
+            let direction = (to-from).signum();
+            if dashed {
+                let len = (to-from).abs();
+                let mut offset = 0.0_f32;
+                while offset < len {
+                    p.line_segment([Pos2::new(from+offset*direction,row),
+                        Pos2::new(from+(offset+5.0).min(len)*direction,row)],stroke);
+                    offset += 8.0;
+                }
+            } else { p.line_segment([start,end],stroke); }
+            // Fixed-pixel arrowheads; egui Painter::arrow scales its head
+            // with segment length and made the overview's lines dominate.
+            p.line_segment([end,Pos2::new(to-7.0*direction,row-3.5)],stroke);
+            p.line_segment([end,Pos2::new(to-7.0*direction,row+3.5)],stroke);
             p.text(Pos2::new((from+to)*0.5, row+8.0), egui::Align2::CENTER_CENTER,
                 format!("{label} {count}"), egui::FontId::proportional(10.0),
                 if count > 0 { ink(ui, color) } else { muted_color });
         };
-        arrow(center+4.0, right-4.0, y, s.active_attempts, BLUE, hourly_tr("在途", "In flight"));
-        arrow(right-4.0, center+4.0, y+24.0, s.upstream_recent, GREEN, hourly_tr("上游返回", "Upstream"));
-        arrow(center-4.0, left+4.0, y+24.0, s.downstream_recent, GREEN, hourly_tr("下游入队", "Enqueue"));
+        arrow(center+4.0, right-4.0, y, s.active_attempts, BLUE, hourly_tr("在途", "In flight"), false);
+        arrow(right-4.0, center+4.0, y+24.0, s.upstream_recent, GREEN, hourly_tr("上游返回", "Upstream"), true);
+        arrow(center-4.0, left+4.0, y+24.0, s.downstream_recent, GREEN, hourly_tr("下游入队", "Enqueue"), true);
     });
 }
 
@@ -399,7 +414,7 @@ fn channel_usage_top(ui: &mut Ui, usage: Option<&UsageView>) {
                     egui::FontId::monospace(12.0), Color32::WHITE).size().x + 4.0;
                 let label_width = (ui.available_width() - number_width - ui.spacing().item_spacing.x).max(1.0);
                 ui.add_sized([label_width, ui.spacing().interact_size.y],
-                    Label::new(RichText::new(provider).small()).truncate()).on_hover_text(provider);
+                    Label::new(RichText::new(provider).small()).truncate().halign(Align::Min)).on_hover_text(provider);
                 ui.label(RichText::new(&display).monospace().size(12.0)).on_hover_text(fmt_num(value));
             });
             let width = ui.available_width();
@@ -639,7 +654,7 @@ fn channel_overview(ui: &mut Ui, snap: &Snapshot) {
                 let color = ink(ui, color);
                 ui.horizontal_wrapped(|ui| {
                     status_dot(ui, color);
-                    ui.add(Label::new(RichText::new(&provider.name).strong()).truncate()).on_hover_text(&provider.name);
+                    ui.add(Label::new(RichText::new(&provider.name).strong()).truncate().halign(Align::Min)).on_hover_text(&provider.name);
                     ui.colored_label(color, status);
                 });
                 ui.add_space(2.0);
@@ -655,7 +670,7 @@ fn dense_channel_row(ui: &mut Ui, provider: &crate::gateway::ProviderView, stack
     let (status, color) = provider_status_meta(&provider.computed_status);
     let color = ink(ui, color);
     let name = |ui: &mut Ui| {
-        ui.add(Label::new(RichText::new(&provider.name).strong()).truncate()).on_hover_text(&provider.name);
+        ui.add(Label::new(RichText::new(&provider.name).strong()).truncate().halign(Align::Min)).on_hover_text(&provider.name);
     };
     let status_row = |ui: &mut Ui| {
         status_dot(ui, color);
@@ -672,7 +687,7 @@ fn dense_channel_row(ui: &mut Ui, provider: &crate::gateway::ProviderView, stack
             ui.horizontal(|ui| {
                 status_dot(ui, color);
                 let name_width = (ui.available_width() - status_width - ui.spacing().item_spacing.x).max(1.0);
-                ui.add_sized([name_width,18.0], Label::new(RichText::new(&provider.name).strong()).truncate()).on_hover_text(&provider.name);
+                ui.add_sized([name_width,18.0], Label::new(RichText::new(&provider.name).strong()).truncate().halign(Align::Min)).on_hover_text(&provider.name);
                 ui.colored_label(color, status);
             });
         }
@@ -939,11 +954,17 @@ fn activity_metrics(ui: &mut Ui, days: Option<&[DayView]>) {
         (days.iter().filter(|d| d.requests > 0).count(), cur, longest)
     });
     let display = |n: Option<usize>| n.map(|n| fmt_num(n as u64)).unwrap_or_else(|| "—".into());
-    compact_stat_grid(ui, &[
-        (i18n::t("活跃天数"), display(activity.map(|v| v.0)), i18n::t("近365天").to_string(), TEXT),
-        (i18n::t("当前连续"), display(activity.map(|v| v.1)), i18n::t("近365天").to_string(), AMBER),
-        (i18n::t("最长连续"), display(activity.map(|v| v.2)), i18n::t("近365天").to_string(), GREEN),
-    ]);
+    // The common heading already identifies the 365-day scope; three
+    // repeated KPI cards waste a full row in a monitoring column.
+    ui.horizontal_wrapped(|ui| {
+        for (label, value, tone) in [
+            (i18n::t("活跃天数"), display(activity.map(|v| v.0)), TEXT),
+            (i18n::t("当前连续"), display(activity.map(|v| v.1)), AMBER),
+            (i18n::t("最长连续"), display(activity.map(|v| v.2)), GREEN),
+        ] {
+            ui.label(RichText::new(format!("{label} {value}")).size(12.0).color(ink(ui, tone)));
+        }
+    });
 }
 
 /// 返回（当前连续天数, 最长连续天数）
@@ -1018,7 +1039,12 @@ fn activity_card(ui: &mut Ui, history: &crate::gateway::UsageHistory, heat: &mut
             return;
         }
         ui.add_space(8.0);
-        heatmap(ui, &cells);
+        let annual = *heat == HeatRange::Year;
+        if annual && cells.len() < 365 {
+            muted(ui, &format!("{} {} {}", hourly_tr("已返回", "Returned"), cells.len(),
+                hourly_tr("天记录 · 空缺未返回", "day records · gaps not returned")));
+        }
+        heatmap(ui, &cells, annual);
         ui.add_space(8.0);
         heat_legend(ui);
         if *heat == HeatRange::Day {
@@ -1146,56 +1172,59 @@ fn draw_hourly_tokens(ui: &mut Ui, rows: &[HourView]) {
     }
 }
 
-/// 格子数 > 31 时用 7 行（周一→周日）× 周列，按首日星期对齐；
-/// 否则一律 1 行——7 天做成 7×1 竖条会又窄又高，很难看。
-fn heatmap(ui: &mut Ui, cells: &[(String, u64)]) {
+// Annual view remains a compact week grid even with a partial reply.
+// Only returned dates are painted: absent dates are blank, not zero.
+fn heatmap(ui: &mut Ui, cells: &[(String, u64)], annual: bool) {
     use chrono::Datelike;
     let n = cells.len();
-    let rows = if n > 31 { 7 } else { 1 };
-    let pad = if rows == 7 {
-        cells
-            .first()
-            .and_then(|(d, _)| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
-            .map(|d| d.weekday().num_days_from_monday() as usize)
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    let cols = (n + pad).div_ceil(rows);
-    let gap = 3.0;
-    // 格子保持正方形（不压扁），纵向高度随档位变化——这是用户明确要求的。
-    // 2026-11-11 用户明确「都撑满」：不再设 max_cell 上限，格子宽度直接取
-    // 可用宽度 / 列数，让年 / 月 / 7日 / 日 四档都铺满整行。
-    // 之前按档位封顶 60/32/22 会在日档右侧留 470px 空白，用户否掉了。
-    let cell = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32)
-        .max(8.0);
+    if n == 0 { return; }
+    let rows = if annual || n > 31 { 7 } else { 1 };
+    let dates = (rows == 7).then(|| cells.iter()
+        .map(|(d, _)| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+        .collect::<Option<Vec<_>>>()).flatten();
+    let positions = dates.as_ref().and_then(|dates| {
+        let first = *dates.iter().min()?;
+        let last = *dates.iter().max()?;
+        let pad = first.weekday().num_days_from_monday() as usize;
+        // A malformed/unbounded calendar cannot allocate huge coordinates.
+        if (last - first).num_days() > 730 { return None; }
+        let mut seen = std::collections::BTreeSet::new();
+        if dates.iter().any(|date| !seen.insert(*date)) { return None; }
+        Some(dates.iter().map(|date| (*date-first).num_days() as usize + pad).collect::<Vec<_>>())
+    });
+    // Preserve all records if the source dates themselves are malformed;
+    // make the fallback explicit rather than silently aligning them to days.
+    let positions = positions.unwrap_or_else(|| {
+        if rows == 7 { muted(ui, hourly_tr("日期排列未确认 · 按返回顺序", "Calendar placement unavailable · returned order")); }
+        (0..n).collect()
+    });
+    let span = positions.iter().copied().max().unwrap_or(0) + 1;
+    let occupied_cols = span.div_ceil(rows);
+    let cols = if annual { occupied_cols.max(53) } else { occupied_cols };
+    let start_col = cols - occupied_cols;
+    let gap = if rows == 7 { 2.0 } else { 3.0 };
+    let fit = (ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32;
+    // Year cells remain square and small enough to fit one desktop column.
+    // At extremely narrow widths keep a usable cell and a horizontal scroll.
+    let cell = if rows == 7 { fit.clamp(5.0, 16.0) } else { fit.max(8.0) };
     let w = cell * cols as f32 + gap * (cols as f32 - 1.0);
     let h = cell * rows as f32 + gap * (rows as f32 - 1.0);
     let max = cells.iter().map(|(_, v)| *v).max().unwrap_or(1).max(1);
     let paint = |ui: &mut Ui| {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
         let p = ui.painter();
-    for i in 0..(cols * rows) {
-        let col = i / rows;
-        let row = i % rows;
-        let di = i as isize - pad as isize;
-        if di < 0 || di >= n as isize {
-            continue;
+        for (i, ((label, v), pos)) in cells.iter().zip(&positions).enumerate() {
+            let col = start_col + pos / rows;
+            let row = pos % rows;
+            let cr = Rect::from_min_size(
+                Pos2::new(rect.left() + col as f32 * (cell + gap),
+                    rect.top() + row as f32 * (cell + gap)),
+                Vec2::splat(cell));
+            p.rect_filled(cr, 2.0, level_color(*v, max, graphite(ui)));
+            ui.interact(cr, ui.id().with(("heat", i)), Sense::hover())
+                .on_hover_text(i18n::tf("{} · {} 次请求", &[&label, &v]));
         }
-        let (label, v) = &cells[di as usize];
-        let cr = Rect::from_min_size(
-            Pos2::new(
-                rect.left() + col as f32 * (cell + gap),
-                rect.top() + row as f32 * (cell + gap),
-            ),
-            Vec2::splat(cell),
-        );
-        p.rect_filled(cr, 2.0, level_color(*v, max, graphite(ui)));
-        ui.interact(cr, ui.id().with(("heat", i)), Sense::hover())
-            .on_hover_text(i18n::tf("{} · {} 次请求", &[&label, &v]));
-    }
     };
-    // Preserve every square and its date rather than overflow a narrow card.
     if w > ui.available_width() + 1.0 {
         egui::ScrollArea::horizontal().id_salt("dashboard_heatmap")
             .auto_shrink([false, true]).show(ui, paint);
@@ -1378,16 +1407,16 @@ fn dist_row(ui: &mut Ui, model: &str, provider: &str, value: u64, max: f64, labe
     ui.horizontal(|ui| {
         ui.add_sized(
             [name_w, 18.0],
-            Label::new(RichText::new(model).small().color(ink(ui, TEXT))).truncate(),
+            Label::new(RichText::new(model).small().color(ink(ui, TEXT))).truncate().halign(Align::Min),
         ).on_hover_text(model);
         ui.add_sized(
             [prov_w, 18.0],
-            Label::new(RichText::new(provider).small().color(ink(ui, TEXT_MUTED))).truncate(),
+            Label::new(RichText::new(provider).small().color(ink(ui, TEXT_MUTED))).truncate().halign(Align::Min),
         ).on_hover_text(provider);
         metric_strip(ui, bar_w, ratio, BLUE);
         ui.add_sized(
             [val_w, 18.0],
-            Label::new(RichText::new(label).small().color(ink(ui, TEXT_MUTED))),
+            Label::new(RichText::new(label).small().color(ink(ui, TEXT_MUTED))).halign(Align::Max),
         ).on_hover_text(fmt_num(value));
     });
 }
@@ -1711,15 +1740,21 @@ mod hourly_token_tests {
                     let overview=layout::card(cards,i18n::t("今日 Token 构成"),dark);
                     let models=layout::card(cards,i18n::t("模型分布"),dark);
                     let channel=layout::card(cards,i18n::t("渠道健康"),dark);
+                    let live=layout::card(cards,hourly_tr("实时流摘要", "Live flow"),dark);
                     if paired {
                         layout::no_overlap(overview,models,true);
-                        layout::no_overlap(models,channel,true);
+                        layout::no_overlap(models,live,true);
+                        let activity=layout::text(cards,i18n::t("近365天活跃统计"));
+                        assert!(activity.top()-overview.bottom()<35.0 && activity.top()>=overview.bottom()-1.0,
+                            "activity left a row-height blank: {activity:?} vs {overview:?}");
                         assert!(models.width()>400.0 && models.width()<600.0,"desktop model column: {models:?}");
                     } else {
-                        layout::no_overlap(overview,channel,true);
+                        layout::no_overlap(overview,live,true);
                         layout::no_overlap(overview,models,false);
+                        assert!(models.top()-overview.bottom()<35.0,"model stack left a row-height blank");
                         assert!(models.width()>340.0 && models.width()<480.0,"narrow model column: {models:?}");
                     }
+                    layout::no_overlap(live,channel,false);
                     if ok {
                         let health=layout::card(cards,i18n::t("健康快照"),dark);
                         layout::no_overlap(channel,health,false);
@@ -1728,7 +1763,8 @@ mod hourly_token_tests {
                     }
                     assert!(requests_kpi.height()<95.0,"KPI not tightened: {requests_kpi:?}");
                     let channel_usage=layout::card(cards,hourly_tr("渠道用量 Top 3", "Channel usage Top 3"),dark);
-                    layout::no_overlap(channel,channel_usage,false);
+                    layout::no_overlap(models,channel_usage,false);
+                    assert!(channel_usage.top()-models.bottom()<35.0,"usage top left a row-height blank");
                     layout::text_in(cards,hourly_tr("仅返回的模型记录 · Token", "Returned model records only · Token"),Some(channel_usage));
                     for control in [i18n::t("仪表盘"),i18n::t("刷新"),i18n::t("资源与服务状态"),i18n::t("活跃度")] {
                         layout::text(cards,control);
@@ -1753,6 +1789,27 @@ mod hourly_token_tests {
                     assert_eq!(range,DashboardRange::Day);
                     assert_eq!(heat,HeatRange::Week);
                     model_widths.push(models.width());
+                    // The actual 900x560 Dashboard entry keeps the live
+                    // summary, count glyphs and channel heading above the fold.
+                    if width==900.0 && ok {
+                        let short=ctx.run_ui(egui::RawInput {
+                            screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(900.0,560.0))),
+                            ..Default::default()
+                        },|ui| {
+                            let _=show_with_live(ui,&snap,Some(&usage),&history,false,None,None,None,None,
+                                &mut range,&mut heat,None,Some(crate::ui::live_flow_page::LivePreview {
+                                    active_attempts:3,upstream_recent:2,downstream_recent:1,age_ms:700
+                                }));
+                        });
+                        let live=layout::card(&short.shapes,hourly_tr("实时流摘要", "Live flow"),dark);
+                        for text in [format!("{} 3",hourly_tr("在途", "In flight")),
+                            format!("{} 2",hourly_tr("上游返回", "Upstream")),
+                            format!("{} 1",hourly_tr("下游入队", "Enqueue"))] {
+                            layout::text_in(&short.shapes,&text,Some(live));
+                        }
+                        assert!(live.bottom()<520.0,"short-window live preview below fold");
+                        layout::text(&short.shapes,i18n::t("渠道健康"));
+                    }
                 }
                 assert!((model_widths[0]-model_widths[1]).abs()<=2.0,
                     "model refresh resized the lane: {model_widths:?}");

@@ -439,7 +439,7 @@ pub struct AddProvider {
     pub health_model: String,
     pub timeout_secs: u32,
     pub auth: usize,      // 0 = Authorization: Bearer / 1 = x-api-key
-    pub paid: bool,       // key_tier: paid / free
+    pub paid: Option<bool>, // Explicit choice: true=paid, false=free; no inference
     pub enabled: bool,
     pub key: String,
     pub error: Option<String>,
@@ -455,7 +455,7 @@ impl AddProvider {
         }
         draft.kind = provider_kinds().iter().position(|(kind, _)| *kind == adapter).unwrap_or(0);
         draft.enabled = false;
-        draft.paid = true;
+        draft.paid = None;
         draft
     }
 
@@ -467,8 +467,8 @@ impl AddProvider {
             health_model: String::new(),
             timeout_secs: 30,
             auth: 0,
-            paid: false,
-            enabled: true,
+            paid: None,
+            enabled: false,
             key: String::new(),
             error: None,
         }
@@ -1254,7 +1254,7 @@ fn workbench_provider_rail(ui:&mut egui::Ui,visible:&[(&ProviderView,Vec<&KeyVie
 #[allow(clippy::too_many_arguments)]
 fn workbench_keys(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&str,
     cmd_tx:&Sender<Cmd>,act_tx:&Sender<Result<String,String>>,picker_tx:&Sender<PickerMsg>,
-    kui:&mut KeysUi,max_height:f32) {
+    kui:&mut KeysUi,max_height:f32,compact_detail:bool) {
     let palette=theme::graphite::palette(ui.ctx());
     control_card(ui,|ui| {
         ui.horizontal_wrapped(|ui| {
@@ -1267,13 +1267,25 @@ fn workbench_keys(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&str,
         ui.label(RichText::new(ctl_text("配额范围未知","Quota scope unknown")).small().color(palette.text_muted))
             .on_hover_text(ctl_text("网关未提供共享池归属；不合计、也不推断独占额度",
                 "The gateway does not report pool membership; no aggregate or exclusive quota is inferred."));
-        ui.horizontal_wrapped(|ui|provider_actions(ui,p,base,cmd_tx,act_tx,picker_tx,kui));
+        let selected=workspace_current_key(kui,keys);
+        ui.horizontal_wrapped(|ui| {
+            provider_actions(ui,p,base,cmd_tx,act_tx,picker_tx,kui);
+            if compact_detail {
+                let button=ui.add_enabled_ui(selected.is_some(),|ui|
+                    outline_button(ui,ctl_text("所选密钥详情","Selected key details"))).inner;
+                if button.clicked() {
+                    if let Some(k)=selected {
+                        let state=key_state_meta(kui,p,k);
+                        show_key_detail(kui,p,k,&state.0);
+                    }
+                }
+            }
+        });
         ui.separator();
         if keys.is_empty() {
             ui.label(RichText::new(i18n::t("（无密钥）")).small().color(palette.text_muted));
             return;
         }
-        workspace_current_key(kui,keys);
         workbench_scroll(ui,egui::Id::new(("keys-workbench-keys",p.name.as_str())),max_height,|ui| {
             for (idx,k) in keys.iter().enumerate() {
                 let k=*k;
@@ -1288,13 +1300,18 @@ fn workbench_keys(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&str,
                             ui.horizontal_wrapped(|ui| {
                                 if ui.selectable_label(selected,RichText::new(key_mask_for_display(&k.masked))
                                     .monospace().color(palette.text)).on_hover_text(i18n::t("密钥详情")).clicked() {
-                                    if workspace_unique_key(keys,&k.key_id) {kui.workspace_key=Some(k.key_id.clone());}
-                                    else {show_key_detail(kui,p,k,&state.0);}
+                                    if workspace_unique_key(keys,&k.key_id) {
+                                        kui.workspace_key=Some(k.key_id.clone());
+                                        if compact_detail {show_key_detail(kui,p,k,&state.0);}
+                                    } else {show_key_detail(kui,p,k,&state.0);}
                                 }
                                 draw_key_state(ui,&state); key_error(ui,k); show_cooldown(ui,kui,p,k);
                             });
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(quota_counters(k)).monospace().small().color(palette.text_muted));
+                                for (label,n) in [("RPM",k.rpm_used),("TPM",k.tpm_used),("RPD",k.rpd_used),("TPD",k.tpd_used)] {
+                                    let text=format!("{label} {}",n.map(fmt_num).unwrap_or_else(||"—".into()));
+                                    ui.label(RichText::new(text).monospace().small().color(palette.text_muted));
+                                }
                                 // Exact existing admission control and menu. No inferred toggle,
                                 // pool totals, plaintext endpoint or local file mutation.
                                 draw_key_controls(ui,p,k,&state.0,base,cmd_tx,act_tx,picker_tx,kui,false);
@@ -1358,7 +1375,7 @@ fn runtime_workspace(ui:&mut egui::Ui,visible:&[(&ProviderView,Vec<&KeyView>)],b
     let middle=|ui:&mut egui::Ui,kui:&mut KeysUi| {
         let idx=workspace_provider_index(kui,visible);
         let (p,keys)=&visible[idx];
-        workbench_keys(ui,p,keys,base,cmd_tx,act_tx,picker_tx,kui,rows_h);
+        workbench_keys(ui,p,keys,base,cmd_tx,act_tx,picker_tx,kui,rows_h,width<1160.0);
     };
     let detail=|ui:&mut egui::Ui,kui:&mut KeysUi| {
         let idx=workspace_provider_index(kui,visible);
@@ -1390,12 +1407,12 @@ fn runtime_workspace(ui:&mut egui::Ui,visible:&[(&ProviderView,Vec<&KeyView>)],b
                 ui.set_width(left);workbench_provider_rail(ui,visible,kui,rows_h,false);
             });
             ui.allocate_ui_with_layout(egui::vec2(center,hint),egui::Layout::top_down(egui::Align::Min),|ui|{
-                ui.set_width(center);middle(ui,kui); ui.add_space(8.0); detail(ui,kui);
+                ui.set_width(center);middle(ui,kui);
             });
         });
     } else {
         workbench_provider_rail(ui,visible,kui,rows_h,true);
-        ui.add_space(8.0); middle(ui,kui); ui.add_space(8.0); detail(ui,kui);
+        ui.add_space(8.0); middle(ui,kui);
     }
 }
 
@@ -1648,6 +1665,10 @@ fn key_detail_button(ui: &mut egui::Ui, k: &KeyView) -> egui::Response {
 
 fn show_key_detail(kui: &mut KeysUi, p: &ProviderView, k: &KeyView, word: &str) {
     // The older per-key GET returns plaintext. No request is made here.
+    let (disabled,config,in_flight)=kui.key_display(&p.name,k);
+    let cooldown_at_open=if p.computed_status=="disabled" || p.status=="disabled" {None} else {
+        remaining_cooldown(k,disabled,config,chrono::Utc::now().timestamp().max(0) as u64)
+    };
     kui.detail = Some(KeyDetail {
         provider: p.name.clone(),
         masked: key_mask_for_display(&k.masked),
@@ -1659,7 +1680,9 @@ fn show_key_detail(kui: &mut KeysUi, p: &ProviderView, k: &KeyView, word: &str) 
         tpm_used: k.tpm_used,
         last_error: k.last_error_status,
         last_success_at: k.last_success_at,
-        in_flight: kui.key_display(&p.name, k).2,
+        in_flight,
+        cooldown_at_open,
+        next_probe_at:k.next_probe_at,
         data: None,
         loading: false,
     });
@@ -2028,7 +2051,7 @@ fn fmt_latency(ms: Option<u64>) -> String {
 }
 
 /// 冷却剩余时长格式化：<60s 显示秒，<1h 显示分秒，其余显示时分。
-fn fmt_remaining(secs: u64) -> String {
+pub(crate) fn fmt_remaining(secs: u64) -> String {
     if secs < 60 {
         format!("{secs}s")
     } else if secs < 3600 {
@@ -2075,9 +2098,11 @@ mod radar_draft_tests {
         assert_eq!(draft.name, "nvidia");
         assert_eq!(provider_kinds()[draft.kind].0, "nvidia");
         assert!(draft.base_url.is_empty() && draft.key.is_empty());
-        assert!(!draft.enabled && draft.paid);
+        assert!(!draft.enabled && draft.paid.is_none());
         let unknown = AddProvider::radar_draft("bad/name", "requires_review");
-        assert!(unknown.name.is_empty() && unknown.base_url.is_empty() && !unknown.enabled);
+        assert!(unknown.name.is_empty() && unknown.base_url.is_empty() && !unknown.enabled && unknown.paid.is_none());
+        let manual=AddProvider::new();
+        assert!(!manual.enabled && manual.paid.is_none());
     }
 }
 
@@ -2294,9 +2319,44 @@ mod runtime_workbench_tests {
                 assert_eq!(state.workspace_key.as_deref(),Some("fp-b2"));
                 layout::text(&frame.shapes,i18n::t("刷新模型"));
                 layout::text(&frame.shapes,ctl_text("上次：启用","Last: enabled"));
-                layout::text(&frame.shapes,i18n::t("密钥详情"));
-                layout::text(&frame.shapes,"1,303,000,000");
+                if width>=1160.0 {
+                    layout::text(&frame.shapes,i18n::t("密钥详情"));
+                    layout::text(&frame.shapes,"1,303,000,000");
+                } else {
+                    layout::text(&frame.shapes,ctl_text("所选密钥详情","Selected key details"));
+                }
+                layout::text(&frame.shapes,"RPM 1,303,000,000");
+                layout::text(&frame.shapes,"TPM —");
+                layout::text(&frame.shapes,"RPD 0");
+                layout::text(&frame.shapes,"TPD 0");
             }
+            // Actual compact workbench selection opens the same masked snapshot
+            // modal without scrolling to a second detail card.
+            let render_short=|state:&mut KeysUi,events|ctx.run_ui(egui::RawInput{
+                screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(900.0,560.0))),
+                events,..Default::default()
+            },|ui|show(ui,&snap,"fixture-only",false,&cmd,&act,&ex,&copy,&legacy,&picker,state));
+            render_short(&mut state,Vec::new());
+            let short=render_short(&mut state,Vec::new());
+            let detail=layout::text(&short.shapes,ctl_text("所选密钥详情","Selected key details")).center();
+            render_short(&mut state,vec![egui::Event::PointerMoved(detail),pointer(detail,true)]);
+            render_short(&mut state,vec![pointer(detail,false)]);
+            let detail=state.detail.as_ref().expect("read-only detail opened");
+            assert_eq!(detail.masked,"••••B002");
+            assert_eq!(detail.rpm_used,Some(1_303_000_000));
+            assert!(detail.tpm_used.is_none() && detail.data.is_none() && !detail.loading);
+            let render_modal=|state:&mut KeysUi|ctx.run_ui(egui::RawInput{
+                screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(900.0,560.0))),
+                ..Default::default()
+            },|_ui|crate::dialogs::show(&ctx,&snap,"fixture-only",&cmd,&act,&ex,&picker,state));
+            render_modal(&mut state);render_modal(&mut state);
+            let modal=render_modal(&mut state);
+            layout::text(&modal.shapes,i18n::t("密钥详情"));
+            layout::text(&modal.shapes,"1,303,000,000");
+            layout::text(&modal.shapes,i18n::t("下次探测"));
+            layout::text(&modal.shapes,ctl_text("打开时剩余冷却","Cooldown at opening"));
+            layout::text(&modal.shapes,i18n::t("关闭"));
+            state.detail=None;
             // An offline model-refresh button is painted but cannot send
             // anything; cached details remain navigable.
             render(&mut state,1600.0,Vec::new());
@@ -2309,9 +2369,4 @@ mod runtime_workbench_tests {
             assert!(cmd_rx.try_recv().is_err()&&act_rx.try_recv().is_err()&&picker_rx.try_recv().is_err());
         }
     }
-}
-
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-pub(crate) fn fixture_workbench_state() -> KeysUi {
-    KeysUi { workspace_provider: Some("fixture-channel-00".into()), workspace_key: Some("synthetic-id-00-00".into()), ..Default::default() }
 }

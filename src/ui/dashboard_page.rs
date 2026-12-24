@@ -224,15 +224,15 @@ pub(crate) fn show_with_live(
     page(ui, |ui| {
         let short = short_surface(ui);
         let mut jump=None;
-        let inline_period = short && ui.available_width() >= 700.0;
+        let inline_period = (short && ui.available_width() >= 700.0) || ui.available_width() >= 1160.0;
         if inline_period {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(i18n::t("仪表盘")).size(17.0).strong().color(ink(ui,TEXT)));
+                ui.label(RichText::new(i18n::t("仪表盘")).size(if short {17.0} else {20.0}).strong().color(ink(ui,TEXT)));
                 ui.add_space(4.0);
                 range_changed = range_bar(ui, range, true);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if refresh_button(ui, i18n::t("刷新")).clicked() { refresh = true; }
-                    dashboard_jump_menu(ui,usage.filter(|view|view.range==*range),&mut jump);
+                    if short { dashboard_jump_menu(ui,usage.filter(|view|view.range==*range),&mut jump); }
                     if loading { muted(ui, i18n::t("加载中…")); }
                 });
             });
@@ -1484,11 +1484,12 @@ fn model_distribution(ui: &mut Ui, usage: Option<&UsageView>) {
                 dist_row(ui, &m.model_id, &m.provider, val(m, sort), max, label, val_w);
             }
         };
-        if top.len() > 6 {
+        let short=short_surface(ui);
+        let visible_rows=if short {4} else {6};
+        if top.len() > visible_rows {
             // Keep the title and sort controls outside the scroll viewport.
             // Only dense lists have an inner scroll; sparse rows stay natural.
             // Native wheel behavior passes scrolling to the page at either edge.
-            let short=short_surface(ui);
             ui.scope_builder(egui::UiBuilder::new().id(egui::Id::new("dashboard_model_distribution_rows_scope")), |ui| {
                 if short {
                     ui.spacing_mut().interact_size.y=20.0;
@@ -1498,7 +1499,7 @@ fn model_distribution(ui: &mut Ui, usage: Option<&UsageView>) {
                 ui.style_mut().spacing.scroll = crate::theme::readable_solid_scroll();
                 egui::ScrollArea::vertical()
                     .id_salt(("dashboard_model_distribution_rows", sort.index()))
-                    .max_height(row_height * 6.0)
+                    .max_height(row_height * visible_rows as f32)
                     .min_scrolled_height(0.0)
                     .auto_shrink([false, true])
                     .scroll_bar_visibility(egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
@@ -1931,7 +1932,11 @@ mod hourly_token_tests {
                         layout::text(cards,control);
                     }
                     for period in DashboardRange::ALL {
-                        layout::text(cards,period.label());
+                        let period_rect=layout::text(cards,period.label());
+                        if width>=1600.0 {
+                            let title=layout::text(cards,i18n::t("仪表盘"));
+                            assert!((title.center().y-period_rect.center().y).abs()<18.0,"wide period escaped toolbar");
+                        }
                     }
                     layout::text_in(cards,"Token",Some(models));
                     layout::text_in(cards,i18n::t("请求数"),Some(models));
@@ -2235,7 +2240,9 @@ mod hourly_token_tests {
             for name in ["short-channel-11","short-channel-00","short-channel-01","short-channel-02"] {
                 layout::text_in(shapes,name,Some(channels));
             }
-            layout::text_in(shapes,"short-model-00",Some(model));
+            let first_model=layout::text_in(shapes,"short-model-00",Some(model));
+            layout::text_in(shapes,"short-model-03",Some(model));
+            assert!(model.bottom()<=550.0,"short model card clipped at first fold: {model:?}");
             assert!(flow.bottom()<340.0,"live summary not above first-fold budget");
             // The jump is an actual short toolbar menu interaction, not
             // merely a geometry calculation or the presence of an offscreen
@@ -2250,6 +2257,18 @@ mod hourly_token_tests {
                 render(vec![pointer(false)]);
                 render(Vec::new())
             };
+            // Scroll inside the complete four-row model viewport; the
+            // twelfth ranked item must still be reachable without moving the page.
+            let model_wheel=|phase,delta|egui::Event::MouseWheel {unit:egui::MouseWheelUnit::Point,
+                delta,phase,modifiers:egui::Modifiers::NONE};
+            render(vec![egui::Event::PointerMoved(first_model.center()),
+                model_wheel(egui::TouchPhase::Start,Vec2::ZERO),
+                model_wheel(egui::TouchPhase::Move,Vec2::new(0.0,-2000.0))]);
+            render(vec![model_wheel(egui::TouchPhase::End,Vec2::ZERO)]);
+            let scrolled=render(Vec::new());
+            let scrolled_model=layout::card(&scrolled.shapes,i18n::t("模型分布"),dark);
+            layout::text_in(&scrolled.shapes,"short-model-11",Some(scrolled_model));
+            assert!((scrolled_model.top()-model.top()).abs()<2.0,"model scroll moved page");
             let opened=click(&mut render,jump.center());
             let item=layout::text(&opened.shapes,hourly_tr("活跃度 / 热力图","Activity / heatmap"));
             click(&mut render,item.center());

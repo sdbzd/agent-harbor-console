@@ -31,6 +31,20 @@ fn channel_name(channel: Channel) -> &'static str {
     }
 }
 
+// Describe the verified download itself, not the current discovery channel.
+fn staged_identity(candidate: &Candidate) -> String {
+    let component = match candidate.component { Component::Console => "Console", Component::Core => "Harbor Core" };
+    let channel = [Channel::Stable, Channel::Preview, Channel::Test].into_iter()
+        .find(|lane| lane.accepts(&candidate.release));
+    format!("已校验下载包：{} · {} · {}", component, candidate.release.tag_name,
+        channel.map(channel_name).unwrap_or("通道未确认"))
+}
+
+fn same_download_identity(a: &Candidate, b: &Candidate) -> bool {
+    a.component == b.component && a.release.tag_name == b.release.tag_name &&
+        a.asset.name == b.asset.name && a.asset.size == b.asset.size && a.sha256 == b.sha256
+}
+
 fn empty_status(component: Component, releases: &[Release], channel: Channel) -> &'static str {
     // Called only when no newer eligible candidate was found. Ignore draft
     // tags and other channels, but distinguish them from invalid package metadata.
@@ -53,6 +67,25 @@ fn check_failure(component: Component) -> &'static str {
         Component::Core => "未能读取 Harbor Core 的 GitHub Release。请检查到 GitHub 的网络连接后重试。",
     }
 }
+// The installer names its optional local log by appending ".update.log" to
+// the exact running executable path. Metadata only: do not read log contents.
+#[cfg(windows)]
+fn copyable_install_log(is_file: bool, attributes: u32) -> bool {
+    is_file && attributes & 0x400 == 0 // FILE_ATTRIBUTE_REPARSE_POINT
+}
+
+#[cfg(windows)]
+fn install_log_path(exe: &std::path::Path) -> Option<String> {
+    use std::os::windows::fs::MetadataExt;
+    if !exe.is_absolute() { return None; }
+    let mut name = exe.file_name()?.to_os_string();
+    name.push(".update.log");
+    let log = exe.with_file_name(name);
+    let meta = std::fs::symlink_metadata(&log).ok()?;
+    if !copyable_install_log(meta.is_file(), meta.file_attributes()) { return None; }
+    Some(log.to_str()?.to_owned())
+}
+
 // This is presentation-only. It does not acquire ownership or alter automatic
 // scheduling, installation eligibility, preferences, or service operations.
 fn healthy_detached_core(svc: &crate::gwsrv::Svc) -> bool {
@@ -146,12 +179,13 @@ pub struct UpdateUi {
     staged_candidate: Option<Candidate>,
     confirm_install: bool,
     message: Option<String>,
+    install_log_notice: Option<bool>,
     auto: Option<AutoWork>,
     next_auto_check: Option<Instant>,
 }
 impl Default for UpdateUi {
     fn default() -> Self {
-        Self { prefs: Preferences::load(), checks: None, results: Vec::new(), history: Default::default(), staging: None, staged: None, staged_candidate: None, confirm_install: false, message: None, auto: None, next_auto_check: None }
+        Self { prefs: Preferences::load(), checks: None, results: Vec::new(), history: Default::default(), staging: None, staged: None, staged_candidate: None, confirm_install: false, message: None, install_log_notice: None, auto: None, next_auto_check: None }
     }
 }
 impl UpdateUi {
@@ -373,6 +407,29 @@ impl UpdateUi {
             ui.small(format!("Console 构建提交：{sha}"));
         }
         ui.label(format!("Harbor 当前版本：{}", core_version.unwrap_or("未确认")));
+        #[cfg(windows)]
+        {
+            // One explicit local metadata lookup; no shell, opening files,
+            // log contents, or repeated background filesystem checks.
+            let zh = crate::kernel::i18n::is_zh();
+            ui.small(if zh { "本机 Console 安装日志记录安装结果与失败原因；可能是历史记录。" }
+                else { "The local Console installation log records results and errors; entries may be historical." });
+            if ui.add_enabled(!busy, egui::Button::new(if zh { "查找并复制上次 Console 安装日志路径" }
+                else { "Find and copy last Console installation log path" })).clicked()
+            {
+                let path = std::env::current_exe().ok().and_then(|exe| install_log_path(&exe));
+                self.install_log_notice = Some(path.is_some());
+                if let Some(path) = path { ui.ctx().copy_text(path); }
+            }
+            if let Some(found) = self.install_log_notice {
+                ui.small(match (zh, found) {
+                    (true, true) => "已复制日志路径，可粘贴到资源管理器查看。",
+                    (true, false) => "未找到可安全定位的上次安装日志。",
+                    (false, true) => "Log path copied. Paste it into File Explorer to view.",
+                    (false, false) => "No last install log could be safely located.",
+                });
+            }
+        }
         if svc.as_ref().is_some_and(|s| s.detached_recovery_pending()) {
             ui.label("原 Core 退出未确认；未替换文件、自动升级暂停。确认原进程退出后仅恢复已校验的原版本。");
             ui.small("如停止等待，原进程可能稍后退出；需要手动检查服务状态。");
@@ -386,6 +443,7 @@ impl UpdateUi {
         }
         let mut stage = None;
         let mut load_history = None;
+        let mut staged_differs_from_check = false;
         let history_busy = self.history.iter().any(|history| history.worker.is_some());
         for (component, result) in &self.results {
             ui.separator();
@@ -403,7 +461,15 @@ impl UpdateUi {
                             "可下载；当前版本未确认或与所选通道不同，不能比较新旧"
                         });
                     }
-                    ui.label(format!("发布版本：{}  {}", candidate.release.tag_name, channel_name(channel)));
+                    ui.label(format!("此次检查发现版本：{}  {}", candidate.release.tag_name, channel_name(channel)));
+                    // A newer check may deliberately preserve a previously
+                    // verified download. Do not imply that the install action
+                    // below uses this discovery row.
+                    if self.staged.is_some() && self.staged_candidate.as_ref().is_some_and(|staged|
+                        staged.component == candidate.component && !same_download_identity(staged, &candidate))
+                    {
+                        staged_differs_from_check = true;
+                    }
                     ui.label(format!("发布时间：{}", candidate.release.published_at.as_deref().unwrap_or("—")));
                     ui.label(format!("构建目标：{}", candidate.release.target_commitish));
                     if let Some(body) = &candidate.release.body {
@@ -486,6 +552,11 @@ impl UpdateUi {
                 }
             }
             if let Some(candidate) = &self.staged_candidate {
+                ui.strong(staged_identity(candidate));
+                ui.small("下方安装操作仅针对此已校验下载包。");
+                if staged_differs_from_check {
+                    ui.label("此次检查发现的版本或文件与此包不同；如需安装检查发现的包，请先下载并校验。");
+                }
                 if candidate.component == Component::Console {
                     ui.checkbox(&mut self.confirm_install, "确认退出 Console 并安装已校验版本（保留内核运行）");
                     if svc.as_ref().is_some_and(|s| s.has_child()) {
@@ -607,6 +678,46 @@ mod tests {
     use super::*;
     use crate::kernel::updater::Asset;
 
+    #[cfg(windows)]
+    #[test]
+    fn install_log_copy_target_is_exact_sibling_and_metadata_only() {
+        use std::fs;
+        struct Temp(PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        }
+        let root = std::env::temp_dir().join(format!("harbor-install-log-fixture-{}-{}",
+            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&root).unwrap();
+        let root = Temp(root);
+        let dir = root.0.join("中文 with spaces");
+        fs::create_dir(&dir).unwrap();
+        let exe = dir.join("renamed Console.exe");
+        fs::write(&exe, b"synthetic executable path").unwrap();
+        let wrong = exe.with_extension("update.log");
+        fs::write(&wrong, b"not the installer log").unwrap();
+        assert_eq!(install_log_path(&exe), None); // missing exact appended suffix
+        assert_eq!(install_log_path(std::path::Path::new("relative.exe")), None);
+        let exact = dir.join("renamed Console.exe.update.log");
+        fs::create_dir(&exact).unwrap();
+        assert_eq!(install_log_path(&exe), None); // not a file
+        fs::remove_dir(&exact).unwrap();
+        let bytes = b"synthetic install log; never read by helper";
+        fs::write(&exact, bytes).unwrap();
+        assert_eq!(install_log_path(&exe).as_deref(), Some(exact.to_str().unwrap()));
+        assert_eq!(fs::read(&exact).unwrap().as_slice(), bytes);
+        assert_eq!(fs::read(&wrong).unwrap().as_slice(), b"not the installer log");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn install_log_copy_refuses_reparse_or_non_file() {
+        assert!(copyable_install_log(true, 0x20)); // ordinary archive file
+        assert!(!copyable_install_log(false, 0x10)); // directory
+        assert!(!copyable_install_log(true, 0x400 | 0x20)); // reparse file
+        assert!(!copyable_install_log(false, 0x400)); // non-file link
+    }
+
     fn test_release(tag: &str, prerelease: bool, draft: bool, digest: Option<String>) -> Release {
         let name = "fag-console.exe";
         Release {
@@ -625,6 +736,92 @@ mod tests {
         let mut rows = rows.into_inner().unwrap();
         rows.sort_by_key(|(component, _)| *component == Component::Core);
         rows
+    }
+
+    #[test]
+    fn staged_identity_is_distinct_from_latest_check_and_selection() {
+        // Future tags keep this local fixture independent of the CI build tag.
+        // No actual download, preference mutation on disk, or install click.
+        let older_tag = "v9999.0.0-test.1";
+        let newer_tag = "v9999.0.0-test.2";
+        let digest = Some(format!("sha256:{}", "a".repeat(64)));
+        let older = test_release(older_tag, true, false, digest.clone());
+        let latest = test_release(newer_tag, true, false, digest.clone());
+        let asset = older.assets[0].clone();
+        let older = Candidate { component: Component::Console, release: older, asset, sha256: "a".repeat(64) };
+        let path = PathBuf::from("synthetic-download/fag-console.exe");
+        let mut update = UpdateUi {
+            prefs: Preferences { channel: Some(Channel::Test), ..Preferences::default() },
+            checks: None, results: vec![(Component::Console, Ok(vec![latest]))], history: Default::default(),
+            staging: None, staged: Some(path.clone()), staged_candidate: Some(older.clone()),
+            confirm_install: true, message: None, install_log_notice: None, auto: None, next_auto_check: None,
+        };
+        let ctx = egui::Context::default();
+        fn has_text(shape: &egui::Shape, text: &str) -> bool {
+            match shape {
+                egui::Shape::Text(t) => t.galley.text().contains(text),
+                egui::Shape::Vec(xs) => xs.iter().any(|x| has_text(x, text)),
+                _ => false,
+            }
+        }
+        let render = |update: &mut UpdateUi| ctx.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1100.0))),
+            ..Default::default()
+        }, |root| {
+            egui::CentralPanel::default().show_inside(root, |root| update.show(root, None, None));
+        });
+        let frame = render(&mut update);
+        let visible = |text: &str| frame.shapes.iter().any(|x| has_text(&x.shape, text));
+        assert!(visible("此次检查发现版本：v9999.0.0-test.2"));
+        assert!(visible("已校验下载包：Console · v9999.0.0-test.1 · 测试版"));
+        assert!(visible("此次检查发现的版本或文件与此包不同"));
+        assert!(visible("安装并重启 Console"));
+        assert_eq!(update.staged.as_ref(), Some(&path));
+        assert!(same_download_identity(update.staged_candidate.as_ref().unwrap(), &older) && update.confirm_install);
+
+        // Same artifact: no misleading mismatch warning. A changed digest on
+        // the same tag is a different verified file, not necessarily newer.
+        update.results = vec![(Component::Console, Ok(vec![older.release.clone()]))];
+        let frame = render(&mut update);
+        assert!(!frame.shapes.iter().any(|x| has_text(&x.shape, "此次检查发现的版本或文件与此包不同")));
+        let mut changed = older.clone();
+        changed.sha256 = "b".repeat(64);
+        assert!(!same_download_identity(&older, &changed));
+        let mut other = older.clone();
+        other.component = Component::Core;
+        assert!(!same_download_identity(&older, &other));
+
+        // A failed/incomplete stage can still retain the selected candidate;
+        // without a verified path it must not appear as a staged download.
+        update.staged = None;
+        let frame = render(&mut update);
+        assert!(!frame.shapes.iter().any(|x| has_text(&x.shape, "已校验下载包：")));
+        assert!(!frame.shapes.iter().any(|x| has_text(&x.shape, "此次检查发现的版本或文件与此包不同")));
+
+        // Simulate the view state after the existing channel-change reset,
+        // without invoking preference persistence or changing its behavior.
+        update.prefs.channel = Some(Channel::Stable);
+        update.staged_candidate = None;
+        update.confirm_install = false;
+        update.results = vec![(Component::Console, Ok(vec![test_release("v9999.0.0", false, false, digest)]))];
+        let frame = render(&mut update);
+        assert!(frame.shapes.iter().any(|x| has_text(&x.shape, "此次检查发现版本：v9999.0.0")));
+        assert!(!frame.shapes.iter().any(|x| has_text(&x.shape, "已校验下载包：")));
+        assert!(!frame.shapes.iter().any(|x| has_text(&x.shape, "安装并重启 Console")));
+
+        // The staged channel label comes from the release, never the radio
+        // selection; component and stable/test distinctions are explicit.
+        assert!(staged_identity(&older).ends_with("测试版"));
+        let stable_tag = "v9999.0.0";
+        let name = format!("agent-harbor-{stable_tag}-windows-x64-portable.zip");
+        let asset = Asset {
+            name: name.clone(), size: 1, digest: Some(format!("sha256:{}", "a".repeat(64))),
+            browser_download_url: format!("https://github.com/sdbzd/agent-harbor/releases/download/{stable_tag}/{name}"),
+        };
+        let mut release = test_release(stable_tag, false, false, asset.digest.clone());
+        release.assets = vec![asset.clone()];
+        let stable = Candidate { component: Component::Core, asset, release, sha256: "a".repeat(64) };
+        assert_eq!(staged_identity(&stable), "已校验下载包：Harbor Core · v9999.0.0 · 正式版");
     }
 
     #[test]
@@ -674,7 +871,7 @@ mod tests {
             prefs: Preferences { channel: Some(Channel::Test), auto_core_test: Some(scope.clone()), ..Preferences::default() },
             checks: None, results: vec![(Component::Core, Ok(vec![release]))], history: Default::default(),
             staging: None, staged: Some(root.join(name)), staged_candidate: Some(candidate),
-            confirm_install: false, message: None, auto: None, next_auto_check: None,
+            confirm_install: false, message: None, install_log_notice: None, auto: None, next_auto_check: None,
         };
         let ctx = egui::Context::default();
         update.tick_core_auto(&ctx, current, &mut svc);
@@ -895,7 +1092,7 @@ mod tests {
             let mut ui = UpdateUi {
                 prefs: Preferences { channel: Some(Channel::Test), ..Preferences::default() }, checks: None, results: Vec::new(), history: Default::default(),
                 staging: None, staged: None, staged_candidate: None,
-                confirm_install: false, message: None, auto: None, next_auto_check: None,
+                confirm_install: false, message: None, install_log_notice: None, auto: None, next_auto_check: None,
             };
             let calls = Arc::new(Mutex::new(Vec::new()));
             let count = calls.clone();

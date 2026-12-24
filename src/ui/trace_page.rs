@@ -211,7 +211,7 @@ struct TrafficScope {
 
 pub fn show(ui: &mut Ui, st: &mut TraceState) -> TraceAction {
     let mut action = TraceAction::None;
-    widgets::page_frame().show(ui, |ui| {
+    widgets::page_frame(ui).show(ui, |ui| {
         skin::page_header(ui, i18n::t("请求轨迹"),
             i18n::t("近期已记录尝试 · 不等同于最终请求状态"), |ui| {
             if skin::outline_button_enabled(ui, i18n::t("刷新"), !st.loading && st.tab != 2).clicked() {
@@ -970,7 +970,7 @@ fn str_list(v: &serde_json::Value, key: &str) -> Vec<String> {
 // widgets keep their original palette, including Light mode on these pages.
 pub(super) mod observation_skin {
     use crate::{kernel::i18n, theme as legacy_theme, theme::graphite as g, widgets as legacy};
-    use egui::{Align, Button, Color32, Frame, Label, Layout, Margin, Pos2, Rect, Response,
+    use egui::{Button, Color32, Frame, Label, Margin, Pos2, Rect, Response,
         RichText, Sense, Stroke, Ui, Vec2};
 
     pub(crate) fn dark(ui: &Ui) -> bool {
@@ -1019,20 +1019,7 @@ pub(super) mod observation_skin {
             legacy::page_header(ui, title, subtitle, right);
             return;
         }
-        let heading = |ui: &mut Ui| {
-            ui.label(RichText::new(title).size(22.0).strong().color(g::TEXT));
-            if !subtitle.is_empty() { muted(ui, subtitle); }
-        };
-        if ui.available_width() < 760.0 {
-            heading(ui);
-            ui.horizontal_wrapped(right);
-        } else {
-            ui.horizontal(|ui| {
-                let width = ui.available_width() * 0.62;
-                ui.allocate_ui_with_layout(Vec2::new(width, 42.0), Layout::top_down(Align::Min), heading);
-                ui.with_layout(Layout::right_to_left(Align::Center), right);
-            });
-        }
+        legacy::page_header_with(ui, title, subtitle, 22.0, g::TEXT, g::TEXT_MUTED, right);
     }
 
     pub(crate) fn primary_button(ui: &mut Ui, label: &str) -> Response {
@@ -1104,8 +1091,7 @@ pub(super) mod observation_skin {
 
     pub(crate) fn stat_grid(ui: &mut Ui, cards: &[(&str, String, String, Color32)]) {
         if !dark(ui) { legacy::stat_grid(ui, cards); return; }
-        let cols = if ui.available_width() >= 860.0 { 4 }
-            else if ui.available_width() >= 360.0 { 2 } else { 1 };
+        let cols = legacy::stat_columns(ui, cards, egui::FontId::monospace(24.0), 30.0);
         for row in cards.chunks(cols) {
             ui.columns(cols, |columns| {
                 for (col, (title, value, sub, ink)) in columns.iter_mut().zip(row) {

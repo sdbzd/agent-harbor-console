@@ -537,10 +537,27 @@ pub fn fetch_allowlist(base: &str) -> Result<AllowlistView, String> {
 
 /// GET /admin/models/available — 全部模型（728 条，按模型名排序）
 pub fn fetch_models(base: &str) -> Result<Vec<ModelView>, String> {
+    fetch_models_with_auto_proof(base).map(|(rows, _)| rows)
+}
+
+fn complete_auto_catalog(v: &Value) -> bool {
+    let Some(rows) = v["models"].as_array() else { return false; };
+    let mut seen = std::collections::HashSet::new();
+    v["object"].as_str() == Some("available_models")
+        && v["summary"]["total_models"].as_u64() == Some(rows.len() as u64)
+        && rows.iter().all(|row| {
+            let (Some(p), Some(m)) = (row["provider"].as_str(), row["model"].as_str()) else { return false; };
+            !p.trim().is_empty() && !m.trim().is_empty() && row["enabled"].is_boolean()
+                && seen.insert((p, m))
+        })
+}
+
+pub fn fetch_models_with_auto_proof(base: &str) -> Result<(Vec<ModelView>, bool), String> {
     let v = get_json(base, "/admin/models/available")?;
     let arr = v["models"]
         .as_array()
         .ok_or_else(|| "响应缺少 models 数组".to_string())?;
+    let complete = complete_auto_catalog(&v);
     let mut out: Vec<ModelView> = arr.iter().map(parse_model).collect();
 
     // 近 7 天请求成功率：读 `/admin/metadata/usage?days=7`（请求级 model_usage）。
@@ -604,7 +621,7 @@ pub fn fetch_models(base: &str) -> Result<Vec<ModelView>, String> {
     }
 
     out.sort_by_cached_key(|m| (m.model.to_lowercase(), m.provider.clone()));
-    Ok(out)
+    Ok((out, complete))
 }
 
 
@@ -1926,5 +1943,24 @@ mod key_switch_http_tests {
             r#"{"provider":"mock/provider","keys":[{"fingerprint":"test-fingerprint","operator_disabled":false}]}"#);
         assert_eq!(result.write, Ok(GatePersistence::Unknown));
         assert_eq!(result.live, Ok(KeyOperatorState { disabled:false, disabled_by_config:None, in_flight:None }));
+    }
+}
+
+#[cfg(test)]
+mod auto_catalog_proof_tests {
+    use super::*;
+    #[test]
+    fn catalog_completion_proof_requires_named_unique_typed_rows_and_count() {
+        let mut v = serde_json::json!({"object":"available_models","summary":{"total_models":2},
+            "models":[{"provider":"p","model":"m","enabled":true},{"provider":"q","model":"m","enabled":false}]});
+        assert!(complete_auto_catalog(&v));
+        v["summary"]["total_models"] = 3.into();
+        assert!(!complete_auto_catalog(&v));
+        v["summary"]["total_models"] = 2.into();
+        v["models"][1] = v["models"][0].clone();
+        assert!(!complete_auto_catalog(&v));
+        v["models"][1]["provider"] = "q".into();
+        v["models"][1]["enabled"] = Value::Null;
+        assert!(!complete_auto_catalog(&v));
     }
 }

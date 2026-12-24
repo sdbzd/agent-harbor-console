@@ -265,6 +265,28 @@ impl Svc {
         { false }
     }
 
+    pub fn auto_file_owner_generation(&self) -> Option<u64> {
+        #[cfg(windows)]
+        { self.child.as_ref().filter(|_| self.can_install_core()).map(|c| c.generation) }
+        #[cfg(not(windows))]
+        { None }
+    }
+
+    pub fn verify_auto_file_owner(&mut self, dir: &Path, port: u16, generation: u64) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            if !self.can_install_core() || self.port != port || self.dir.as_path() != dir {
+                return Err("Auto editing requires the selected owned Core".into());
+            }
+            let exe = self.exe.as_deref().ok_or("Selected Core executable unavailable")?;
+            let child = self.child.as_mut().ok_or("Selected Core ownership unavailable")?;
+            if child.generation != generation { return Err("Owned Core changed; refresh and confirm again".into()); }
+            child.verify_auto_file_owner(dir, exe, port)
+        }
+        #[cfg(not(windows))]
+        { let _ = (dir, port); Err("Owned Core verification is unavailable".into()) }
+    }
+
     pub fn owned_core_target(&self) -> Option<crate::kernel::updater::AutoCoreTarget> {
         #[cfg(windows)]
         {

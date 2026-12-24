@@ -4,7 +4,7 @@ use super::trace_page::observation_skin as skin;
 use crate::theme::{BLUE, GREEN, AMBER, GRAY, TEXT_MUTED};
 use crate::widgets::fmt_num;
 use crate::kernel::i18n;
-use egui::{Color32, Rect, RichText, Sense, Ui, Vec2};
+use egui::{Align, Color32, Layout, Rect, RichText, Sense, Ui, Vec2};
 use std::sync::mpsc;
 
 #[derive(Default)]
@@ -63,6 +63,8 @@ impl ContextInspectorUi {
     pub fn show(&mut self, ui: &mut Ui, base: &str) {
         self.poll();
         skin::card(ui, |ui| {
+            // Guidance is legible at a normal reading measure, not a full-width banner.
+            ui.set_max_width(ui.available_width().min(760.0));
             ui.horizontal_wrapped(|ui| {
                 ui.strong(tr("上下文检查器", "Context inspector"));
                 if ui.add_enabled(self.worker.is_none(), egui::Button::new(tr("读取最近诊断", "Read recent diagnostics"))).clicked() {
@@ -90,32 +92,63 @@ impl ContextInspectorUi {
                 "No joinable context samples (disabled, under threshold, or evicted from the log ring)."));
             return;
         }
-        skin::card(ui,|ui| {
-            ui.strong(tr("最近请求 · 不是会话增长", "Recent requests · not session growth"));
-            skin::muted(ui,&format!("{} {} · {} {}{}", tr("样本", "Samples"),data.observations.len(),
-                tr("未关联尝试", "Unmatched attempts"),data.unmatched_attempts,
-                if data.capped { tr(" · 已达读取上限", " · read cap reached") } else { "" }));
-            let max=data.observations.iter().map(|o|o.before.plain_utf8_bytes.max(o.after.plain_utf8_bytes)).max().unwrap_or(0).max(1);
-            egui::ScrollArea::vertical().id_salt("context-sampled-requests").max_height(240.0).show(ui,|ui| {
-                for o in &data.observations {
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.selectable_label(self.selected.as_deref()==Some(o.observation_id.as_str()),format!("{} · {}",o.time_utc, short_id(&o.observation_id))).clicked() {
-                            self.selected=Some(o.observation_id.clone());
-                        }
-                        ui.label(RichText::new(format!("{} → {} B",fmt_num(o.before.plain_utf8_bytes),fmt_num(o.after.plain_utf8_bytes))).monospace());
-                    });
-                    let width=ui.available_width().max(1.0);
-                    let (box_rect,_) = ui.allocate_exact_size(Vec2::new(width,8.0),Sense::hover());
-                    ui.painter().rect_filled(box_rect,2.0,skin::color(ui,TEXT_MUTED).gamma_multiply(0.2));
-                    ui.painter().rect_filled(Rect::from_min_size(box_rect.min,Vec2::new(width*o.before.plain_utf8_bytes as f32/max as f32,3.0)),1.0,skin::color(ui,BLUE));
-                    ui.painter().rect_filled(Rect::from_min_size(box_rect.min+Vec2::new(0.0,4.0),Vec2::new(width*o.after.plain_utf8_bytes as f32/max as f32,3.0)),1.0,skin::color(ui,GREEN));
-                }
+        // Recent requests are a compact index; give the detail the larger
+        // share on desktops. At narrower widths keep all detail in normal
+        // vertical order without forcing graphs or long identifiers to clip.
+        ui.add_space(8.0);
+        let width=ui.available_width();
+        if width>=1160.0 {
+            let content=(width-ui.spacing().item_spacing.x).max(1.0);
+            let left=content*0.35;
+            let right=content-left;
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(Vec2::new(left,0.0),Layout::top_down(Align::Min),|ui| {
+                    ui.set_width(left);
+                    show_sample_list(ui,data,&mut self.selected);
+                });
+                ui.allocate_ui_with_layout(Vec2::new(right,0.0),Layout::top_down(Align::Min),|ui| {
+                    ui.set_width(right);
+                    show_selected(ui,data,self.selected.as_deref());
+                });
             });
-            skin::muted(ui,tr("蓝：RTK 前 · 绿：RTK 后 · 单位 B（非 Token）","Blue: before RTK · Green: after RTK · bytes, not tokens"));
-        });
-        if let Some(o)=data.observations.iter().find(|o|self.selected.as_deref()==Some(o.observation_id.as_str())) {
-            show_observation(ui,o);
+        } else {
+            show_sample_list(ui,data,&mut self.selected);
+            ui.add_space(8.0);
+            show_selected(ui,data,self.selected.as_deref());
         }
+    }
+}
+
+fn show_sample_list(ui:&mut Ui, data:&ContextInspectorData, selected:&mut Option<String>) {
+    skin::card(ui,|ui| {
+        ui.set_width(ui.available_width());
+        ui.strong(tr("最近请求 · 不是会话增长", "Recent requests · not session growth"));
+        skin::muted(ui,&format!("{} {} · {} {}{}", tr("样本", "Samples"),data.observations.len(),
+            tr("未关联尝试", "Unmatched attempts"),data.unmatched_attempts,
+            if data.capped { tr(" · 已达读取上限", " · read cap reached") } else { "" }));
+        let max=data.observations.iter().map(|o|o.before.plain_utf8_bytes.max(o.after.plain_utf8_bytes)).max().unwrap_or(0).max(1);
+        egui::ScrollArea::vertical().id_salt("context-sampled-requests").max_height(240.0).show(ui,|ui| {
+            for o in &data.observations {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.selectable_label(selected.as_deref()==Some(o.observation_id.as_str()),format!("{} · {}",o.time_utc, short_id(&o.observation_id))).clicked() {
+                        *selected=Some(o.observation_id.clone());
+                    }
+                    ui.label(RichText::new(format!("{} → {} B",fmt_num(o.before.plain_utf8_bytes),fmt_num(o.after.plain_utf8_bytes))).monospace());
+                });
+                let width=ui.available_width().max(1.0);
+                let (box_rect,_) = ui.allocate_exact_size(Vec2::new(width,8.0),Sense::hover());
+                ui.painter().rect_filled(box_rect,2.0,skin::color(ui,TEXT_MUTED).gamma_multiply(0.2));
+                ui.painter().rect_filled(Rect::from_min_size(box_rect.min,Vec2::new(width*o.before.plain_utf8_bytes as f32/max as f32,3.0)),1.0,skin::color(ui,BLUE));
+                ui.painter().rect_filled(Rect::from_min_size(box_rect.min+Vec2::new(0.0,4.0),Vec2::new(width*o.after.plain_utf8_bytes as f32/max as f32,3.0)),1.0,skin::color(ui,GREEN));
+            }
+        });
+        skin::muted(ui,tr("蓝：RTK 前 · 绿：RTK 后 · 单位 B（非 Token）","Blue: before RTK · Green: after RTK · bytes, not tokens"));
+    });
+}
+
+fn show_selected(ui:&mut Ui, data:&ContextInspectorData, selected:Option<&str>) {
+    if let Some(o)=data.observations.iter().find(|o|selected==Some(o.observation_id.as_str())) {
+        show_observation(ui,o);
     }
 }
 
@@ -164,6 +197,7 @@ fn composition(ui: &mut Ui, shape: &ContextRoleShape) {
 
 fn show_observation(ui: &mut Ui, o: &ContextObservation) {
     skin::card(ui,|ui| {
+        ui.set_width(ui.available_width());
         ui.strong(tr("选中请求 · 纯 UTF-8 字节构成", "Selected request · plain UTF-8 byte composition"));
         skin::muted(ui,&o.time_utc);
         ui.monospace(short_id(&o.observation_id));
@@ -192,6 +226,7 @@ fn show_observation(ui: &mut Ui, o: &ContextObservation) {
         ui.label(format!("{}: {} → {}",tr("声明工具数","Declared tools"),count(o.before.declared_tools),count(o.after.declared_tools)));
     });
     skin::card(ui,|ui| {
+        ui.set_width(ui.available_width());
         ui.strong(tr("上游尝试 · 归一化缓存观测", "Upstream attempts · normalized cache observations"));
         skin::muted(ui,tr("归一化适配器口径未验证；不是账单、实际新输入、会话总量或下游完成证明。",
             "Normalized adapter semantics unverified; not billing, fresh input, session totals, or proof of downstream completion."));
@@ -250,6 +285,39 @@ mod tests {
         assert!(frame.shapes.iter().any(|s|has(&s.shape,"HARBOR_CONTEXT_DIAGNOSTICS=1")));
         assert!(state.worker.is_none() && state.data.is_none());
     }
+    #[test]
+    fn sampled_request_index_is_compact_with_responsive_detail_in_both_themes() {
+        use crate::dashboard_page::compact_layout_test_support as layout;
+        let id="flow-01234567-89ab-cdef-0123-456789abcdef".to_owned();
+        let before=ContextRoleShape {plain_utf8_bytes:1_024_000,system_developer_bytes:102_400,
+            user_bytes:204_800,assistant_bytes:307_200,tool_bytes:409_600,other_role_bytes:0,..plain()};
+        let after=ContextRoleShape {plain_utf8_bytes:819_200,system_developer_bytes:102_400,
+            user_bytes:204_800,assistant_bytes:307_200,tool_bytes:204_800,other_role_bytes:0,..plain()};
+        for dark in [false,true] {
+            for (width,paired) in [(1600.0,true),(1280.0,true),(900.0,false)] {
+                let mut state=ContextInspectorUi::default();
+                state.selected=Some(id.clone());
+                state.data=Some(ContextInspectorData { observations:vec![ContextObservation { observation_id:id.clone(),
+                    time_utc:"2026-12-24 01:00:00 UTC".into(),before:before.clone(),after:after.clone(),rtk_enabled:true,
+                    attempts:vec![gateway::ContextAttempt {index:1,normalized_pair:Some((303_000,80_000)),verified_upstream_terminal:true}] }],
+                    unmatched_attempts:0,capped:false });
+                let ctx=egui::Context::default();
+                crate::theme::apply_light(&ctx);
+                crate::theme::set_graphite(&ctx,dark);
+                let frame=ctx.run_ui(egui::RawInput {screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,Vec2::new(width,1200.0))),..Default::default()},|ui| {
+                    crate::theme::graphite::scope(ui,|ui|state.show(ui,""));
+                });
+                let list=layout::card(&frame.shapes,tr("最近请求 · 不是会话增长","Recent requests · not session growth"),dark);
+                let detail=layout::card(&frame.shapes,tr("选中请求 · 纯 UTF-8 字节构成","Selected request · plain UTF-8 byte composition"),dark);
+                layout::no_overlap(list,detail,paired);
+                layout::text_in(&frame.shapes,"1,024,000 → 819,200 B",Some(list));
+                layout::text_in(&frame.shapes,&format!("{} 1,024,000 B",tr("RTK 前","Before RTK")),Some(detail));
+                assert_eq!(state.selected.as_deref(),Some(id.as_str()));
+                assert!(state.worker.is_none());
+            }
+        }
+    }
+
     #[test]
     fn render_typed_samples_and_reset_discard_old_worker() {
         let id="flow-01234567-89ab-cdef-0123-456789abcdef".to_owned();

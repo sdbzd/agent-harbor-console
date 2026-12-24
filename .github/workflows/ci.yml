@@ -35,27 +35,24 @@ jobs:
           # W is a normal two-parent integration wrapper over the existing integration
           # branch; P is the clean, single-parent production commit. Build only their
           # identical reviewed tree, and identify the resulting binary by P, not W.
-          $previousTip = '70489822e9bed6330ffb5fd1bc1eb8af134b5190'
-          $productionBase = 'bc42919b5d3879d19d82317cd565e4a259566ccc'
+          $previousTip = 'aaad444e1ce62bfb9f5e7cad5adc5b47d004e2c6'
+          $productionBase = '4b38691a10b9265ea5462ac24f46f5e42397d38e'
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
           if ($parents.Count -ne 3 -or $parents[0] -cne $head -or
               $parents[1] -cne $previousTip -or $parents[2] -cnotmatch '^[0-9a-f]{40}$' -or
-              (git rev-parse "$previousTip^{tree}").Trim() -cne '4a38c5b57feb0da143710c7803b810c53c5bc414') {
+              (git rev-parse "$previousTip^{tree}").Trim() -cne 'a8916ca4884723bef57aa54ec4ec3943763e4241') {
             throw 'Unexpected Test.19 two-parent integration wrapper or preceding integration lineage'
           }
           $production = $parents[2]
           $productionParents = @((git rev-list --parents -n 1 $production).Trim() -split '\s+')
           if ($productionParents.Count -ne 2 -or $productionParents[0] -cne $production -or
               $productionParents[1] -cne $productionBase -or
-              (git rev-parse "$productionBase^{tree}").Trim() -cne '4a38c5b57feb0da143710c7803b810c53c5bc414' -or
+              (git rev-parse "$productionBase^{tree}").Trim() -cne 'a8916ca4884723bef57aa54ec4ec3943763e4241' -or
               (git rev-parse "$production^{tree}").Trim() -cne (git rev-parse 'HEAD^{tree}').Trim()) {
             throw 'Unexpected Test.19 clean production parent or wrapper/production tree mismatch'
           }
           $expectedBlobs = @{
-            'src/ui/reliability_page.rs' = 'cb192d3048836059217d1787a6ca4602c73dfdff'
-            'src/ui/routes_page/mod.rs' = 'f2214e01350da73e49dde3694a9feb8b20f187f8'
-            'src/ui/strategy_page.rs' = 'ccff2aa2ebec0215e0b7ef7c09b54056c5070453'
-            'src/ui/metadata_page.rs' = '32228d845a51ae90d0f2879c949bbcb8f0097df1'
+            'src/ui/reliability_page.rs' = 'fbe2ed19b5fec240f06d7d8b5676b188cbe7e2a3'
           }
           # Compare P to the preceding clean Test.19 production baseline, not W to its integration
           # first parent. This excludes every fixture-only or unrelated change.
@@ -83,7 +80,7 @@ jobs:
           "HARBOR_BUILD_TAG=v0.1.2-test.19" | Add-Content -LiteralPath $env:GITHUB_ENV
           "HARBOR_PACKAGE_SOURCE=$production" | Add-Content -LiteralPath $env:GITHUB_ENV
           "Clean production P=$production; tested wrapper W=$head; identical tree=$((git rev-parse 'HEAD^{tree}').Trim())." | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-          'Full Windows locked checks/tests and exact unpublished Test.19 build; reviewed scoped theme parity, model and analytics layout, truthful fallback rates, error categories, long provider identities and scroll reachability. Existing exact paint tests distinguish header from badge and wait for modal fade-in. No diagnostic fixture, Core, Key/Settings mutation behavior, dependency or routing change.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          'Full Windows locked checks/tests and exact unpublished Test.19 build; reviewed scoped theme parity, model and analytics layout, truthful fallback rates, error categories, long provider identities and scroll reachability. Existing exact paint tests distinguish header from badge, wait for modal fade-in and check visible actionable circuit rows and final-row scrolling. No diagnostic fixture, Core, Key/Settings mutation behavior, dependency or routing change.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
       - run: rustup update stable
       - run: cargo +stable check --locked --all-targets
       - name: Run all Windows locked tests once and verify exact reviewed regression cases

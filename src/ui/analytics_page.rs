@@ -91,6 +91,30 @@ pub fn show(
     refresh
 }
 
+// Native-only screenshot cases reuse the production card renderers and fixed synthetic counts.
+#[cfg(all(windows, feature = "fixture-frame-export"))]
+pub(crate) fn fixture_week(ui: &mut Ui) {
+    let mut history = crate::gateway::UsageHistory::new(crate::kernel::repaint::repaint_fn(|| {}));
+    history.week.value = Some((1..=7).map(|day| crate::gateway::DayView {
+        date: format!("2026-12-{day:02}"), requests: 123_456, success: 111_234, errors: 12_222,
+        prompt_tokens: 303_000_000, completion_tokens: 456_789,
+    }).collect());
+    week_request_overview(ui, &history);
+}
+
+#[cfg(all(windows, feature = "fixture-frame-export"))]
+pub(crate) fn fixture_failures(ui: &mut Ui) {
+    let a = AnalyticsView { error_total: 1_234_567,
+        error_categories: vec![("too_many_requests".into(), 1_200_000), ("transport_error".into(), 34_567)],
+        top_failing: vec![
+            ("synthetic-provider/very-long-model-name-with-distinct-suffix:fixture-only".into(), 1_234_567),
+            ("synthetic-provider/secondary-model:example".into(), 123_456),
+        ],
+        ..Default::default()
+    };
+    tab_models(ui, Some(&a));
+}
+
 // ── 用量 ─────────────────────────────────────────────────────────────
 
 fn tab_usage(

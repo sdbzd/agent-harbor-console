@@ -92,31 +92,55 @@ impl ContextInspectorUi {
                 "No joinable context samples (disabled, under threshold, or evicted from the log ring)."));
             return;
         }
-        // Recent requests are a compact index; give the detail the larger
-        // share on desktops. At narrower widths keep all detail in normal
-        // vertical order without forcing graphs or long identifiers to clip.
-        ui.add_space(8.0);
-        let width=ui.available_width();
-        if width>=1160.0 {
-            let content=(width-ui.spacing().item_spacing.x).max(1.0);
-            let left=content*0.35;
-            let right=content-left;
-            ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(Vec2::new(left,0.0),Layout::top_down(Align::Min),|ui| {
-                    ui.set_width(left);
-                    show_sample_list(ui,data,&mut self.selected);
-                });
-                ui.allocate_ui_with_layout(Vec2::new(right,0.0),Layout::top_down(Align::Min),|ui| {
-                    ui.set_width(right);
-                    show_selected(ui,data,self.selected.as_deref());
-                });
-            });
-        } else {
-            show_sample_list(ui,data,&mut self.selected);
-            ui.add_space(8.0);
-            show_selected(ui,data,self.selected.as_deref());
-        }
+        show_context_panels(ui, data, &mut self.selected);
     }
+}
+
+fn show_context_panels(ui: &mut Ui, data: &ContextInspectorData, selected: &mut Option<String>) {
+    // Recent requests are a compact index; give the detail the larger
+    // share on desktops. At narrower widths keep all detail in normal
+    // vertical order without forcing graphs or long identifiers to clip.
+    ui.add_space(8.0);
+    let width=ui.available_width();
+    if width>=1160.0 {
+        let content=(width-ui.spacing().item_spacing.x).max(1.0);
+        let left=content*0.35;
+        let right=content-left;
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(Vec2::new(left,0.0),Layout::top_down(Align::Min),|ui| {
+                ui.set_width(left);
+                show_sample_list(ui,data,selected);
+            });
+            ui.allocate_ui_with_layout(Vec2::new(right,0.0),Layout::top_down(Align::Min),|ui| {
+                ui.set_width(right);
+                show_selected(ui,data,selected.as_deref());
+            });
+        });
+    } else {
+        show_sample_list(ui,data,selected);
+        ui.add_space(8.0);
+        show_selected(ui,data,selected.as_deref());
+    }
+}
+
+#[cfg(all(windows, feature = "fixture-frame-export"))]
+pub(crate) fn fixture_context(ui: &mut Ui) {
+    // Render the same index/detail panels without constructing a ContextInspectorUi worker.
+    let shape = ContextRoleShape { message_count: 128, plain_utf8_bytes: 100_000,
+        system_developer_bytes: 10_000, user_bytes: 20_000, assistant_bytes: 30_000,
+        tool_bytes: 40_000, other_role_bytes: 0, non_string_content: 2,
+        tool_call_messages: 3, declared_tools: Some(5) };
+    let after = ContextRoleShape { tool_bytes: 5_000, plain_utf8_bytes: 65_000, ..shape.clone() };
+    let id = "flow-01234567-89ab-cdef-0123-456789abcdef".to_owned();
+    let data = ContextInspectorData {
+        observations: vec![ContextObservation { observation_id: id.clone(),
+            time_utc: "2026-12-23T23:00:00Z".into(), before: shape, after,
+            rtk_enabled: true, attempts: vec![gateway::ContextAttempt {
+                index: 1, normalized_pair: Some((100_000, 80_000)), verified_upstream_terminal: true,
+            }] }], unmatched_attempts: 1, capped: false,
+    };
+    let mut selected = Some(id);
+    show_context_panels(ui, &data, &mut selected);
 }
 
 fn show_sample_list(ui:&mut Ui, data:&ContextInspectorData, selected:&mut Option<String>) {

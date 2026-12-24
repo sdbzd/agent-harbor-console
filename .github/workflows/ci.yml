@@ -9,13 +9,13 @@ permissions:
 jobs:
   check:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' && github.event.pull_request.head.sha || github.sha }}
           fetch-depth: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' && '5' || '1' }}
-      - name: Bind a validated integration tree to its staged Test release identity
+      - name: Bind the exact Test16 successor to an internal synthetic fixture build
         if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' }}
         shell: pwsh
         env:
@@ -30,46 +30,49 @@ jobs:
               $head -cnotmatch '^[0-9a-f]{40}$' -or $head -cne $env:EXPECTED_HEAD -or
               $env:EXPECTED_PR -cne '36' -or $env:EXPECTED_BASE_REF -cne 'stage/daily-usage-console-test-011-1' -or
               $env:EXPECTED_BASE_SHA -cne '0e2d681c3e6776332e45ff17ffed5d4c646c2383') {
-            throw 'Unexpected Test.16 repository or exact PR identity'
+            throw 'Unexpected internal fixture repository or exact PR identity'
           }
-          $actualParent = 'cb3b92916a56b2f7580f94729f94c25a5eeda74e'
+          $actualParent = '3bc30cc0739f48d853683677739b8fd4553826f1'
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
           if ($parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $actualParent -or
-              (git rev-parse "$actualParent^{tree}").Trim() -cne '2e687d7a59f324ade14a603887962856a84d3b7d') {
-            throw 'Unexpected Test.16 parent or validated Test.15 tree'
+              (git rev-parse "$actualParent^{tree}").Trim() -cne 'ff8cabf6a18635428e6c0e0e604a852b1be1dfbd') {
+            throw 'Unexpected fixture parent or validated Test.16 tree'
           }
           $previous = @((git rev-list --parents -n 1 $actualParent).Trim() -split '\s+')
           if ($previous.Count -ne 2 -or $previous[0] -cne $actualParent -or
-              $previous[1] -cne 'f26ee3027ecc7d5f8211dfdc1c1171e9dd7c7f15') {
-            throw 'Unexpected tested Test.15 source ancestry'
+              $previous[1] -cne 'cb3b92916a56b2f7580f94729f94c25a5eeda74e') {
+            throw 'Unexpected validated Test.16 source ancestry'
           }
           $expectedBlobs = @{
-            'src/ui/analytics_page.rs' = 'f7d33d9b67234d61803a3ff2b3b763b59ba6889c'
-            'src/ui/dashboard_page.rs' = '8ddbdee64b7767a7bd7a8d6584fbfc50f6acf4b1'
-            'src/ui/context_inspector.rs' = '2b4924946e237a42a797d23913e2036e7c64a718'
+            'Cargo.toml' = '7a86e843dbaa209def06e553629e73c5f6f65b2a'
+            'Cargo.lock' = 'f6602cd283eeec75eabd25089871de5e3a233024'
+            'src/main.rs' = '2492679280624083ab24f68bc4ada68f02240332'
+            'src/ui/dashboard_page.rs' = 'f890a83af5985ac658229cf1e5971003980f6039'
+            'src/ui/analytics_page.rs' = '1d506c622f83dc2f0b27c0282599062e2b1d9670'
+            'src/ui/context_inspector.rs' = 'f4d71ef9b4f387fa0e732c2fb891dedff6dcacda'
+            'src/fixture_capture.rs' = 'a2fd358293202e2b29f85c18f813ff88a04178cf'
           }
           $changed = @(git diff --name-only --no-renames $actualParent $head)
           $expectedPaths = @('.github/workflows/ci.yml') + @($expectedBlobs.Keys)
           if ($changed.Count -ne $expectedPaths.Count -or (Compare-Object $changed $expectedPaths -CaseSensitive)) {
-            throw 'Unexpected Test.16 candidate paths'
+            throw 'Unexpected internal fixture candidate paths'
           }
           foreach ($item in $expectedBlobs.GetEnumerator()) {
             $entry = (git ls-tree HEAD -- $item.Key).Trim()
             if ($entry -cne "100644 blob $($item.Value)`t$($item.Key)") {
-              throw "Unexpected independently reviewed Test.16 source: $($item.Key)"
+              throw "Unexpected independently reviewed fixture source: $($item.Key)"
             }
           }
           if ((git ls-tree HEAD -- '.github/workflows/ci.yml').Trim() -cnotmatch '^100644 blob [0-9a-f]{40}\t\.github/workflows/ci\.yml$' -or
-              (git rev-parse 'HEAD:Cargo.toml').Trim() -cne '5b2983ffe70514e7c6de3f2ac965445690b77eba' -or
-              (git rev-parse 'HEAD:Cargo.lock').Trim() -cne 'e3a7da744581e9468ffbb031fe10252063f6ef99' -or
+              (git rev-parse 'HEAD:Cargo.toml').Trim() -cne '7a86e843dbaa209def06e553629e73c5f6f65b2a' -or
+              (git rev-parse 'HEAD:Cargo.lock').Trim() -cne 'f6602cd283eeec75eabd25089871de5e3a233024' -or
               (git rev-parse 'HEAD:build.rs').Trim() -cne 'e490745c5231b0b1c4fe29ade9b78c40e78bf013' -or
               (git rev-parse 'HEAD:src/build_identity.rs').Trim() -cne 'f2301ee1a08b1c5ae26405ac65707a36cf5a9089' -or
               (git rev-parse 'HEAD:tests/fixtures/owned_core_fixture.rs.txt').Trim() -cne '3d2ec421cf1a9cda894f32c18ade04f9beede645') {
-            throw 'Test.16 changed audited package, dependency lock, identity or HTTP fixture'
+            throw 'Unexpected audited diagnostic Cargo, lock, build identity or HTTP fixture'
           }
-          "HARBOR_BUILD_TAG=v0.1.2-test.16" | Add-Content -LiteralPath $env:GITHUB_ENV
-          "HARBOR_PACKAGE_SOURCE=$head" | Add-Content -LiteralPath $env:GITHUB_ENV
-          'Full Windows locked checks/tests and exact unpublished Test.16 build; compact responsive statistics panels, exact large-count display and non-overlapping card bounds in dark/light layouts. No Core, Key, settings, dependency or runtime changes.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          "HARBOR_FIXTURE_SOURCE=$head" | Add-Content -LiteralPath $env:GITHUB_ENV
+          'Internal Windows fixture-only artifact. Feature-off product tests and normal CLI smoke first; feature-on synthetic-only tests/build separately in the same job and target directory. Never publish the fixture executable as a Console update.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
       - run: rustup update stable
       - run: cargo +stable check --locked --all-targets
       - name: Run all Windows locked tests once and verify exact reviewed regression cases
@@ -80,7 +83,7 @@ jobs:
           $testLog = Join-Path $env:RUNNER_TEMP 'harbor-console-windows-tests.log'
           & cargo +stable test --locked --all-targets 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -FilePath $testLog
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($env:HARBOR_BUILD_TAG -ceq 'v0.1.2-test.16') {
+          if ($env:HARBOR_FIXTURE_SOURCE) {
             $reviewed = @(
               'ui::analytics_page::daily_model_render_tests::weekly_summary_pairs_on_desktop_and_stacks_narrow_in_both_themes',
               'ui::dashboard_page::hourly_token_tests::resource_details_pair_on_desktop_and_stack_narrow_in_both_themes',
@@ -100,11 +103,12 @@ jobs:
       - name: Build Windows portable executable
         shell: pwsh
         run: |
-          if ($env:HARBOR_PACKAGE_SOURCE) { $env:GITHUB_SHA = $env:HARBOR_PACKAGE_SOURCE }
+          if ($env:HARBOR_FIXTURE_SOURCE) { $env:GITHUB_SHA = $env:HARBOR_FIXTURE_SOURCE }
+          elseif ($env:HARBOR_PACKAGE_SOURCE) { $env:GITHUB_SHA = $env:HARBOR_PACKAGE_SOURCE }
           cargo +stable build --locked --release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke exact Windows Console release executable without opening a GUI
-        if: ${{ env.HARBOR_BUILD_TAG == 'v0.1.2-test.16' }}
+        if: ${{ env.HARBOR_FIXTURE_SOURCE != '' || env.HARBOR_BUILD_TAG == 'v0.1.2-test.16' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -131,6 +135,7 @@ jobs:
             $child.Dispose()
           }
       - name: Stage portable package
+        if: ${{ env.HARBOR_FIXTURE_SOURCE == '' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -158,7 +163,59 @@ jobs:
             $env:HARBOR_BUILD_TAG | Set-Content -Encoding ascii dist/TAG.txt
           }
       - uses: actions/upload-artifact@v4
+        if: ${{ env.HARBOR_FIXTURE_SOURCE == '' }}
         with:
           name: ${{ env.HARBOR_PACKAGE_SOURCE && format('harbor-console-{0}-windows-x64-staging', env.HARBOR_BUILD_TAG) || 'agent-harbor-console-windows-x64' }}
           path: dist/
           if-no-files-found: error
+      - name: Validate and build the synthetic-only fixture executable
+        if: ${{ env.HARBOR_FIXTURE_SOURCE != '' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:CARGO_TERM_COLOR = 'never'
+          $env:GITHUB_SHA = $env:HARBOR_FIXTURE_SOURCE
+          if ($env:HARBOR_BUILD_TAG -or $env:HARBOR_PACKAGE_SOURCE) { throw 'A release identity is not allowed for the diagnostic artifact' }
+          $log = Join-Path $env:RUNNER_TEMP 'harbor-console-fixture-tests.log'
+          & cargo +stable test --locked --features fixture-frame-export --bin fag-console 'fixture_capture::tests::' 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) { throw 'Fixture feature tests failed' }
+          $lines = Get-Content -LiteralPath $log
+          foreach ($test in @('fixed_fixture_arguments_are_strict','output_path_accepts_only_fresh_adjacent_directory','frame_oracle_rejects_blank_or_wrong_geometry')) {
+            if (@($lines | Where-Object { $_ -cmatch ('^test fixture_capture::tests::' + [regex]::Escape($test) + ' \.\.\. ok$') }).Count -ne 1) {
+              throw "Missing exact fixture regression: $test"
+            }
+          }
+          cargo +stable build --locked --release --features fixture-frame-export
+          if ($LASTEXITCODE -ne 0) { throw 'Fixture feature build failed' }
+          $expectedLabel = "v0.1.2-test.$env:GITHUB_RUN_ID$($env:GITHUB_RUN_ATTEMPT.PadLeft(4,'0'))"
+          $dest = New-Item -ItemType Directory -Path fixture-dist
+          $exe = Join-Path $dest.FullName 'fag-console-fixture.exe'
+          Copy-Item -LiteralPath target/release/fag-console.exe -Destination $exe
+          $bytes = [IO.File]::ReadAllBytes($exe)
+          if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4d -or $bytes[1] -ne 0x5a) { throw 'Fixture executable is not a PE' }
+          $pe = [BitConverter]::ToInt32($bytes,60)
+          if ($pe -lt 64 -or $pe -gt ($bytes.Length-26) -or [BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or
+              [BitConverter]::ToUInt16($bytes,$pe+4) -ne 0x8664 -or [BitConverter]::ToUInt16($bytes,$pe+24) -ne 0x20b) { throw 'Fixture executable is not Windows x64 PE32+' }
+          $raw = [Text.Encoding]::ASCII.GetString($bytes)
+          if (!$raw.Contains($expectedLabel) -or !$raw.Contains($env:HARBOR_FIXTURE_SOURCE) -or !$raw.Contains('--fixture-frame-export')) {
+            throw 'Missing internal fixture build identity'
+          }
+          # No arguments: must exit 2 promptly and never start the normal app.
+          $proc = Start-Process -FilePath $exe -WorkingDirectory $dest.FullName -PassThru
+          try {
+            if (!$proc.WaitForExit(5000)) { if (!$proc.HasExited) { $proc.Kill() }; throw 'Fixture artifact entered an unexpected app mode' }
+            if ($proc.ExitCode -ne 2) { throw 'Fixture artifact did not reject absent arguments' }
+          } finally { $proc.Dispose() }
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  fag-console-fixture.exe" | Set-Content -Encoding ascii (Join-Path $dest.FullName 'SHA256SUMS.txt')
+          $env:HARBOR_FIXTURE_SOURCE | Set-Content -Encoding ascii (Join-Path $dest.FullName 'SOURCE.txt')
+          $expectedLabel | Set-Content -Encoding ascii (Join-Path $dest.FullName 'BUILD_LABEL.txt')
+          'Internal synthetic diagnostic only; not a portable release or update asset.' | Set-Content -Encoding ascii (Join-Path $dest.FullName 'DIAGNOSTIC_ONLY.txt')
+          Copy-Item -LiteralPath LICENSE -Destination $dest.FullName
+      - uses: actions/upload-artifact@v4
+        if: ${{ env.HARBOR_FIXTURE_SOURCE != '' }}
+        with:
+          name: harbor-console-fixture-frame-${{ github.run_id }}-windows-x64-internal
+          path: fixture-dist/
+          if-no-files-found: error
+          retention-days: 7

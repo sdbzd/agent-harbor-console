@@ -232,6 +232,53 @@ pub fn show(
     (refresh, range_changed, heat_changed)
 }
 
+// Native-only screenshot cases render the actual production card functions, not imitations.
+#[cfg(all(windows, feature = "fixture-frame-export"))]
+pub(crate) fn fixture_day(ui: &mut Ui) {
+    let history = crate::gateway::UsageHistory::new(crate::kernel::repaint::repaint_fn(|| {}));
+    let usage = UsageView { range: DashboardRange::Day,
+        summary: crate::gateway::UsageSummary {
+            requests: 123_456, success: 111_234, errors: 12_222, total_tokens: 303_456_789,
+            reported_tokens: 300_000_000, estimated_tokens: 3_456_789,
+            ..Default::default()
+        }, ..Default::default()
+    };
+    usage_overview(ui, DashboardRange::Day, Some(&usage), &history, None);
+}
+
+#[cfg(all(windows, feature = "fixture-frame-export"))]
+fn synthetic_snapshot() -> Snapshot {
+    Snapshot { ok: true, version: "fixture".into(), total_requests: 303_000_000,
+        providers: vec![crate::gateway::ProviderView {
+            name: "synthetic-long-channel-with-explicit-provider-identity".into(),
+            computed_status: "healthy".into(), status: "healthy".into(),
+            available_keys: 3, total_keys: 4, models_count: 123, ..Default::default()
+        }], ..Default::default()
+    }
+}
+
+#[cfg(all(windows, feature = "fixture-frame-export"))]
+pub(crate) fn fixture_health(ui: &mut Ui) {
+    let snap = synthetic_snapshot();
+    let rtk = RtkView { enabled: true, attempted: 403_000_000, replaced: 100_000_000,
+        unchanged_or_failed: 303_000_000, saved_chars: 1_303_000_000, elapsed_ms: 1500,
+        requests: 83_000_000 };
+    resource_details(ui, &snap, Some(&rtk));
+}
+
+#[cfg(all(windows, feature = "fixture-frame-export"))]
+pub(crate) fn fixture_labels(ui: &mut Ui) {
+    let snap = synthetic_snapshot();
+    let usage = UsageView { models: vec![crate::gateway::ModelUsage {
+        model_id: "synthetic/very-long-reasoning-model-name-extended-example:fixture-only".into(),
+        provider: snap.providers[0].name.clone(), total_tokens: 303_456_789,
+        requests: 123_456, ..Default::default()
+    }], ..Default::default() };
+    channel_overview(ui, &snap);
+    ui.add_space(8.0);
+    model_distribution(ui, Some(&usage));
+}
+
 // ── ③ 统计范围 ───────────────────────────────────────────────────────
 
 /// Four summary scopes; activity heatmap has its own selector.

@@ -19,6 +19,7 @@ pub(super) fn tab_providers(
     circuits: Option<&Vec<CircuitView>>,
     act: &mut RoutesAction,
 ) {
+    let palette = palette_for_ui(ui);
     let open_circuits: Vec<&str> = circuits
         .map(|v| {
             v.iter()
@@ -28,62 +29,36 @@ pub(super) fn tab_providers(
         })
         .unwrap_or_default();
 
-    let w = ((ui.available_width() - 36.0) / 4.0).max(120.0);
-
-    // 行内间距归零：卡片间距由 add_space 精确控制，避免 item_spacing 叠加
-
-    ui.spacing_mut().item_spacing.x = 0.0;
-    ui.horizontal(|ui| {
-        stat_card(
-            ui,
-            w,
-            i18n::t("供应商"),
-            &snap.providers.len().to_string(),
-            i18n::t("个"),
-            TEXT,
-        );
-        ui.add_space(12.0);
-        stat_card(
-            ui,
-            w,
-            i18n::t("健康"),
-            &snap.healthy_count().to_string(),
-            i18n::t("个"),
-            GREEN,
-        );
-        ui.add_space(12.0);
-        stat_card(
-            ui,
-            w,
-            i18n::t("密钥可用"),
-            &format!("{} / {}", snap.key_available(), snap.key_total()),
-            "",
-            TEXT,
-        );
-        ui.add_space(12.0);
-        stat_card(
-            ui,
-            w,
-            i18n::t("熔断"),
-            &open_circuits.len().to_string(),
-            i18n::t("个"),
-            if open_circuits.is_empty() {
-                TEXT_MUTED
-            } else {
-                RED
-            },
-        );
-    });
+    let cards = [
+        (i18n::t("供应商"), snap.providers.len().to_string(), i18n::t("个").into(), palette.text),
+        (i18n::t("健康"), snap.healthy_count().to_string(), i18n::t("个").into(), palette.green),
+        (i18n::t("密钥可用"), format!("{} / {}", snap.key_available(), snap.key_total()), String::new(), palette.text),
+        (i18n::t("熔断"), open_circuits.len().to_string(), i18n::t("个").into(),
+            if open_circuits.is_empty() { palette.text_muted } else { palette.red }),
+    ];
+    // Same measured shared stat layout as the rest of the console; avoid a
+    // forced four-wide minimum and leaking zero spacing into following cards.
+    let cols = stat_columns(ui, &cards, egui::FontId::proportional(24.0), 30.0);
+    for row in cards.chunks(cols) {
+        ui.columns(cols, |columns| {
+            for (column,(label,value,sub,color)) in columns.iter_mut().zip(row) {
+                let width = column.available_width();
+                surface::stat_card(column,width,label,value,sub,*color);
+            }
+        });
+        ui.add_space(8.0);
+    }
     ui.add_space(12.0);
 
     if snap.providers.is_empty() {
-        card(ui, |ui| muted(ui, i18n::t("暂无供应商")));
+        skin::card(ui, |ui| skin::muted(ui, i18n::t("暂无供应商")));
         return;
     }
 
     for p in &snap.providers {
-        let (t, c) = provider_status_meta(&p.computed_status);
-        card(ui, |ui| {
+        let (t, old) = theme::provider_status_meta(&p.computed_status);
+        let c = route_status_ink(ui, old);
+        skin::card(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&p.name).size(13.5).strong());
@@ -93,14 +68,14 @@ pub(super) fn tab_providers(
                 ui.label(RichText::new(t).size(11.5).color(c));
                 ui.add_space(6.0);
                 if !p.type_name.is_empty() {
-                    badge(ui, &p.type_name);
+                    surface::badge(ui, &p.type_name, Tone::Neutral);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new(i18n::t("测试")).size(11.5).color(TEXT))
+                            egui::Button::new(RichText::new(i18n::t("测试")).size(11.5).color(palette.text))
                                 .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::new(1.0_f32, BORDER))
+                                .stroke(Stroke::new(1.0_f32, palette.border))
                                 .corner_radius(CornerRadius::same(6)),
                         )
                         .clicked()
@@ -110,9 +85,9 @@ pub(super) fn tab_providers(
                     ui.add_space(4.0);
                     if ui
                         .add(
-                            egui::Button::new(RichText::new(i18n::t("刷新")).size(11.5).color(TEXT))
+                            egui::Button::new(RichText::new(i18n::t("刷新")).size(11.5).color(palette.text))
                                 .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::new(1.0_f32, BORDER))
+                                .stroke(Stroke::new(1.0_f32, palette.border))
                                 .corner_radius(CornerRadius::same(6)),
                         )
                         .clicked()
@@ -123,17 +98,17 @@ pub(super) fn tab_providers(
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                kv(
+                skin::kv(
                     ui,
                     i18n::t("密钥"),
                     &format!("{}/{}", p.available_keys, p.total_keys),
                 );
                 ui.add_space(14.0);
-                kv(ui, i18n::t("模型"), &fmt_num(p.models_count));
+                skin::kv(ui, i18n::t("模型"), &fmt_num(p.models_count));
                 ui.add_space(14.0);
-                kv(ui, i18n::t("延迟"), &fmt_latency(p.latency_ms));
+                skin::kv(ui, i18n::t("延迟"), &fmt_latency(p.latency_ms));
                 ui.add_space(14.0);
-                kv(ui, i18n::t("优先级"), &p.priority.to_string());
+                skin::kv(ui, i18n::t("优先级"), &p.priority.to_string());
             });
             if !p.base_url.is_empty() {
                 ui.add_space(4.0);
@@ -142,7 +117,7 @@ pub(super) fn tab_providers(
                         RichText::new(&p.base_url)
                             .size(10.5)
                             .monospace()
-                            .color(TEXT_MUTED),
+                            .color(palette.text_muted),
                     )
                     .truncate(),
                 );
@@ -150,22 +125,23 @@ pub(super) fn tab_providers(
             if let Some(e) = &p.last_error {
                 ui.add_space(6.0);
                 Frame::new()
-                    .fill(Color32::from_rgb(0xFD, 0xF0, 0xEE))
+                    .fill(palette.secondary)
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(Margin::symmetric(8, 4))
                     .show(ui, |ui| {
-                        ui.add(Label::new(RichText::new(e).size(10.5).color(RED)).wrap());
+                        ui.add(Label::new(RichText::new(e).size(10.5).color(palette.red)).wrap());
                     });
             }
             // 密钥明细
             if !p.keys.is_empty() {
                 ui.add_space(8.0);
-                divider(ui);
+                skin::divider(ui);
                 ui.add_space(6.0);
                 let fixed = 90.0 + 90.0 + 90.0 + 90.0 + 90.0;
                 let key_w = (ui.available_width() - fixed - 12.0).max(150.0);
                 for k in &p.keys {
-                    let (st, sc) = key_status_meta(&k.status);
+                    let (st, old) = theme::key_status_meta(&k.status);
+                    let sc = route_status_ink(ui, old);
                     ui.horizontal(|ui| {
                         ui.add_space(4.0);
                         col(ui, key_w, |ui| {
@@ -179,7 +155,7 @@ pub(super) fn tab_providers(
                             ui.label(
                                 RichText::new(format!("{}✓ {}✗", k.success_count, k.fail_count))
                                     .size(10.5)
-                                    .color(TEXT_MUTED),
+                                    .color(palette.text_muted),
                             );
                         });
                         col(ui, 90.0, |ui| match (k.rpd_used, k.rpd_limit) {
@@ -187,14 +163,14 @@ pub(super) fn tab_providers(
                                 ui.label(
                                     RichText::new(format!("{used}/{lim}"))
                                         .size(10.5)
-                                        .color(TEXT_MUTED),
+                                        .color(palette.text_muted),
                                 );
                             }
-                            _ => muted(ui, "—"),
+                            _ => skin::muted(ui, "—"),
                         });
-                        col(ui, 90.0, |ui| muted(ui, &k.models_count.to_string()));
+                        col(ui, 90.0, |ui| skin::muted(ui, &k.models_count.to_string()));
                         col(ui, 90.0, |ui| {
-                            muted(ui, &ago(k.last_success_at.map(|x| x as i64)))
+                            skin::muted(ui, &ago(k.last_success_at.map(|x| x as i64)))
                         });
                     });
                 }

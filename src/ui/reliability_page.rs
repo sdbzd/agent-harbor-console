@@ -3,8 +3,9 @@
 
 use crate::kernel::i18n;
 use crate::gateway::{AnalysisView, AttemptView, CircuitView, DeploymentView, ErrRow, Snapshot};
-use crate::theme::*;
-use crate::widgets::*;
+use crate::theme::graphite::{self, palette_for_ui};
+use crate::ui::trace_page::observation_skin as skin;
+use crate::widgets::{*, surface::{self, Tone}};
 use egui::{
     Align, Color32, CornerRadius, Frame, Label, Layout, Margin, RichText, Sense, Stroke, Ui, Vec2,
 };
@@ -34,14 +35,7 @@ pub enum ReliabilityAction {
 
 /// 描边小按钮（行内操作）
 fn small_btn(ui: &mut Ui, text: &str) -> egui::Response {
-    compact(ui, |ui| {
-        ui.add(
-            egui::Button::new(RichText::new(text).size(11.0).color(TEXT_MUTED))
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::new(1.0_f32, BORDER))
-                .corner_radius(CornerRadius::same(4)),
-        )
-    })
+    compact(ui, |ui| surface::small_button(ui, text))
 }
 
 pub fn show(
@@ -55,6 +49,22 @@ pub fn show(
     loading: bool,
     rui: &mut ReliabilityUi,
 ) -> ReliabilityAction {
+    graphite::page(ui, |ui| show_surface(ui, snap, analysis, circuits, deployments, attempts, errors, loading, rui))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_surface(
+    ui: &mut Ui,
+    snap: &Snapshot,
+    analysis: Option<&AnalysisView>,
+    circuits: Option<&Vec<CircuitView>>,
+    deployments: Option<&Vec<DeploymentView>>,
+    attempts: Option<&Vec<AttemptView>>,
+    errors: Option<&Vec<ErrRow>>,
+    loading: bool,
+    rui: &mut ReliabilityUi,
+) -> ReliabilityAction {
+    let p = palette_for_ui(ui);
     let mut refresh = false;
     let mut cb: Option<CbAction> = None;
     Frame::new()
@@ -66,30 +76,21 @@ pub fn show(
             ..Default::default()
         })
         .show(ui, |ui| {
-            page_header(
+            skin::page_header(
                 ui,
                 i18n::t("可靠性"),
                 i18n::t("回退链、熔断器与上游错误分析"),
                 |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(i18n::t("刷新")).size(12.5).color(Color32::WHITE),
-                            )
-                            .fill(PRIMARY)
-                            .corner_radius(CornerRadius::same(6)),
-                        )
-                        .clicked()
-                    {
+                    if skin::primary_button(ui, i18n::t("刷新")).clicked() {
                         refresh = true;
                     }
                     if loading {
-                        ui.label(RichText::new(i18n::t("加载中…")).small().color(TEXT_MUTED));
+                        ui.label(RichText::new(i18n::t("加载中…")).small().color(p.text_muted));
                     }
                 },
             );
             ui.add_space(10.0);
-            rui.tab = segmented(ui, &[i18n::t("分析"), i18n::t("熔断器"), i18n::t("部署状态"), i18n::t("尝试记录")], rui.tab);
+            rui.tab = skin::segmented(ui, &[i18n::t("分析"), i18n::t("熔断器"), i18n::t("部署状态"), i18n::t("尝试记录")], rui.tab);
             ui.add_space(10.0);
 
             egui::ScrollArea::vertical()
@@ -108,6 +109,21 @@ pub fn show(
         Some(a) => ReliabilityAction::Cb(a),
         None if refresh => ReliabilityAction::Refresh,
         None => ReliabilityAction::None,
+    }
+}
+
+// Use the existing measured grid and shared scope-aware stat cards with the
+// actual theme's semantic inks (including contrast-safe light status colors).
+fn reliability_stats(ui: &mut Ui, cards: &[(&str, String, String, Color32)]) {
+    let cols = stat_columns(ui, cards, egui::FontId::proportional(24.0), 30.0);
+    for row in cards.chunks(cols) {
+        ui.columns(cols, |columns| {
+            for (column, (label, value, sub, color)) in columns.iter_mut().zip(row) {
+                let width = column.available_width();
+                surface::stat_card(column, width, label, value, sub, *color);
+            }
+        });
+        ui.add_space(8.0);
     }
 }
 
@@ -133,68 +149,69 @@ fn bounded_analysis_rows(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
 }
 
 fn tab_analysis(ui: &mut Ui, snap: &Snapshot, a: Option<&AnalysisView>) {
+    let p = palette_for_ui(ui);
     let cards = match a {
         Some(a) => [
-            (i18n::t("总尝试"), fmt_num(a.total_attempts), i18n::t("次").into(), TEXT),
-            (i18n::t("成功"), fmt_num(a.successful_attempts), i18n::t("次").into(), GREEN),
+            (i18n::t("总尝试"), fmt_num(a.total_attempts), i18n::t("次").into(), p.text),
+            (i18n::t("成功"), fmt_num(a.successful_attempts), i18n::t("次").into(), p.green),
             (i18n::t("失败"), fmt_num(a.failed_attempts), i18n::t("次").into(),
-                if a.failed_attempts > 0 { RED } else { TEXT_MUTED }),
+                if a.failed_attempts > 0 { p.red } else { p.text_muted }),
             (i18n::t("回退率"), format!("{:.1}%", if a.total_attempts > 0 {
                 a.fallback_attempts as f64 / a.total_attempts as f64 * 100.0
-            } else { 0.0 }), i18n::tf("{} 次回退", &[&a.fallback_attempts]), AMBER),
+            } else { 0.0 }), i18n::tf("{} 次回退", &[&a.fallback_attempts]), p.amber),
         ],
         None => [
-            (i18n::t("总尝试"), "—".into(), String::new(), TEXT_MUTED),
-            (i18n::t("成功"), "—".into(), String::new(), TEXT_MUTED),
-            (i18n::t("失败"), "—".into(), String::new(), TEXT_MUTED),
-            (i18n::t("回退率"), "—".into(), String::new(), TEXT_MUTED),
+            (i18n::t("总尝试"), "—".into(), String::new(), p.text_muted),
+            (i18n::t("成功"), "—".into(), String::new(), p.text_muted),
+            (i18n::t("失败"), "—".into(), String::new(), p.text_muted),
+            (i18n::t("回退率"), "—".into(), String::new(), p.text_muted),
         ],
     };
-    stat_grid(ui, &cards);
+    reliability_stats(ui, &cards);
     ui.add_space(14.0);
 
     // Content-height cards keep the hot-deployment table close; only dense lists scroll.
     let errors = |ui: &mut Ui| {
-        crate::widgets::section_card(ui, |ui| {
-            section_title(ui, i18n::t("错误分类"), i18n::t("按上游返回归类"));
+        skin::section_card(ui, |ui| {
+            skin::section_title(ui, i18n::t("错误分类"), i18n::t("按上游返回归类"));
             ui.add_space(8.0);
             match a {
                 Some(a) if !a.top_error_categories.is_empty() => {
                     let max = a.top_error_categories.iter().map(|(_, n)| *n).max().unwrap_or(0) as f32;
                     bounded_analysis_rows(ui, "reliability_error_categories", |ui| {
                         for (k, n) in &a.top_error_categories {
-                            ui.scope(|ui| hbar(ui, k, *n as f32, max, RED)).response.on_hover_text(k);
+                            ui.scope(|ui| skin::hbar(ui, k, *n as f32, max, p.red)).response.on_hover_text(k);
                         }
                     });
                 }
-                _ => muted(ui, i18n::t("暂无错误记录")),
+                _ => skin::muted(ui, i18n::t("暂无错误记录")),
             }
         });
     };
     let recommendations = |ui: &mut Ui| {
-        crate::widgets::section_card(ui, |ui| {
-            section_title(ui, i18n::t("修复建议"), i18n::t("网关自动生成"));
+        skin::section_card(ui, |ui| {
+            skin::section_title(ui, i18n::t("修复建议"), i18n::t("网关自动生成"));
             ui.add_space(6.0);
             bounded_analysis_rows(ui, "repair_recommendations", |ui| {
                 match a {
                     Some(a) if !a.recommendations.is_empty() => {
                         for r in &a.recommendations {
                             ui.horizontal_top(|ui| {
-                                ui.label(RichText::new("•").color(BLUE));
-                                ui.add(Label::new(RichText::new(r).size(12.0).color(TEXT)).wrap());
+                                ui.label(RichText::new("•").color(p.blue));
+                                ui.add(Label::new(RichText::new(r).size(12.0).color(p.text)).wrap());
                             });
                             ui.add_space(3.0);
                         }
                     }
-                    _ => muted(ui, i18n::t("暂无建议")),
+                    _ => skin::muted(ui, i18n::t("暂无建议")),
                 }
             });
-            divider(ui);
+            skin::divider(ui);
             ui.add_space(5.0);
-            section_title(ui, i18n::t("网关累计"), i18n::t("来自 /admin/status"));
+            skin::section_title(ui, i18n::t("网关累计"), i18n::t("来自 /admin/status"));
             ui.horizontal_wrapped(|ui| {
-                kv(ui, i18n::t("总请求"), &fmt_num(snap.total_requests));
-                kv(ui, i18n::t("总错误"), &fmt_num(snap.total_errors));
+                skin::kv(ui, i18n::t("总请求"), &fmt_num(snap.total_requests));
+                skin::kv(ui, i18n::t("总错误"), &fmt_num(snap.total_errors));
             });
         });
     };
@@ -208,13 +225,13 @@ fn tab_analysis(ui: &mut Ui, snap: &Snapshot, a: Option<&AnalysisView>) {
     ui.add_space(14.0);
 
     // ── 热点部署 ──
-    card(ui, |ui| {
+    skin::card(ui, |ui| {
         ui.set_width(ui.available_width());
-        section_title(ui, i18n::t("热点部署"), i18n::t("失败次数最多的 部署 / 模型 / 密钥"));
+        skin::section_title(ui, i18n::t("热点部署"), i18n::t("失败次数最多的 部署 / 模型 / 密钥"));
         ui.add_space(8.0);
         let hot = a.map(|x| x.hot_deployments.clone()).unwrap_or_default();
         if hot.is_empty() {
-            muted(ui, i18n::t("暂无热点部署"));
+            skin::muted(ui, i18n::t("暂无热点部署"));
             return;
         }
         let w = ui.available_width();
@@ -227,7 +244,7 @@ fn tab_analysis(ui: &mut Ui, snap: &Snapshot, a: Option<&AnalysisView>) {
         .header(30.0, |mut h| {
             for t in [i18n::t("部署"), i18n::t("供应商"), i18n::t("模型"), i18n::t("尝试"), i18n::t("失败"), i18n::t("错误分类")] {
                 h.col(|ui| {
-                    ui.label(RichText::new(t).size(12.0).strong().color(TEXT));
+                    ui.label(RichText::new(t).size(12.0).strong().color(p.text));
                 });
             }
         })
@@ -243,24 +260,19 @@ fn tab_analysis(ui: &mut Ui, snap: &Snapshot, a: Option<&AnalysisView>) {
                 row.col(|ui| {
                     ui.add(Label::new(RichText::new(&h.model_id).size(11.5)).truncate()).on_hover_text(&h.model_id);
                 });
-                row.col(|ui| muted(ui, &fmt_num(h.attempts)));
+                row.col(|ui| skin::muted(ui, &fmt_num(h.attempts)));
                 row.col(|ui| {
                     ui.label(
                         RichText::new(fmt_num(h.failures))
                             .size(11.5)
-                            .color(if h.failures > 0 { RED } else { TEXT_MUTED }),
+                            .color(if h.failures > 0 { p.red } else { p.text_muted }),
                     );
                 });
                 row.col(|ui| {
                     if h.last_error_category.is_empty() {
-                        muted(ui, "—");
+                        skin::muted(ui, "—");
                     } else {
-                        badge_color(
-                            ui,
-                            &h.last_error_category,
-                            Color32::from_rgb(0xFD, 0xF0, 0xEE),
-                            RED,
-                        );
+                        surface::badge(ui, &h.last_error_category, Tone::Error);
                     }
                 });
             });
@@ -271,24 +283,25 @@ fn tab_analysis(ui: &mut Ui, snap: &Snapshot, a: Option<&AnalysisView>) {
 // ── 熔断器 ───────────────────────────────────────────────────────────
 
 fn tab_circuits(ui: &mut Ui, circuits: Option<&Vec<CircuitView>>, act: &mut Option<CbAction>) {
+    let p = palette_for_ui(ui);
     let list = circuits.map(|v| v.as_slice()).unwrap_or(&[]);
     let open = list.iter().filter(|c| c.state == "open").count();
     let half = list.iter().filter(|c| c.state == "half_open").count();
-    stat_grid(ui, &[
-        (i18n::t("熔断器"), fmt_num(list.len() as u64), i18n::t("个").into(), TEXT),
+    reliability_stats(ui, &[
+        (i18n::t("熔断器"), fmt_num(list.len() as u64), i18n::t("个").into(), p.text),
         (i18n::t("已打开"), fmt_num(open as u64), i18n::t("个").into(),
-            if open > 0 { RED } else { TEXT_MUTED }),
+            if open > 0 { p.red } else { p.text_muted }),
         (i18n::t("半开"), fmt_num(half as u64), i18n::t("个").into(),
-            if half > 0 { AMBER } else { TEXT_MUTED }),
+            if half > 0 { p.amber } else { p.text_muted }),
         (i18n::t("已关闭"), fmt_num(list.len().saturating_sub(open + half) as u64),
-            i18n::t("个").into(), GREEN),
+            i18n::t("个").into(), p.green),
     ]);
     ui.add_space(14.0);
 
-    card(ui, |ui| {
+    skin::card(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            section_title(ui, i18n::t("熔断器状态"), i18n::t("来源 /admin/circuit-breakers"));
+            skin::section_title(ui, i18n::t("熔断器状态"), i18n::t("来源 /admin/circuit-breakers"));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if !list.is_empty() && small_btn(ui, i18n::t("全部重置")).clicked() {
                     *act = Some(CbAction::ResetAll);
@@ -297,14 +310,14 @@ fn tab_circuits(ui: &mut Ui, circuits: Option<&Vec<CircuitView>>, act: &mut Opti
         });
         ui.add_space(8.0);
         if list.is_empty() {
-            muted(ui, i18n::t("当前没有熔断器（或全部处于关闭状态）"));
+            skin::muted(ui, i18n::t("当前没有熔断器（或全部处于关闭状态）"));
             return;
         }
         compact_data_table(ui, "rel_cb", &[Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::remainder()], 30.0, list.len(), 420.0)
             .header(30.0, |mut h| {
                 for t in [i18n::t("键"), i18n::t("状态"), i18n::t("失败次数"), i18n::t("说明"), i18n::t("操作")] {
                     h.col(|ui| {
-                        ui.label(RichText::new(t).size(12.0).strong().color(TEXT));
+                        ui.label(RichText::new(t).size(12.0).strong().color(p.text));
                     });
                 }
             })
@@ -312,18 +325,18 @@ fn tab_circuits(ui: &mut Ui, circuits: Option<&Vec<CircuitView>>, act: &mut Opti
                 body.rows(30.0, list.len(), |mut row| {
                     let c = &list[row.index()];
                     let (st, tone) = match c.state.as_str() {
-                        "open" => (i18n::t("已打开"), RED),
-                        "half_open" => (i18n::t("半开"), AMBER),
-                        "closed" => (i18n::t("已关闭"), GREEN),
-                        _ => (c.state.as_str(), GRAY),
+                        "open" => (i18n::t("已打开"), Tone::Error),
+                        "half_open" => (i18n::t("半开"), Tone::Warning),
+                        "closed" => (i18n::t("已关闭"), Tone::Success),
+                        _ => (c.state.as_str(), Tone::Neutral),
                     };
                     row.col(|ui| {
                         ui.add(Label::new(RichText::new(&c.key).size(11.5).monospace()).truncate());
                     });
-                    row.col(|ui| status_text(ui, st, tone));
-                    row.col(|ui| muted(ui, &fmt_num(c.failure_count)));
+                    row.col(|ui| surface::status(ui, st, tone));
+                    row.col(|ui| skin::muted(ui, &fmt_num(c.failure_count)));
                     row.col(|ui| {
-                        muted(
+                        skin::muted(
                             ui,
                             if c.state == "open" {
                                 i18n::t("上游持续失败，暂停调用")
@@ -350,25 +363,26 @@ fn tab_circuits(ui: &mut Ui, circuits: Option<&Vec<CircuitView>>, act: &mut Opti
 // ── 部署 ─────────────────────────────────────────────────────────────
 
 fn tab_deployments(ui: &mut Ui, deployments: Option<&Vec<DeploymentView>>) {
+    let p = palette_for_ui(ui);
     let list = deployments.map(|v| v.as_slice()).unwrap_or(&[]);
     let cooling = list.iter().filter(|d| d.in_cooldown()).count();
     let total_err: u64 = list.iter().map(|d| d.error_count).sum();
-    stat_grid(ui, &[
-        (i18n::t("部署总数"), fmt_num(list.len() as u64), i18n::t("个").into(), TEXT),
+    reliability_stats(ui, &[
+        (i18n::t("部署总数"), fmt_num(list.len() as u64), i18n::t("个").into(), p.text),
         (i18n::t("冷却中"), fmt_num(cooling as u64), i18n::t("个").into(),
-            if cooling > 0 { AMBER } else { TEXT_MUTED }),
+            if cooling > 0 { p.amber } else { p.text_muted }),
         (i18n::t("累计错误"), fmt_num(total_err), i18n::t("次").into(),
-            if total_err > 0 { RED } else { TEXT_MUTED }),
-        (i18n::t("数据源"), "deployments".into(), String::new(), TEXT_MUTED),
+            if total_err > 0 { p.red } else { p.text_muted }),
+        (i18n::t("数据源"), "deployments".into(), String::new(), p.text_muted),
     ]);
     ui.add_space(14.0);
 
-    card(ui, |ui| {
+    skin::card(ui, |ui| {
         ui.set_width(ui.available_width());
-        section_title(ui, i18n::t("部署状态"), i18n::t("成功 / 失败计数与连续失败"));
+        skin::section_title(ui, i18n::t("部署状态"), i18n::t("成功 / 失败计数与连续失败"));
         ui.add_space(8.0);
         if list.is_empty() {
-            muted(ui, i18n::t("暂无部署记录"));
+            skin::muted(ui, i18n::t("暂无部署记录"));
             return;
         }
         compact_data_table(
@@ -389,7 +403,7 @@ fn tab_deployments(ui: &mut Ui, deployments: Option<&Vec<DeploymentView>>) {
                 i18n::t("最近成功"),
             ] {
                 h.col(|ui| {
-                    ui.label(RichText::new(t).size(12.0).strong().color(TEXT));
+                    ui.label(RichText::new(t).size(12.0).strong().color(p.text));
                 });
             }
         })
@@ -397,11 +411,11 @@ fn tab_deployments(ui: &mut Ui, deployments: Option<&Vec<DeploymentView>>) {
             body.rows(30.0, list.len(), |mut row| {
                 let d = &list[row.index()];
                 let (t, c) = if d.in_cooldown() {
-                    (i18n::t("冷却中"), AMBER)
+                    (i18n::t("冷却中"), Tone::Warning)
                 } else if d.consecutive_failures > 0 {
-                    (i18n::t("降级"), RED)
+                    (i18n::t("降级"), Tone::Error)
                 } else {
-                    (i18n::t("正常"), GREEN)
+                    (i18n::t("正常"), Tone::Success)
                 };
                 row.col(|ui| {
                     ui.add(Label::new(RichText::new(&d.provider).size(12.5)).truncate());
@@ -415,17 +429,17 @@ fn tab_deployments(ui: &mut Ui, deployments: Option<&Vec<DeploymentView>>) {
                             .truncate(),
                     );
                 });
-                row.col(|ui| muted(ui, &fmt_num(d.success_count)));
+                row.col(|ui| skin::muted(ui, &fmt_num(d.success_count)));
                 row.col(|ui| {
                     ui.label(
                         RichText::new(fmt_num(d.error_count))
                             .size(11.5)
-                            .color(if d.error_count > 0 { RED } else { TEXT_MUTED }),
+                            .color(if d.error_count > 0 { p.red } else { p.text_muted }),
                     );
                 });
-                row.col(|ui| muted(ui, &fmt_num(d.consecutive_failures)));
-                row.col(|ui| status_text(ui, t, c));
-                row.col(|ui| muted(ui, &ago(d.last_success_at)));
+                row.col(|ui| skin::muted(ui, &fmt_num(d.consecutive_failures)));
+                row.col(|ui| surface::status(ui, t, c));
+                row.col(|ui| skin::muted(ui, &ago(d.last_success_at)));
             });
         });
     });
@@ -439,6 +453,7 @@ fn tab_attempts(
     errors: Option<&Vec<ErrRow>>,
     rui: &mut ReliabilityUi,
 ) {
+    let p = palette_for_ui(ui);
     let all = attempts.map(|v| v.as_slice()).unwrap_or(&[]);
     let q = rui.search.trim().to_lowercase();
     let list: Vec<&AttemptView> = all
@@ -463,12 +478,12 @@ fn tab_attempts(
             rui.only_fail = only;
         }
         ui.add_space(6.0);
-        if outline_button(ui, i18n::t("清空")).clicked() {
+        if skin::outline_button(ui, i18n::t("清空")).clicked() {
             rui.search.clear();
             rui.only_fail = false;
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            muted(ui, &i18n::tf("{} / {} 条", &[&list.len(), &all.len()]));
+            skin::muted(ui, &i18n::tf("{} / {} 条", &[&list.len(), &all.len()]));
         });
     });
     ui.add_space(8.0);
@@ -476,15 +491,15 @@ fn tab_attempts(
     // 错误聚合
     if let Some(errs) = errors {
         if !errs.is_empty() {
-            card(ui, |ui| {
+            skin::card(ui, |ui| {
                 ui.set_width(ui.available_width());
-                section_title(ui, i18n::t("错误聚合"), i18n::t("按 分类 / 供应商 / 模型 分组"));
+                skin::section_title(ui, i18n::t("错误聚合"), i18n::t("按 分类 / 供应商 / 模型 分组"));
                 ui.add_space(8.0);
                 compact_data_table(ui, "rel_err", &[Column::auto(), Column::auto(), Column::auto(), Column::remainder()], 28.0, errs.len().min(20), 300.0)
                     .header(28.0, |mut h| {
                         for t in [i18n::t("分类"), i18n::t("供应商"), i18n::t("模型"), i18n::t("次数")] {
                             h.col(|ui| {
-                                ui.label(RichText::new(t).size(12.0).strong().color(TEXT));
+                                ui.label(RichText::new(t).size(12.0).strong().color(p.text));
                             });
                         }
                     })
@@ -492,12 +507,7 @@ fn tab_attempts(
                         body.rows(28.0, errs.len().min(20), |mut row| {
                             let e = &errs[row.index()];
                             row.col(|ui| {
-                                badge_color(
-                                    ui,
-                                    &e.category,
-                                    Color32::from_rgb(0xFD, 0xF0, 0xEE),
-                                    RED,
-                                );
+                                surface::badge(ui, &e.category, Tone::Error);
                             });
                             row.col(|ui| {
                                 ui.add(
@@ -509,7 +519,7 @@ fn tab_attempts(
                                     Label::new(RichText::new(&e.model_id).size(11.5)).truncate(),
                                 );
                             });
-                            row.col(|ui| muted(ui, &fmt_num(e.total)));
+                            row.col(|ui| skin::muted(ui, &fmt_num(e.total)));
                         });
                     });
             });
@@ -518,12 +528,12 @@ fn tab_attempts(
     }
 
     // 尝试记录
-    card(ui, |ui| {
+    skin::card(ui, |ui| {
         ui.set_width(ui.available_width());
-        section_title(ui, i18n::t("尝试记录"), i18n::t("最近 200 条（/admin/metadata/attempts）"));
+        skin::section_title(ui, i18n::t("尝试记录"), i18n::t("最近 200 条（/admin/metadata/attempts）"));
         ui.add_space(8.0);
         if list.is_empty() {
-            muted(ui, i18n::t("暂无尝试记录"));
+            skin::muted(ui, i18n::t("暂无尝试记录"));
             return;
         }
         compact_data_table(
@@ -544,7 +554,7 @@ fn tab_attempts(
                 i18n::t("时间"),
             ] {
                 h.col(|ui| {
-                    ui.label(RichText::new(t).size(12.0).strong().color(TEXT));
+                    ui.label(RichText::new(t).size(12.0).strong().color(p.text));
                 });
             }
         })
@@ -552,9 +562,9 @@ fn tab_attempts(
             body.rows(30.0, list.len(), |mut row| {
                 let a = list[row.index()];
                 let (t, c) = if a.success {
-                    (i18n::t("成功"), GREEN)
+                    (i18n::t("成功"), Tone::Success)
                 } else {
-                    (i18n::t("失败"), RED)
+                    (i18n::t("失败"), Tone::Error)
                 };
                 row.col(|ui| {
                     ui.add(Label::new(RichText::new(&a.provider).size(12.5)).truncate());
@@ -568,12 +578,12 @@ fn tab_attempts(
                             .truncate(),
                     );
                 });
-                row.col(|ui| status_text(ui, t, c));
+                row.col(|ui| surface::status(ui, t, c));
                 row.col(|ui| {
                     if a.fallback {
-                        badge(ui, i18n::t("回退"));
+                        surface::badge(ui, i18n::t("回退"), Tone::Neutral);
                     } else {
-                        muted(ui, "—");
+                        skin::muted(ui, "—");
                     }
                 });
                 row.col(|ui| {
@@ -584,20 +594,20 @@ fn tab_attempts(
                                 .unwrap_or_else(|| "—".into()),
                         )
                         .size(11.5)
-                        .color(TEXT_MUTED),
+                        .color(p.text_muted),
                     );
                 });
                 row.col(|ui| {
                     if a.error_category.is_empty() {
-                        muted(ui, "—");
+                        skin::muted(ui, "—");
                     } else {
                         ui.add(
-                            Label::new(RichText::new(&a.error_category).size(11.5).color(RED))
+                            Label::new(RichText::new(&a.error_category).size(11.5).color(p.red))
                                 .truncate(),
                         );
                     }
                 });
-                let (_, resp) = row.col(|ui| muted(ui, &ago(Some(a.created_at))));
+                let (_, resp) = row.col(|ui| skin::muted(ui, &ago(Some(a.created_at))));
                 if !a.error_message.is_empty() {
                     resp.on_hover_text(&a.error_message);
                 }
@@ -609,13 +619,14 @@ fn tab_attempts(
 /// 页内错误提示（供其他页面复用）
 #[allow(dead_code)]
 pub fn err_banner(ui: &mut Ui, e: &str) {
+    let p = palette_for_ui(ui);
     Frame::new()
-        .fill(Color32::from_rgb(0xFD, 0xF0, 0xEE))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0xF0, 0xC8, 0xC2)))
+        .fill(p.secondary)
+        .stroke(Stroke::new(1.0_f32, p.red))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(12, 6))
         .show(ui, |ui| {
-            ui.label(RichText::new(i18n::tf("加载失败：{}", &[&e])).small().color(RED));
+            ui.label(RichText::new(i18n::tf("加载失败：{}", &[&e])).small().color(p.red));
         });
 }
 
@@ -714,4 +725,113 @@ mod compact_reliability_tests {
             }
         }
     }
+    #[test]
+    fn reliability_actual_surface_theme_keeps_metrics_errors_unknown_and_dense_rows() {
+        use crate::widgets::surface_paint_test_support as paint;
+        fn contrast(a: Color32, b: Color32) -> f64 {
+            let l = |c: Color32| {
+                let lin = |v: u8| {
+                    let x = f64::from(v) / 255.0;
+                    if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+                };
+                0.2126*lin(c.r()) + 0.7152*lin(c.g()) + 0.0722*lin(c.b())
+            };
+            (l(a).max(l(b)) + 0.05) / (l(a).min(l(b)) + 0.05)
+        }
+        fn exact_text_count(shapes: &[egui::epaint::ClippedShape], text: &str) -> usize {
+            fn count(shape: &egui::Shape, text: &str) -> usize {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == text => 1,
+                    egui::Shape::Vec(children) => children.iter().map(|s| count(s, text)).sum(),
+                    _ => 0,
+                }
+            }
+            shapes.iter().map(|s| count(&s.shape, text)).sum()
+        }
+        for dark in [false, true] {
+            for width in [1600.0, 900.0] {
+                let ctx = paint::context(dark);
+                let p = graphite::palette(&ctx);
+                for ink in [p.text, p.text_muted, p.red, p.green, p.amber] {
+                    assert!(contrast(ink, p.card) >= 4.5, "card ink lacks contrast: {ink:?}, dark={dark}");
+                }
+                assert!(contrast(p.red, p.secondary) >= 4.5, "error badge ink lacks contrast");
+                assert!(contrast(p.on_accent, p.primary) >= 4.5, "primary action ink lacks contrast");
+                let snap = Snapshot {ok:true,total_requests:77,total_errors:9,..Default::default()};
+                for n in [1usize, 30] {
+                    let mut a = fixture(n);
+                    a.hot_deployments[0].last_error_category = "fixture-hot-error".into();
+                    let circuits = (0..n).map(|i| CircuitView {
+                        key: format!("c-{i:02}"), state: if i == 0 {"fixture-unknown".into()} else {"open".into()},
+                        failure_count: i as u64 + 2,
+                    }).collect::<Vec<_>>();
+                    let deployments = (0..n).map(|i| DeploymentView {
+                        provider: format!("p-{i:02}"), model_id: format!("m-{i:02}"),
+                        key_id: "test-key".into(), success_count: 19, error_count: 2, consecutive_failures: 1,
+                        ..Default::default()
+                    }).collect::<Vec<_>>();
+                    let attempts = (0..n).map(|i| AttemptView {
+                        id: i as u64, provider: format!("a-{i:02}"), model_id: format!("m-{i:02}"),
+                        key_id: "test-key".into(), success: false, fallback: true, http_status: None,
+                        error_category: format!("attempt-error-{i:02}"), created_at: 1, ..Default::default()
+                    }).collect::<Vec<_>>();
+                    let errors = vec![ErrRow {category:"fixture-aggregate-error".into(),
+                        provider:"p".into(),model_id:"m".into(),total:7}];
+                    for tab in 0..4 {
+                        let mut rui = ReliabilityUi {tab,..Default::default()};
+                        let render = |rui: &mut ReliabilityUi| ctx.run_ui(egui::RawInput {
+                            screen_rect:Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width,1400.0))),
+                            ..Default::default()
+                        }, |ui| {
+                            // The real public entry must install its own theme
+                            // and leave the host's local style untouched.
+                            let was_dark = graphite::is_graphite_ui(ui);
+                            assert!(matches!(show(ui,&snap,Some(&a),Some(&circuits),Some(&deployments),
+                                Some(&attempts),Some(&errors),false,rui), ReliabilityAction::None));
+                            assert_eq!(graphite::is_graphite_ui(ui),was_dark);
+                        });
+                        let _ = render(&mut rui);
+                        let frame = render(&mut rui);
+                        paint::assert_fill(&frame.shapes,p.bg);
+                        paint::assert_fill(&frame.shapes,p.card);
+                        paint::assert_ink(&frame.shapes,i18n::t("可靠性"),p.text);
+                        paint::assert_ink(&frame.shapes,i18n::t("刷新"),p.on_accent);
+                        match tab {
+                            0 => {
+                                for (label, ink) in [("1,303,000,000",p.text),("1,302,000,000",p.green),
+                                    ("1,000,000",p.red),("repair-00",p.text),("fixture-hot-error",p.red)] {
+                                    paint::assert_ink(&frame.shapes,label,ink);
+                                }
+                            }
+                            1 => {
+                                paint::assert_ink(&frame.shapes,"fixture-unknown",p.text_muted);
+                                paint::assert_ink(&frame.shapes,i18n::t("全部重置"),p.text);
+                                paint::assert_ink(&frame.shapes,i18n::t("强制打开"),p.text);
+                            }
+                            2 => paint::assert_ink(&frame.shapes,i18n::t("降级"),p.red),
+                            _ => {
+                                paint::assert_ink(&frame.shapes,"fixture-aggregate-error",p.red);
+                                paint::assert_ink(&frame.shapes,"attempt-error-00",p.red);
+                                paint::assert_ink(&frame.shapes,i18n::t("失败"),p.red);
+                                paint::assert_ink(&frame.shapes,i18n::t("回退"),p.text_muted);
+                                // A missing HTTP status is an em dash, never zero.
+                                paint::assert_ink(&frame.shapes,"—",p.text_muted);
+                            }
+                        }
+                    }
+                }
+                let mut rui = ReliabilityUi::default();
+                let missing = ctx.run_ui(egui::RawInput {
+                    screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(width,1400.0))),
+                    ..Default::default()
+                }, |ui| {
+                    assert!(matches!(show(ui,&snap,None,None,None,None,None,false,&mut rui),ReliabilityAction::None));
+                });
+                assert_eq!(exact_text_count(&missing.shapes,"—"),4, "unknown analysis metrics changed to a number");
+                paint::assert_ink(&missing.shapes,"—",p.text_muted);
+                assert_eq!(exact_text_count(&missing.shapes,"0.0%"),0,"unknown analysis fabricated a zero rate");
+            }
+        }
+    }
+
 }

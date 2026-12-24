@@ -317,6 +317,47 @@ fn catalog_summary(providers: &std::collections::BTreeMap<&str, CatalogHealth>) 
     (available, unknown)
 }
 
+// Catalog evidence only; no inference about runtime dispatch readiness.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CatalogCoverage {
+    All,
+    Some,
+    NoneReady,
+    Unknown,
+}
+
+fn catalog_coverage(ready: usize, unknown: usize, total: usize) -> CatalogCoverage {
+    if total == 0 || (ready == 0 && unknown > 0) {
+        CatalogCoverage::Unknown
+    } else if ready == total {
+        CatalogCoverage::All
+    } else if ready > 0 {
+        CatalogCoverage::Some
+    } else {
+        CatalogCoverage::NoneReady
+    }
+}
+
+fn catalog_coverage_label(coverage: CatalogCoverage) -> &'static str {
+    match coverage {
+        CatalogCoverage::All => ctl_text("全部", "All"),
+        CatalogCoverage::Some => ctl_text("部分", "Partial"),
+        CatalogCoverage::NoneReady => ctl_text("无可用", "None"),
+        CatalogCoverage::Unknown => ctl_text("未知", "Unknown"),
+    }
+}
+
+const CATALOG_HEADER_H: f32 = 28.0;
+const CATALOG_ROW_H: f32 = 33.0;
+
+// A scroll child can have infinite available_height. Measure its visible
+// clip and preceding content instead. Reserve the selected details card;
+// a short window retains outer scrolling rather than hiding controls.
+fn catalog_body_limit(viewport: f32, preceding: f32, inspected: bool) -> f32 {
+    let inspection = if inspected { 224.0 } else { 0.0 };
+    (viewport - preceding - CATALOG_HEADER_H - 32.0 - inspection).max(120.0)
+}
+
 fn catalog_status_text(status: CatalogHealth) -> &'static str {
     match status {
         CatalogHealth::Ready => ctl_text("目录可用", "Catalog available"),
@@ -329,6 +370,8 @@ fn show_catalog(ui: &mut Ui, models: &[ModelView], loading: bool, err: Option<&s
     let palette = crate::theme::graphite::palette(ui.ctx());
     let mut action = ModelsAction::None;
     page_v(ui, egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible, |ui| {
+        let viewport = ui.clip_rect().height();
+        let page_top = ui.cursor().top();
         control_heading(ui, ctl_text("模型管理", "Model management"), "", |ui| {
             if ui.add_enabled(!loading, egui::Button::new(i18n::t("刷新"))).clicked() { action = ModelsAction::Refresh; }
             if ui.button(ctl_text("渠道明细与放行", "Deployments & allowlist")).clicked() { mui.deployments_view = true; }
@@ -360,13 +403,13 @@ fn show_catalog(ui: &mut Ui, models: &[ModelView], loading: bool, err: Option<&s
         let cols = if wide {
             vec![Column::remainder(), Column::initial(108.0), Column::initial(180.0)]
         } else {
-            vec![Column::remainder(), Column::initial(110.0)]
+            vec![Column::remainder(), Column::initial(128.0)]
         };
-        const CATALOG_HEADER_H: f32 = 28.0;
-        const CATALOG_ROW_H: f32 = 33.0;
-        let table_height = if mui.inspected_id.is_some() { 390.0 } else { 540.0 };
+        // A filtered-out selection does not render the inspection card.
+        let has_inspection = mui.inspected_id.as_deref().is_some_and(|id| groups.contains_key(id));
         control_card(ui, |ui| {
-            let max_h = ui.available_height().clamp(140.0, table_height);
+            let preceding = (ui.cursor().top() - page_top).max(0.0);
+            let max_h = catalog_body_limit(viewport, preceding, has_inspection);
             let table = compact_data_table(ui, "model_catalog_groups", &cols, CATALOG_ROW_H, rows.len(), max_h)
                 .sense(Sense::click());
             let table = table.header(CATALOG_HEADER_H, |mut header| {
@@ -389,13 +432,23 @@ fn show_catalog(ui: &mut Ui, models: &[ModelView], loading: bool, err: Option<&s
                         row.col(|ui| { ui.label(RichText::new(providers.len().to_string()).monospace().color(palette.text)); });
                     }
                     row.col(|ui| {
-                        let value = if unknown == providers.len() { "—".into() } else { format!("{ready}/{}", providers.len()) };
-                        let help = if unknown > 0 {
-                            if i18n::is_zh() { format!("{unknown} 个渠道未知") } else { format!("{unknown} unknown providers") }
-                        } else {
-                            ctl_text("表示目录状态，不保证实际派发", "Catalog status does not guarantee dispatch.").into()
+                        let total = providers.len();
+                        let coverage = catalog_coverage(ready, unknown, total);
+                        let value = if unknown == total { "—".into() } else { format!("{ready}/{total}") };
+                        let status = catalog_coverage_label(coverage);
+                        let color = match coverage {
+                            CatalogCoverage::All => palette.green,
+                            CatalogCoverage::Some => palette.amber,
+                            CatalogCoverage::NoneReady | CatalogCoverage::Unknown => palette.text_muted,
                         };
-                        ui.label(RichText::new(value).monospace().color(if ready > 0 { palette.green } else { palette.text_muted }))
+                        let detail = if i18n::is_zh() {
+                            format!("已知可用 {ready} · 已知不可用 {} · 未知 {unknown}", total - ready - unknown)
+                        } else {
+                            format!("Known available {ready} · known unavailable {} · unknown {unknown}", total - ready - unknown)
+                        };
+                        let help = format!("{detail}\n{}",
+                            ctl_text("表示目录状态，不保证实际派发", "Catalog status does not guarantee dispatch."));
+                        ui.add(Label::new(RichText::new(format!("{value} · {status}")).monospace().color(color)).truncate())
                             .on_hover_text(help);
                     });
                     if row.response().clicked() {
@@ -501,6 +554,28 @@ mod model_catalog_tests {
         assert_eq!(catalog_summary(&groups["m"]), (0, 1));
     }
     #[test]
+    fn coverage_distinguishes_complete_partial_unavailable_and_unknown() {
+        assert_eq!(catalog_coverage(2, 0, 2), CatalogCoverage::All);
+        assert_eq!(catalog_coverage(1, 0, 2), CatalogCoverage::Some);
+        assert_eq!(catalog_coverage(1, 1, 2), CatalogCoverage::Some);
+        assert_eq!(catalog_coverage(0, 1, 2), CatalogCoverage::Unknown);
+        assert_eq!(catalog_coverage(0, 2, 2), CatalogCoverage::Unknown);
+        assert_eq!(catalog_coverage(0, 0, 2), CatalogCoverage::NoneReady);
+        assert_eq!(catalog_coverage(0, 0, 0), CatalogCoverage::Unknown);
+        for status in [CatalogCoverage::All, CatalogCoverage::Some, CatalogCoverage::NoneReady, CatalogCoverage::Unknown] {
+            assert!(!catalog_coverage_label(status).is_empty());
+        }
+    }
+
+    #[test]
+    fn model_catalog_body_limit_uses_viewport_and_reserves_inspection() {
+        assert_eq!(catalog_body_limit(1100.0, 140.0, false), 900.0);
+        assert_eq!(catalog_body_limit(1100.0, 140.0, true), 676.0);
+        assert_eq!(catalog_body_limit(700.0, 140.0, false), 500.0);
+        assert_eq!(catalog_body_limit(280.0, 140.0, true), 120.0);
+    }
+
+    #[test]
     fn model_catalog_sparse_rows_keep_inspection_close_and_dense_height_bounded() {
         use crate::ui::dashboard_page::compact_layout_test_support as layout;
         for dark in [false, true] {
@@ -526,8 +601,12 @@ mod model_catalog_tests {
                         layout::text(&frame.shapes, i18n::t("没有匹配的模型"));
                     } else {
                         let panel = layout::card(&frame.shapes, "test-model-000", dark);
-                        let max_h = if count <= 4 { 28.0 + count as f32 * 42.0 + 40.0 } else { 600.0 };
+                        let max_h = if count <= 4 { 28.0 + count as f32 * 42.0 + 40.0 } else { 1200.0 };
                         assert!(panel.height() <= max_h, "catalog retains blank table space: {panel:?}, count={count}, width={width}, dark={dark}");
+                        if count == 120 {
+                            // Reject Test.18's old 540pt fixed dense body cap.
+                            assert!(panel.height() > 700.0, "dense catalog failed to use room: {panel:?}");
+                        }
                         if count <= 4 {
                             let last = layout::text_in(&frame.shapes, &format!("test-model-{:03}", count-1), Some(panel));
                             assert!(panel.bottom()-last.bottom() <= 55.0, "sparse catalog bottom has blank band");

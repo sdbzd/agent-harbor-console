@@ -3,7 +3,6 @@
 
 use crate::kernel::i18n;
 use crate::config_io::ConfigIo;
-use crate::dialogs::MODAL_FRAME;
 use crate::gateway::Snapshot;
 use egui::{
     Align, Id, Layout, Modal, RichText,
@@ -76,27 +75,28 @@ fn rows_of(m: &GroupMgr, kind: GroupKind) -> Vec<GroupRow> {
 
 /// 一行 = 一个组：开关（立即落盘） + 组名 + 成员摘要 + 编辑 / 删除
 fn group_row(ui: &mut Ui, kind: GroupKind, row: GroupRow, m: &mut GroupMgr, io: &ConfigIo) {
+    let palette = palette_for_ui(ui);
     let GroupRow { name, on, detail } = row;
     let mut flipped = None;
     ui.horizontal(|ui| {
         let mut buf = on;
-        if switch_sized(ui, &mut buf, 30.0, 17.0, true).changed() {
+        if route_switch_sized(ui, &mut buf, 30.0, 17.0, true).changed() {
             flipped = Some(buf);
         }
         ui.add_space(6.0);
         ui.label(RichText::new(&name).size(12.5).strong());
         if !on {
-            ui.label(RichText::new(i18n::t("已停止")).size(10.5).color(TEXT_MUTED));
+            ui.label(RichText::new(i18n::t("已停止")).size(10.5).color(palette.text_muted));
         }
         if !detail.is_empty() {
-            ui.label(RichText::new(detail).size(10.5).color(TEXT_MUTED));
+            ui.label(RichText::new(detail).size(10.5).color(palette.text_muted));
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             compact(ui, |ui| {
-                if outline_button(ui, i18n::t("删除")).clicked() {
+                if skin::outline_button(ui, i18n::t("删除")).clicked() {
                     m.confirm = Some((kind, name.clone()));
                 }
-                if outline_button(ui, i18n::t("编辑")).clicked() {
+                if skin::outline_button(ui, i18n::t("编辑")).clicked() {
                     m.edit = Some(edit_of(kind, &name, m));
                 }
             });
@@ -113,7 +113,7 @@ fn group_row(ui: &mut Ui, kind: GroupKind, row: GroupRow, m: &mut GroupMgr, io: 
         }
     }
     ui.add_space(4.0);
-    divider(ui);
+    skin::divider(ui);
     ui.add_space(4.0);
 }
 
@@ -157,8 +157,9 @@ pub(super) fn dlg_groups(
     let a_rows = rows_of(&m, GroupKind::Agent);
 
     let resp = Modal::new(Id::new("dlg_groups_list"))
-        .frame(MODAL_FRAME())
-        .show(ui.ctx(), |ui| {
+        .frame(route_modal_frame(ui))
+        .show(ui.ctx(), |ui| graphite::scope(ui, |ui| {
+            let palette = palette_for_ui(ui);
             ui.set_width(680.0);
             ui.label(RichText::new(i18n::t("分组管理")).heading().strong());
             ui.add_space(4.0);
@@ -167,11 +168,11 @@ pub(super) fn dlg_groups(
                     i18n::t("一次只管一个组：行内开关点一下就写进 config.yaml 生效；「编辑」改这个组的全部配置。"),
                 )
                 .small()
-                .color(TEXT_MUTED),
+                .color(palette.text_muted),
             );
             ui.add_space(10.0);
             if let Some(e) = &m.error {
-                ui.label(RichText::new(e).size(11.5).color(RED));
+                ui.label(RichText::new(e).size(11.5).color(palette.red));
                 ui.add_space(6.0);
             }
 
@@ -182,9 +183,9 @@ pub(super) fn dlg_groups(
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        section_title(ui, i18n::t("路由组"), "routing_groups");
+                        skin::section_title(ui, i18n::t("路由组"), "routing_groups");
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if primary_button(ui, i18n::t("＋ 新增路由组")).clicked() {
+                            if skin::primary_button(ui, i18n::t("＋ 新增路由组")).clicked() {
                                 m.edit = Some(Box::new(GroupEdit::new(GroupKind::Routing)));
                             }
                         });
@@ -194,7 +195,7 @@ pub(super) fn dlg_groups(
                         ui.label(
                             RichText::new(i18n::t("还没有路由组。"))
                                 .size(11.5)
-                                .color(TEXT_MUTED),
+                                .color(palette.text_muted),
                         );
                     }
                     for r in r_rows.iter() {
@@ -202,17 +203,17 @@ pub(super) fn dlg_groups(
                     }
 
                     ui.add_space(14.0);
-                    divider(ui);
+                    skin::divider(ui);
                     ui.add_space(10.0);
 
                     ui.horizontal(|ui| {
-                        section_title(
+                        skin::section_title(
                             ui,
                             i18n::t("Agent 分组"),
                             i18n::t("agent_profiles · coding_agent / hermes 等，可启停可改规则"),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if primary_button(ui, i18n::t("＋ 新增 Agent 分组")).clicked() {
+                            if skin::primary_button(ui, i18n::t("＋ 新增 Agent 分组")).clicked() {
                                 m.edit = Some(Box::new(GroupEdit::new(GroupKind::Agent)));
                             }
                         });
@@ -222,7 +223,7 @@ pub(super) fn dlg_groups(
                         ui.label(
                             RichText::new(i18n::t("还没有 Agent 分组。"))
                                 .size(11.5)
-                                .color(TEXT_MUTED),
+                                .color(palette.text_muted),
                         );
                     }
                     for r in a_rows.iter() {
@@ -232,11 +233,11 @@ pub(super) fn dlg_groups(
 
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if primary_button(ui, i18n::t("关闭")).clicked() {
+                if skin::primary_button(ui, i18n::t("关闭")).clicked() {
                     close = true;
                 }
             });
-        });
+        }));
     if resp.should_close() {
         close = true;
     }
@@ -281,19 +282,20 @@ fn dlg_group_edit(
     let mut cancelled = false;
     let title = i18n::tf("{}{}", &[&if e.orig.is_none() { i18n::t("新增") } else { i18n::t("编辑") }, &e.kind.label()]);
     let resp = Modal::new(Id::new("dlg_group_edit"))
-        .frame(MODAL_FRAME())
-        .show(ui.ctx(), |ui| {
+        .frame(route_modal_frame(ui))
+        .show(ui.ctx(), |ui| graphite::scope(ui, |ui| {
+            let palette = palette_for_ui(ui);
             ui.set_width(560.0);
             ui.label(RichText::new(title).heading().strong());
             ui.add_space(4.0);
             ui.label(
                 RichText::new(i18n::t("保存只写这一个组的配置，其它组与注释原样不动。"))
                     .small()
-                    .color(TEXT_MUTED),
+                    .color(palette.text_muted),
             );
             ui.add_space(12.0);
             if let Some(err) = &e.error {
-                ui.label(RichText::new(err).size(11.5).color(RED));
+                ui.label(RichText::new(err).size(11.5).color(palette.red));
                 ui.add_space(8.0);
             }
 
@@ -301,7 +303,7 @@ fn dlg_group_edit(
                 .num_columns(2)
                 .spacing([14.0, 8.0])
                 .show(ui, |ui| {
-                    ui.label(RichText::new(i18n::t("组名")).size(11.5).color(TEXT_MUTED));
+                    ui.label(RichText::new(i18n::t("组名")).size(11.5).color(palette.text_muted));
                     ui.add(
                         egui::TextEdit::singleline(&mut e.name)
                             .desired_width(240.0)
@@ -309,17 +311,17 @@ fn dlg_group_edit(
                     );
                     ui.end_row();
 
-                    ui.label(RichText::new(i18n::t("启用")).size(11.5).color(TEXT_MUTED));
-                    switch(ui, &mut e.enabled);
+                    ui.label(RichText::new(i18n::t("启用")).size(11.5).color(palette.text_muted));
+                    route_switch_control(ui, &mut e.enabled);
                     ui.end_row();
 
                     match e.kind {
                         GroupKind::Routing => {
-                            ui.label(RichText::new(i18n::t("渠道成员")).size(11.5).color(TEXT_MUTED));
+                            ui.label(RichText::new(i18n::t("渠道成员")).size(11.5).color(palette.text_muted));
                             let mut ps = e.providers.clone();
                             ui.horizontal_wrapped(|ui| {
                                 for n in names {
-                                    if chip(ui, n, ps.contains(n)).clicked() {
+                                    if surface::chip(ui, n, ps.contains(n)).clicked() {
                                         if ps.contains(n) {
                                             ps.retain(|x| x != n);
                                         } else {
@@ -332,7 +334,7 @@ fn dlg_group_edit(
                             ui.end_row();
 
                             // 组级覆盖·付费档：三态（继承/允许/禁止），继承=config.yaml 无此键
-                            ui.label(RichText::new(i18n::t("付费档")).size(11.5).color(TEXT_MUTED));
+                            ui.label(RichText::new(i18n::t("付费档")).size(11.5).color(palette.text_muted));
                             let mut ap_sel: i8 = match e.allow_paid {
                                 Some(true) => 1,
                                 Some(false) => 2,
@@ -351,7 +353,7 @@ fn dlg_group_edit(
                             ui.end_row();
 
                             // 组级覆盖·兜底深度：复选=启用自定义，取消=继承（删键）
-                            ui.label(RichText::new(i18n::t("兜底深度")).size(11.5).color(TEXT_MUTED));
+                            ui.label(RichText::new(i18n::t("兜底深度")).size(11.5).color(palette.text_muted));
                             let mut cl_custom = e.candidate_limit.is_some();
                             ui.horizontal(|ui| {
                                 if ui
@@ -370,7 +372,7 @@ fn dlg_group_edit(
                             });
                             ui.end_row();
 
-                            ui.label(RichText::new(i18n::t("模型规则")).size(11.5).color(TEXT_MUTED));
+                            ui.label(RichText::new(i18n::t("模型规则")).size(11.5).color(palette.text_muted));
                             ui.add(
                                 egui::TextEdit::singleline(&mut e.models_text)
                                     .desired_width(f32::INFINITY)
@@ -385,7 +387,7 @@ fn dlg_group_edit(
                                 ui.label(
                                     RichText::new(i18n::tf("模型勾选（{} 个可放行）", &[&universe.len()]))
                                         .size(11.5)
-                                        .color(TEXT_MUTED),
+                                        .color(palette.text_muted),
                                 );
                                 let mut toks = split_csv(&e.models_text);
                                 egui::ScrollArea::vertical()
@@ -411,13 +413,13 @@ fn dlg_group_edit(
                                 ui.label(
                                     RichText::new(i18n::t("（离线且无 state.json，只能手填通配）"))
                                         .small()
-                                        .color(TEXT_MUTED),
+                                        .color(palette.text_muted),
                                 );
                                 ui.end_row();
                             }
                         }
                         GroupKind::Agent => {
-                            ui.label(RichText::new(i18n::t("默认自动模型")).size(11.5).color(TEXT_MUTED));
+                            ui.label(RichText::new(i18n::t("默认自动模型")).size(11.5).color(palette.text_muted));
                             ui.add(
                                 egui::TextEdit::singleline(&mut e.auto_model)
                                     .desired_width(240.0)
@@ -425,7 +427,7 @@ fn dlg_group_edit(
                             );
                             ui.end_row();
 
-                            ui.label(RichText::new(i18n::t("偏好任务")).size(11.5).color(TEXT_MUTED));
+                            ui.label(RichText::new(i18n::t("偏好任务")).size(11.5).color(palette.text_muted));
                             ui.add(
                                 egui::TextEdit::singleline(&mut e.tasks_text)
                                     .desired_width(f32::INFINITY)
@@ -433,18 +435,18 @@ fn dlg_group_edit(
                             );
                             ui.end_row();
 
-                            ui.label(RichText::new(i18n::t("优先路由组")).size(11.5).color(TEXT_MUTED));
+                            ui.label(RichText::new(i18n::t("优先路由组")).size(11.5).color(palette.text_muted));
                             let mut gs = e.groups.clone();
                             ui.horizontal_wrapped(|ui| {
                                 if gnames.is_empty() {
                                     ui.label(
                                         RichText::new(i18n::t("（还没有路由组可引用）"))
                                             .size(10.5)
-                                            .color(TEXT_MUTED),
+                                            .color(palette.text_muted),
                                     );
                                 }
                                 for g in gnames {
-                                    if chip(ui, g, gs.contains(g)).clicked() {
+                                    if surface::chip(ui, g, gs.contains(g)).clicked() {
                                         if gs.contains(g) {
                                             gs.retain(|x| x != g);
                                         } else {
@@ -461,14 +463,14 @@ fn dlg_group_edit(
 
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                if primary_button(ui, i18n::t("保存")).clicked() {
+                if skin::primary_button(ui, i18n::t("保存")).clicked() {
                     saved = true;
                 }
-                if outline_button(ui, i18n::t("取消")).clicked() {
+                if skin::outline_button(ui, i18n::t("取消")).clicked() {
                     cancelled = true;
                 }
             });
-        });
+        }));
     if resp.should_close() {
         cancelled = true;
     }
@@ -501,8 +503,8 @@ fn dlg_confirm_del(
     let mut yes = false;
     let mut no = false;
     let resp = Modal::new(Id::new("dlg_group_del"))
-        .frame(MODAL_FRAME())
-        .show(ui.ctx(), |ui| {
+        .frame(route_modal_frame(ui))
+        .show(ui.ctx(), |ui| graphite::scope(ui, |ui| {
             ui.set_width(430.0);
             ui.label(RichText::new(i18n::t("删除分组")).heading().strong());
             ui.add_space(8.0);
@@ -511,14 +513,14 @@ fn dlg_confirm_del(
             );
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                if primary_button(ui, i18n::t("删除")).clicked() {
+                if skin::primary_button(ui, i18n::t("删除")).clicked() {
                     yes = true;
                 }
-                if outline_button(ui, i18n::t("取消")).clicked() {
+                if skin::outline_button(ui, i18n::t("取消")).clicked() {
                     no = true;
                 }
             });
-        });
+        }));
     if resp.should_close() {
         no = true;
     }

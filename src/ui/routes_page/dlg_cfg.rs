@@ -3,7 +3,6 @@
 
 use crate::kernel::i18n;
 use crate::config_io::ConfigIo;
-use crate::dialogs::MODAL_FRAME;
 use crate::gateway::Snapshot;
 use egui::{
     Align, Id, Layout, Modal, RichText,
@@ -36,8 +35,9 @@ pub(super) fn dlg_cfg(
     prov_names.dedup();
     let group_names = d.group_names.clone();
     let resp = Modal::new(Id::new("dlg_routing_cfg"))
-        .frame(MODAL_FRAME())
-        .show(ui.ctx(), |ui| {
+        .frame(route_modal_frame(ui))
+        .show(ui.ctx(), |ui| graphite::scope(ui, |ui| {
+            let palette = palette_for_ui(ui);
             ui.set_width(620.0);
             ui.label(RichText::new(i18n::t("路由配置")).heading().strong());
             ui.add_space(4.0);
@@ -46,15 +46,15 @@ pub(super) fn dlg_cfg(
                     i18n::t("写入 config.yaml 的 routing / adaptive_routing 段。改哪项写哪项，其余行与注释原样保留。"),
                 )
                 .small()
-                .color(TEXT_MUTED),
+                .color(palette.text_muted),
             );
             ui.add_space(12.0);
             if let Some(e) = &d.cur.error {
-                ui.label(RichText::new(e).size(11.5).color(RED));
+                ui.label(RichText::new(e).size(11.5).color(palette.red));
                 ui.add_space(8.0);
             }
             if let Some(e) = &d.error {
-                ui.label(RichText::new(e).size(11.5).color(RED));
+                ui.label(RichText::new(e).size(11.5).color(palette.red));
                 ui.add_space(8.0);
             }
 
@@ -68,7 +68,7 @@ pub(super) fn dlg_cfg(
                 .num_columns(2)
                 .spacing([14.0, 8.0])
                 .show(ui, |ui| {
-                    ui.label(RichText::new(i18n::t("路由策略")).size(11.5).color(TEXT_MUTED));
+                    ui.label(RichText::new(i18n::t("路由策略")).size(11.5).color(palette.text_muted));
                     egui::ComboBox::from_id_salt("cfg_strategy")
                         .width(180.0)
                         .selected_text(
@@ -83,58 +83,58 @@ pub(super) fn dlg_cfg(
                         )
                         .show_ui(ui, |ui| {
                             for (k, v) in strategies() {
-                                ui.selectable_value(&mut d.cur.strategy, k.to_string(), v);
+                                if surface::choice(ui, d.cur.strategy == k, v).clicked() { d.cur.strategy = k.to_string(); }
                             }
                         });
                     ui.end_row();
 
-                    ui.label(RichText::new(i18n::t("熔断阈值")).size(11.5).color(TEXT_MUTED));
+                    ui.label(RichText::new(i18n::t("熔断阈值")).size(11.5).color(palette.text_muted));
                     ui.horizontal(|ui| {
                         ui.add(egui::DragValue::new(&mut d.cur.fail_threshold).range(1..=100));
-                        ui.label(RichText::new(i18n::t("连续失败次数")).size(11.0).color(TEXT_MUTED));
+                        ui.label(RichText::new(i18n::t("连续失败次数")).size(11.0).color(palette.text_muted));
                     });
                     ui.end_row();
 
-                    ui.label(RichText::new(i18n::t("冷却时长")).size(11.5).color(TEXT_MUTED));
+                    ui.label(RichText::new(i18n::t("冷却时长")).size(11.5).color(palette.text_muted));
                     ui.horizontal(|ui| {
                         ui.add(egui::DragValue::new(&mut d.cur.cooldown_seconds).range(0..=86400));
-                        ui.label(RichText::new(i18n::t("秒")).size(11.0).color(TEXT_MUTED));
+                        ui.label(RichText::new(i18n::t("秒")).size(11.0).color(palette.text_muted));
                     });
                     ui.end_row();
 
-                    ui.label(RichText::new(i18n::t("自动发现")).size(11.5).color(TEXT_MUTED));
+                    ui.label(RichText::new(i18n::t("自动发现")).size(11.5).color(palette.text_muted));
                     ui.horizontal(|ui| {
-                        switch(ui, &mut d.cur.auto_discover);
+                        route_switch_control(ui, &mut d.cur.auto_discover);
                         ui.label(
                             RichText::new(i18n::t("从 /v1/models 拉取新模型"))
                                 .size(11.0)
-                                .color(TEXT_MUTED),
+                                .color(palette.text_muted),
                         );
                     });
                     ui.end_row();
                 });
 
             ui.add_space(8.0);
-            divider(ui);
+            skin::divider(ui);
             ui.add_space(8.0);
-            section_title(ui, i18n::t("评分权重"), i18n::t("权重会归一化，只影响相对大小"));
+            skin::section_title(ui, i18n::t("评分权重"), i18n::t("权重会归一化，只影响相对大小"));
             ui.add_space(4.0);
             egui::Grid::new("cfg_scoring")
                 .num_columns(2)
                 .spacing([14.0, 8.0])
                 .show(ui, |ui| {
-                    ui.label(RichText::new(i18n::t("评分启用")).size(11.5).color(TEXT_MUTED));
+                    ui.label(RichText::new(i18n::t("评分启用")).size(11.5).color(palette.text_muted));
                     ui.horizontal(|ui| {
-                        switch(ui, &mut d.cur.scoring_enabled);
+                        route_switch_control(ui, &mut d.cur.scoring_enabled);
                         ui.label(
                             RichText::new(i18n::t("关闭后所有候选按配置顺序"))
                                 .size(11.0)
-                                .color(TEXT_MUTED),
+                                .color(palette.text_muted),
                         );
                     });
                     ui.end_row();
 
-                    ui.label(RichText::new(i18n::t("最低可靠度")).size(11.5).color(TEXT_MUTED));
+                    ui.label(RichText::new(i18n::t("最低可靠度")).size(11.5).color(palette.text_muted));
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::DragValue::new(&mut d.cur.min_reliability)
@@ -145,26 +145,26 @@ pub(super) fn dlg_cfg(
                         ui.label(
                             RichText::new(i18n::t("低于此值不进入候选"))
                                 .size(11.0)
-                                .color(TEXT_MUTED),
+                                .color(palette.text_muted),
                         );
                     });
                     ui.end_row();
 
-                    ui.label(RichText::new(i18n::t("权重")).size(11.5).color(TEXT_MUTED));
+                    ui.label(RichText::new(i18n::t("权重")).size(11.5).color(palette.text_muted));
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(i18n::t("可靠")).size(11.0).color(TEXT_MUTED));
+                        ui.label(RichText::new(i18n::t("可靠")).size(11.0).color(palette.text_muted));
                         ui.add(
                             egui::DragValue::new(&mut d.cur.w_rel)
                                 .range(0.0..=1000.0)
                                 .speed(0.5),
                         );
-                        ui.label(RichText::new(i18n::t("速度")).size(11.0).color(TEXT_MUTED));
+                        ui.label(RichText::new(i18n::t("速度")).size(11.0).color(palette.text_muted));
                         ui.add(
                             egui::DragValue::new(&mut d.cur.w_spd)
                                 .range(0.0..=1000.0)
                                 .speed(0.5),
                         );
-                        ui.label(RichText::new(i18n::t("智能")).size(11.0).color(TEXT_MUTED));
+                        ui.label(RichText::new(i18n::t("智能")).size(11.0).color(palette.text_muted));
                         ui.add(
                             egui::DragValue::new(&mut d.cur.w_int)
                                 .range(0.0..=1000.0)
@@ -175,61 +175,61 @@ pub(super) fn dlg_cfg(
                 });
 
             ui.add_space(8.0);
-            divider(ui);
+            skin::divider(ui);
             ui.add_space(8.0);
-            section_title(ui, i18n::t("自适应路由"), i18n::t("按渠道分组 + 实时质量调整候选"));
+            skin::section_title(ui, i18n::t("自适应路由"), i18n::t("按渠道分组 + 实时质量调整候选"));
             ui.add_space(4.0);
             egui::Grid::new("cfg_adaptive")
                 .num_columns(2)
                 .spacing([14.0, 8.0])
                 .show(ui, |ui| {
-                    ui.label(RichText::new(i18n::t("启用")).size(11.5).color(TEXT_MUTED));
+                    ui.label(RichText::new(i18n::t("启用")).size(11.5).color(palette.text_muted));
                     ui.horizontal(|ui| {
-                        switch(ui, &mut d.cur.adaptive_enabled);
+                        route_switch_control(ui, &mut d.cur.adaptive_enabled);
                         ui.label(
                             RichText::new(i18n::t("关闭后只用 routing 段"))
                                 .size(11.0)
-                                .color(TEXT_MUTED),
+                                .color(palette.text_muted),
                         );
                     });
                     ui.end_row();
 
-                    ui.label(RichText::new(i18n::t("允许付费")).size(11.5).color(TEXT_MUTED));
+                    ui.label(RichText::new(i18n::t("允许付费")).size(11.5).color(palette.text_muted));
                     ui.horizontal(|ui| {
-                        switch(ui, &mut d.cur.allow_paid);
+                        route_switch_control(ui, &mut d.cur.allow_paid);
                         ui.label(
                             RichText::new(i18n::t("付费渠道是否参与候选"))
                                 .size(11.0)
-                                .color(TEXT_MUTED),
+                                .color(palette.text_muted),
                         );
                     });
                     ui.end_row();
 
-                    ui.label(RichText::new(i18n::t("候选上限")).size(11.5).color(TEXT_MUTED));
+                    ui.label(RichText::new(i18n::t("候选上限")).size(11.5).color(palette.text_muted));
                     ui.horizontal(|ui| {
                         ui.add(egui::DragValue::new(&mut d.cur.candidate_limit).range(1..=500));
                         ui.label(
                             RichText::new(i18n::t("次打分取前 N 个"))
                                 .size(11.0)
-                                .color(TEXT_MUTED),
+                                .color(palette.text_muted),
                         );
                     });
                     ui.end_row();
 
-                    ui.label(RichText::new(i18n::t("学习窗口")).size(11.5).color(TEXT_MUTED));
+                    ui.label(RichText::new(i18n::t("学习窗口")).size(11.5).color(palette.text_muted));
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::DragValue::new(&mut d.cur.learning_window_days).range(1..=365),
                         );
-                        ui.label(RichText::new(i18n::t("天")).size(11.0).color(TEXT_MUTED));
+                        ui.label(RichText::new(i18n::t("天")).size(11.0).color(palette.text_muted));
                     });
                     ui.end_row();
                 });
 
             ui.add_space(8.0);
-            divider(ui);
+            skin::divider(ui);
             ui.add_space(8.0);
-            ui.label(RichText::new(i18n::t("兜底链")).size(11.5).color(TEXT_MUTED));
+            ui.label(RichText::new(i18n::t("兜底链")).size(11.5).color(palette.text_muted));
             ui.add_space(4.0);
             ui.add(
                 egui::TextEdit::singleline(&mut d.fallback_text)
@@ -239,19 +239,19 @@ pub(super) fn dlg_cfg(
             ui.label(
                 RichText::new(i18n::t("按顺序尝试；留空表示不设兜底链。"))
                     .size(10.5)
-                    .color(TEXT_MUTED),
+                    .color(palette.text_muted),
             );
 
             ui.add_space(8.0);
-            divider(ui);
+            skin::divider(ui);
             ui.add_space(8.0);
-            section_title(ui, i18n::t("路由规则"), i18n::t("模型匹配 → 偏好组/渠道，可存多条组合"));
+            skin::section_title(ui, i18n::t("路由规则"), i18n::t("模型匹配 → 偏好组/渠道，可存多条组合"));
             ui.label(
                 RichText::new(
                     i18n::t("键支持 前缀* / *后缀 / 精确 id / 渠道/*。命中后该组/渠道的候选整体前移，未命中仍走全自动兜底。"),
                 )
                 .size(10.5)
-                .color(TEXT_MUTED),
+                .color(palette.text_muted),
             );
             ui.add_space(6.0);
             let mut del: Option<usize> = None;
@@ -264,7 +264,7 @@ pub(super) fn dlg_cfg(
                         ui.label(
                             RichText::new(i18n::t("还没有规则。"))
                                 .size(11.5)
-                                .color(TEXT_MUTED),
+                                .color(palette.text_muted),
                         );
                     }
                     for (i, r) in d.rules.iter_mut().enumerate() {
@@ -272,16 +272,16 @@ pub(super) fn dlg_cfg(
                             ui.label(RichText::new(&r.key).size(12.0).strong());
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 compact(ui, |ui| {
-                                    if outline_button(ui, i18n::t("删除")).clicked() {
+                                    if skin::outline_button(ui, i18n::t("删除")).clicked() {
                                         del = Some(i);
                                     }
                                 });
                             });
                         });
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(i18n::t("组")).size(10.5).color(TEXT_MUTED));
+                            ui.label(RichText::new(i18n::t("组")).size(10.5).color(palette.text_muted));
                             for g in &group_names {
-                                if chip(ui, g, r.groups.contains(g)).clicked() {
+                                if surface::chip(ui, g, r.groups.contains(g)).clicked() {
                                     if r.groups.contains(g) {
                                         r.groups.retain(|x| x != g);
                                     } else {
@@ -291,9 +291,9 @@ pub(super) fn dlg_cfg(
                             }
                         });
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(i18n::t("渠道")).size(10.5).color(TEXT_MUTED));
+                            ui.label(RichText::new(i18n::t("渠道")).size(10.5).color(palette.text_muted));
                             for p in &prov_names {
-                                if chip(ui, p, r.providers.contains(p)).clicked() {
+                                if surface::chip(ui, p, r.providers.contains(p)).clicked() {
                                     if r.providers.contains(p) {
                                         r.providers.retain(|x| x != p);
                                     } else {
@@ -315,7 +315,7 @@ pub(super) fn dlg_cfg(
                         .desired_width(220.0)
                         .hint_text(i18n::t("模型匹配，如 Qwen* 或 cf/*")),
                 );
-                if primary_button(ui, i18n::t("添加")).clicked() {
+                if skin::primary_button(ui, i18n::t("添加")).clicked() {
                     let k = d.new_key.trim().to_string();
                     if k.is_empty() {
                         d.error = Some(i18n::t("规则键不能为空").into());
@@ -335,9 +335,9 @@ pub(super) fn dlg_cfg(
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(i18n::t("组")).size(10.5).color(TEXT_MUTED));
+                ui.label(RichText::new(i18n::t("组")).size(10.5).color(palette.text_muted));
                 for g in &group_names {
-                    if chip(ui, g, d.new_groups.contains(g)).clicked() {
+                    if surface::chip(ui, g, d.new_groups.contains(g)).clicked() {
                         if d.new_groups.contains(g) {
                             d.new_groups.retain(|x| x != g);
                         } else {
@@ -347,9 +347,9 @@ pub(super) fn dlg_cfg(
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(i18n::t("渠道")).size(10.5).color(TEXT_MUTED));
+                ui.label(RichText::new(i18n::t("渠道")).size(10.5).color(palette.text_muted));
                 for p in &prov_names {
-                    if chip(ui, p, d.new_providers.contains(p)).clicked() {
+                    if surface::chip(ui, p, d.new_providers.contains(p)).clicked() {
                         if d.new_providers.contains(p) {
                             d.new_providers.retain(|x| x != p);
                         } else {
@@ -362,14 +362,14 @@ pub(super) fn dlg_cfg(
 
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if primary_button(ui, i18n::t("保存")).clicked() {
+                if skin::primary_button(ui, i18n::t("保存")).clicked() {
                     save = true;
                 }
-                if outline_button(ui, i18n::t("取消")).clicked() {
+                if skin::outline_button(ui, i18n::t("取消")).clicked() {
                     cancel = true;
                 }
             });
-        });
+        }));
     if resp.should_close() {
         cancel = true;
     }

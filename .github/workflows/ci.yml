@@ -1,19 +1,22 @@
 name: Windows CI
 on:
+  push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
   check:
-    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' }}
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 7
-      - name: Bind the exact synthetic sparse and dense fixture to the clean Test18 product tree
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' && github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' && '5' || '1' }}
+      - name: Bind a validated integration tree to its staged Test release identity
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' }}
         shell: pwsh
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -27,130 +30,211 @@ jobs:
               $head -cnotmatch '^[0-9a-f]{40}$' -or $head -cne $env:EXPECTED_HEAD -or
               $env:EXPECTED_PR -cne '36' -or $env:EXPECTED_BASE_REF -cne 'stage/daily-usage-console-test-011-1' -or
               $env:EXPECTED_BASE_SHA -cne '0e2d681c3e6776332e45ff17ffed5d4c646c2383') {
-            throw 'Unexpected internal fixture repository or exact PR identity'
+            throw 'Unexpected Test.19 repository or exact PR identity'
           }
-          $wrapper = '5124b9c2d8d916ca3f9e211d734793da69a8f14e'
-          $production = 'bef799c40833a6760fce2baf61cef544ee703015'
-          $cleanTree = '9f3c1e059a38882d7326bd7d5d7b0d5dc7767779'
+          # W is a normal two-parent integration wrapper over the existing diagnostic
+          # branch; P is the clean, single-parent production commit. Build only their
+          # identical reviewed tree, and identify the resulting binary by P, not W.
+          $diagnosticTip = '964509a2c1e1bef157070a9d80bb997229357a60'
+          $productionBase = 'bef799c40833a6760fce2baf61cef544ee703015'
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
-          if ($parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $wrapper -or
-              (git rev-parse "$wrapper^{tree}").Trim() -cne $cleanTree) {
-            throw 'Unexpected exact Test18 clean wrapper parent'
+          if ($parents.Count -ne 3 -or $parents[0] -cne $head -or
+              $parents[1] -cne $diagnosticTip -or $parents[2] -cnotmatch '^[0-9a-f]{40}$' -or
+              (git rev-parse "$diagnosticTip^{tree}").Trim() -cne 'b43985e8e835c9776c1d1131934f533bb7a5715e') {
+            throw 'Unexpected Test.19 two-parent integration wrapper or diagnostic lineage'
           }
-          $wrapperParents = @((git rev-list --parents -n 1 $wrapper).Trim() -split '\s+')
-          if ($wrapperParents.Count -ne 3 -or $wrapperParents[0] -cne $wrapper -or
-              $wrapperParents[1] -cne '54e8e8b493af8ffaec9ce78cfdc00e84fb208d2d' -or
-              $wrapperParents[2] -cne $production -or
-              (git rev-parse "$production^{tree}").Trim() -cne $cleanTree) {
-            throw 'Unexpected clean product/diagnostic lineage'
-          }
+          $production = $parents[2]
           $productionParents = @((git rev-list --parents -n 1 $production).Trim() -split '\s+')
           if ($productionParents.Count -ne 2 -or $productionParents[0] -cne $production -or
-              $productionParents[1] -cne 'ad518b62bd5843f8700dd376c140704818760afd') {
-            throw 'Unexpected clean production main ancestry'
+              $productionParents[1] -cne $productionBase -or
+              (git rev-parse "$productionBase^{tree}").Trim() -cne '9f3c1e059a38882d7326bd7d5d7b0d5dc7767779' -or
+              (git rev-parse "$production^{tree}").Trim() -cne (git rev-parse 'HEAD^{tree}').Trim()) {
+            throw 'Unexpected Test.19 clean production parent or wrapper/production tree mismatch'
           }
           $expectedBlobs = @{
-            'Cargo.toml' = '7a86e843dbaa209def06e553629e73c5f6f65b2a'
-            'Cargo.lock' = 'f6602cd283eeec75eabd25089871de5e3a233024'
-            'src/main.rs' = '2492679280624083ab24f68bc4ada68f02240332'
-            'src/ui/context_inspector.rs' = '0e2f4b405f2efda6deee5b922e821f47f0a4857e'
-            'src/ui/live_flow_page.rs' = '5b9d4ac0232650f4c319d25f76f73e84e7437505'
-            'src/ui/settings_page.rs' = '865530a80d6037e06c8576732b432903c4b0597d'
-            'src/fixture_capture.rs' = '0f464e52116f5cc9759fd60780b482db4a207dc8'
+            'src/ui/theme.rs' = 'a7be930158e1379e5fb1377990388fd7023f25c5'
+            'src/ui/widgets.rs' = '529e017d3c2adcbe4839ffa8ba082434493af982'
+            'src/ui/radar_page.rs' = '80642a2f5c8fc1e7860ae149b670d4b7edfd2f3a'
+            'src/ui/logs_page.rs' = '529ed6876a2d97a22c91736f33fcbd30c86bca92'
+            'src/ui/metadata_page.rs' = 'ad62d80ea0e2db699292fc376c13cefdd2f911ef'
+            'src/ui/reliability_page.rs' = '4112774b16cb42b1b25cadb97bad49f3b88c3834'
+            'src/ui/settings_page.rs' = '4251a9f7dab070418206dee5e64cfcee5739d1f9'
+            'src/ui/svc.rs' = '9e03ccf89cdb61a93bd0d10f48f3dda40a9b04e8'
+            'src/ui/updater_page.rs' = '83030ad449ae24ec7ebbe026d4e04a348ab5a5ed'
+            'src/ui/strategy_page.rs' = '249fcaf399d596c39884712aa9bde41fae6b5690'
+            'src/ui/routes_page/mod.rs' = 'b0af41dbc5c17363e875ac044a6580f49ec12597'
+            'src/ui/routes_page/dlg_cfg.rs' = 'b77a3e4aa7ab4dc46e500fe88f4e97dd0375f346'
+            'src/ui/routes_page/dlg_groups.rs' = 'b50a8c40b9593e4a908ae1f5dbc31ec15ebaa626'
+            'src/ui/routes_page/tab_groups.rs' = '2140c6e1a8fe9a651bf24e417d48ade5271a7519'
+            'src/ui/routes_page/tab_hot.rs' = '3e0ad337e266b35730be97e913640106670c6f93'
+            'src/ui/routes_page/tab_providers.rs' = 'c5ff1f65fa6a56e114ffb7b5f83464d9a9ba89f6'
+            'src/ui/routes_page/tab_routes.rs' = 'b947d3a2b866482a1caec6a68e6ca6e0b90400b4'
+            'src/ui/models_page.rs' = 'c275b52fa9cb0e8db3edc6d5d05d3edd65b5b4bd'
+            'src/ui/analytics_page.rs' = '738718320bdff5452186e90cd62fbfdd1e73d80c'
           }
-          $changed = @(git diff --name-only --no-renames $wrapper $head)
+          # Compare P to the tested, clean Test.18 production baseline, not W to its diagnostic
+          # first parent. This excludes every fixture-only or unrelated change.
+          $changed = @(git diff --name-only --no-renames $productionBase $production)
           $expectedPaths = @('.github/workflows/ci.yml') + @($expectedBlobs.Keys)
           if ($changed.Count -ne $expectedPaths.Count -or (Compare-Object $changed $expectedPaths -CaseSensitive)) {
-            throw 'Unexpected internal whole-site fixture candidate paths'
+            throw 'Unexpected Test.19 production candidate paths'
           }
           foreach ($item in $expectedBlobs.GetEnumerator()) {
             $entry = (git ls-tree HEAD -- $item.Key).Trim()
-            if ($entry -cne "100644 blob $($item.Value)`t$($item.Key)") {
-              throw "Unexpected independently reviewed whole-site fixture source: $($item.Key)"
+            if ($item.Value -cnotmatch '^[0-9a-f]{40}$' -or
+                $entry -cne "100644 blob $($item.Value)`t$($item.Key)") {
+              throw "Unexpected independently reviewed Test.19 source: $($item.Key)"
             }
           }
-          if ((git ls-tree HEAD -- '.github/workflows/ci.yml').Trim() -cnotmatch '^100644 blob [0-9a-f]{40}\t\.github/workflows/ci\.yml$' -or
+          if (@(git ls-tree HEAD -- 'src/fixture_capture.rs').Count -ne 0 -or
+              (git ls-tree HEAD -- '.github/workflows/ci.yml').Trim() -cnotmatch '^100644 blob [0-9a-f]{40}\t\.github/workflows/ci\.yml$' -or
+              (git rev-parse 'HEAD:Cargo.toml').Trim() -cne '5b2983ffe70514e7c6de3f2ac965445690b77eba' -or
+              (git rev-parse 'HEAD:Cargo.lock').Trim() -cne 'e3a7da744581e9468ffbb031fe10252063f6ef99' -or
               (git rev-parse 'HEAD:build.rs').Trim() -cne 'e490745c5231b0b1c4fe29ade9b78c40e78bf013' -or
               (git rev-parse 'HEAD:src/build_identity.rs').Trim() -cne 'f2301ee1a08b1c5ae26405ac65707a36cf5a9089' -or
               (git rev-parse 'HEAD:tests/fixtures/owned_core_fixture.rs.txt').Trim() -cne '3d2ec421cf1a9cda894f32c18ade04f9beede645') {
-            throw 'Unexpected audited diagnostic build identity or HTTP fixture'
+            throw 'Test.19 changed audited package, dependency lock, identity or HTTP fixture, or retained a diagnostic-only capture source'
           }
-          "HARBOR_FIXTURE_SOURCE=$head" | Add-Content -LiteralPath $env:GITHUB_ENV
-          "Internal diagnostic-only Test18 product P=$production, tested wrapper W=$wrapper, clean tree=$cleanTree, visual fixture D=$head. Only use after exact Windows product run 51550426173 succeeds. No normal build/release/upload is present." | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          "HARBOR_BUILD_TAG=v0.1.2-test.19" | Add-Content -LiteralPath $env:GITHUB_ENV
+          "HARBOR_PACKAGE_SOURCE=$production" | Add-Content -LiteralPath $env:GITHUB_ENV
+          "Clean production P=$production; tested wrapper W=$head; identical tree=$((git rev-parse 'HEAD^{tree}').Trim())." | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          'Full Windows locked checks/tests and exact unpublished Test.19 build; reviewed scoped theme parity, content-measured analytics columns, model viewport sizing and prior adaptive table heights. No diagnostic fixture, Core, Key/Settings mutation behavior, dependency or routing change.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
       - run: rustup update stable
-      - name: Validate and build the synthetic-only fixture executable
-        if: ${{ env.HARBOR_FIXTURE_SOURCE != '' }}
+      - run: cargo +stable check --locked --all-targets
+      - name: Run all Windows locked tests once and verify exact reviewed regression cases
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $env:CARGO_TERM_COLOR = 'never'
-          $env:GITHUB_SHA = $env:HARBOR_FIXTURE_SOURCE
-          if ($env:HARBOR_BUILD_TAG -or $env:HARBOR_PACKAGE_SOURCE) { throw 'A release identity is not allowed for the diagnostic artifact' }
-          $log = Join-Path $env:RUNNER_TEMP 'harbor-console-fixture-tests.log'
-          & cargo +stable test --locked --features fixture-frame-export --bin fag-console 'fixture_capture::tests::' 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -FilePath $log
-          if ($LASTEXITCODE -ne 0) { throw 'Fixture feature tests failed' }
-          $lines = Get-Content -LiteralPath $log
-          foreach ($test in @('fixed_fixture_arguments_are_strict','output_path_accepts_only_fresh_adjacent_directory','frame_oracle_rejects_blank_or_wrong_geometry','fixture_identity_request_is_exact_and_compile_time_only','fixture_fit_preserves_logical_size_within_physical_monitor_budget','fixture_geometry_requires_settled_scale_and_native_pixels','fixture_input_guard_keeps_only_native_screenshot_receipts')) {
-            if (@($lines | Where-Object { $_ -cmatch ('^test fixture_capture::tests::' + [regex]::Escape($test) + ' \.\.\. ok$') }).Count -ne 1) {
-              throw "Missing exact fixture regression: $test"
+          $testLog = Join-Path $env:RUNNER_TEMP 'harbor-console-windows-tests.log'
+          & cargo +stable test --locked --all-targets 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -FilePath $testLog
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:HARBOR_BUILD_TAG -ceq 'v0.1.2-test.19') {
+            $reviewed = @(
+              'ui::keys_page::configured_key_tests::local_rows_are_file_only_masked_and_malformed_enabled_rejected',
+              'ui::keys_page::configured_key_tests::explicit_file_scope_rejects_changed_dir_and_unsafe_temp_without_writing_other_fixture',
+              'ui::keys_page::configured_key_tests::runtime_render_never_reads_or_merges_local_file_and_editor_has_no_runtime_rows',
+              'ui::keys_page::configured_key_tests::leaving_explicit_scope_discards_sensitive_drafts_and_local_rows',
+              'ui::keys_page::configured_key_tests::stale_rendered_provider_revision_and_periodic_reload_reject_same_name_edits',
+              'ui::dialogs::local_file_revision_tests::all_local_mutation_handlers_reject_stale_same_name_endpoint_or_key_revision',
+              'local_file_notice_never_schedules_runtime_refresh_but_runtime_receipt_does',
+              'ui::dialogs::local_file_revision_tests::inline_disabled_key_delete_fails_closed_without_writes',
+              'ui::dialogs::local_file_revision_tests::final_block_key_remove_keeps_typed_empty_lists_then_adds',
+              'ui::keys_page::configured_key_tests::annotated_adjacent_provider_rejects_toggle_without_any_file_write',
+              'ui::dialogs::local_file_revision_tests::add_channel_rejects_nonstring_plain_yaml_names_before_writes',
+              'ui::dialogs::local_file_revision_tests::add_channel_accepts_normal_plain_yaml_string_name',
+              'ui::analytics_page::daily_model_render_tests::weekly_summary_pairs_on_desktop_and_stacks_narrow_in_both_themes',
+              'ui::dashboard_page::hourly_token_tests::resource_details_pair_on_desktop_and_stack_narrow_in_both_themes',
+              'ui::context_inspector::tests::sampled_request_index_is_compact_with_responsive_detail_in_both_themes',
+              'ui::analytics_page::daily_model_render_tests::long_failure_model_names_preserve_panel_bounds_and_exact_counts',
+              'ui::dashboard_page::hourly_token_tests::long_channel_and_model_labels_keep_status_and_token_value_visible',
+              'ui::dashboard_page::hourly_token_tests::sparse_channel_card_uses_content_height_and_preserves_rows',
+              'ui::dashboard_page::hourly_token_tests::modular_dashboard_pairs_independent_lanes_and_preserves_controls',
+              'ui::dashboard_page::hourly_token_tests::modular_dashboard_resource_disclosure_survives_width_change',
+              'ui::analytics_page::daily_model_render_tests::daily_model_calendar_and_selected_detail_share_available_width_without_losing_digits',
+              'ui::context_inspector::tests::context_structure_counts_pair_by_meaning_and_preserve_unknown_distinct_from_zero',
+              'ui::widgets::shared_layout_tests::shared_kpi_grid_measures_exact_large_values_in_both_themes',
+              'ui::widgets::shared_layout_tests::shared_page_header_wraps_actions_without_hiding_or_duplicate_dispatch',
+              'ui::widgets::shared_layout_tests::responsive_page_frame_retains_content_width_in_both_themes',
+              'ui::settings_page::settings_status_and_appearance_pair_wide_stack_narrow_without_clipping',
+              'ui::metadata_page::metadata_summary_cards_fit_narrow_and_keep_following_toolbar_spacing',
+              'ui::widgets::shared_layout_tests::compact_data_tables_shrink_sparse_rows_and_preserve_dense_scroll_in_both_themes',
+              'ui::models_page::model_catalog_tests::model_catalog_sparse_rows_keep_inspection_close_and_dense_height_bounded',
+              'ui::metadata_page::metadata_lists_use_natural_sparse_height_and_preserve_dense_caps',
+              'ui::reliability_page::compact_reliability_tests::reliability_sparse_cards_and_dense_lists_share_adaptive_content_height',
+              'ui::routes_page::responsive_route_layout_tests::route_header_and_hot_reload_action_survive_responsive_page_inset',
+              'ui::theme::graphite::tests::local_palette_follows_actual_scope_without_leaking_preference',
+              'ui::widgets::surface_paint_test_support::scoped_surface_badges_and_selected_chips_paint_contrasting_ink',
+              'ui::radar_page::radar_entire_surface_paints_catalog_and_unverified_status_in_both_modes',
+              'ui::logs_page::logs_entire_surface_preserves_rows_correlation_and_paints_severity_in_both_modes',
+              'ui::metadata_page::metadata_all_tabs_paint_scoped_content_and_keep_unknown_distinct_from_free',
+              'ui::reliability_page::compact_reliability_tests::reliability_actual_surface_theme_keeps_metrics_errors_unknown_and_dense_rows',
+              'ui::settings_page::both_appearance_controls_accept_pointer_input',
+              'ui::settings_page::settings_entry_paints_update_service_and_controls_without_actions_in_both_themes',
+              'ui::routes_page::responsive_route_layout_tests::routes_actual_scope_paints_all_tabs_and_keeps_compact_provider_cards_visible',
+              'ui::routes_page::responsive_route_layout_tests::route_editor_modal_uses_scoped_surface_and_retains_draft_without_writes',
+              'ui::strategy_page::scoped_strategy_theme_tests::strategy_scoped_theme_paints_score_axes_and_disabled_fallback_without_mutation',
+              'ui::models_page::model_catalog_tests::coverage_distinguishes_complete_partial_unavailable_and_unknown',
+              'ui::models_page::model_catalog_tests::model_catalog_body_limit_uses_viewport_and_reserves_inspection',
+              'ui::analytics_page::daily_model_render_tests::task_table_distributes_spare_width_and_keeps_measured_numeric_minima',
+              'ui::analytics_page::daily_model_render_tests::measured_task_columns_fit_exact_billion_counts_in_both_themes',
+              'ui::analytics_page::daily_model_render_tests::task_table_exact_counts_render_right_aligned_in_both_themes'
+            )
+            if ($reviewed.Count -ne 48 -or @($reviewed | Where-Object { $_ -cmatch '^__' }).Count -ne 0 -or
+                @($reviewed | Sort-Object -Unique).Count -ne $reviewed.Count) {
+              throw 'Test.19 exact regression allowlist was not finalized or contains duplicates'
             }
+            $lines = Get-Content -LiteralPath $testLog
+            foreach ($test in $reviewed) {
+              $pattern = '^test ' + [regex]::Escape($test) + ' \.\.\. ok$'
+              if (@($lines | Where-Object { $_ -cmatch $pattern }).Count -ne 1) {
+                throw "Exact reviewed Test.19 regression missing, duplicate or not passing: $test"
+              }
+            }
+            "All $($reviewed.Count) exact reviewed Test.19 regressions passed in the single locked test invocation." | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
           }
-          cargo +stable build --locked --release --features fixture-frame-export
-          if ($LASTEXITCODE -ne 0) { throw 'Fixture feature build failed' }
-          $expectedLabel = "v0.1.2-test.$env:GITHUB_RUN_ID$($env:GITHUB_RUN_ATTEMPT.PadLeft(4,'0'))"
-          $dest = New-Item -ItemType Directory -Path fixture-dist
-          $exe = Join-Path $dest.FullName 'fag-console-fixture.exe'
-          Copy-Item -LiteralPath target/release/fag-console.exe -Destination $exe
-          $bytes = [IO.File]::ReadAllBytes($exe)
-          if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4d -or $bytes[1] -ne 0x5a) { throw 'Fixture executable is not a PE' }
-          $pe = [BitConverter]::ToInt32($bytes,60)
-          if ($pe -lt 64 -or $pe -gt ($bytes.Length-26) -or [BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or
-              [BitConverter]::ToUInt16($bytes,$pe+4) -ne 0x8664 -or [BitConverter]::ToUInt16($bytes,$pe+24) -ne 0x20b) { throw 'Fixture executable is not Windows x64 PE32+' }
-          # Release optimization need not leave string comparison operands as
-          # contiguous PE bytes. Query the exact freshly built executable.
+      - name: Build Windows portable executable
+        shell: pwsh
+        run: |
+          if ($env:HARBOR_PACKAGE_SOURCE) { $env:GITHUB_SHA = $env:HARBOR_PACKAGE_SOURCE }
+          cargo +stable build --locked --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Smoke exact Windows Console release executable without opening a GUI
+        if: ${{ env.HARBOR_BUILD_TAG == 'v0.1.2-test.19' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fixture = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('harbor-console-smoke-' + [Guid]::NewGuid().ToString('N')))
           $start = [Diagnostics.ProcessStartInfo]::new()
-          $start.FileName = $exe
-          $start.ArgumentList.Add('--fixture-build-identity')
-          $start.WorkingDirectory = $dest.FullName
+          $start.FileName = (Resolve-Path -LiteralPath 'target/release/fag-console.exe').Path
+          $start.Arguments = '--print-config-dir'
+          $start.WorkingDirectory = $fixture.FullName
           $start.UseShellExecute = $false
           $start.RedirectStandardOutput = $true
+          $start.Environment['FAG_GATEWAY_DIR'] = $fixture.FullName
           $child = [Diagnostics.Process]::Start($start)
           try {
-            if (!$child.WaitForExit(5000)) {
+            if (!$child.WaitForExit(15000)) {
               if (!$child.HasExited) { $child.Kill() }
-              throw 'Fixture build identity probe timed out'
+              throw 'Console startup probe timed out'
             }
-            if ($child.ExitCode -ne 0) { throw 'Fixture build identity probe failed' }
-            $seen = $child.StandardOutput.ReadToEnd()
-          } finally { $child.Dispose() }
-          if ($seen.Length -lt 1 -or $seen.Length -gt 1024) { throw 'Invalid fixture identity output size' }
-          $identity = ConvertFrom-Json -InputObject $seen -AsHashtable -ErrorAction Stop
-          if ($identity -isnot [System.Collections.IDictionary] -or
-              $identity.Count -ne 5 -or (Compare-Object @($identity.Keys) @('schema','synthetic_only','build_version','build_sha','fixture_command') -CaseSensitive) -or
-              $identity.schema -isnot [string] -or $identity.schema -cne 'harbor-console-fixture-build-v1' -or
-              $identity.synthetic_only -isnot [bool] -or !$identity.synthetic_only -or
-              $identity.build_version -isnot [string] -or $identity.build_version -cne $expectedLabel -or
-              $identity.build_sha -isnot [string] -or $identity.build_sha -cne $env:HARBOR_FIXTURE_SOURCE -or
-              $identity.fixture_command -isnot [string] -or $identity.fixture_command -cne '--fixture-frame-export') {
-            throw 'Unexpected runtime fixture build identity'
+            if ($child.ExitCode -ne 0) { throw 'Console startup probe failed' }
+            $seen = @($child.StandardOutput.ReadToEnd() -split '\r?\n')
+            foreach ($expected in @($fixture.FullName, "config.yaml: $(Join-Path $fixture.FullName 'config.yaml')", "keys.yaml:   $(Join-Path $fixture.FullName 'keys.yaml')")) {
+              if ($seen -cnotcontains $expected) { throw 'Console startup probe did not report the isolated fixture directory' }
+            }
+          } finally {
+            $child.Dispose()
           }
-          "Verified internal synthetic runtime identity: $($identity.build_version) / $($identity.build_sha)" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-          # No arguments: must exit 2 promptly and never start the normal app.
-          $proc = Start-Process -FilePath $exe -WorkingDirectory $dest.FullName -PassThru
-          try {
-            if (!$proc.WaitForExit(5000)) { if (!$proc.HasExited) { $proc.Kill() }; throw 'Fixture artifact entered an unexpected app mode' }
-            if ($proc.ExitCode -ne 2) { throw 'Fixture artifact did not reject absent arguments' }
-          } finally { $proc.Dispose() }
-          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  fag-console-fixture.exe" | Set-Content -Encoding ascii (Join-Path $dest.FullName 'SHA256SUMS.txt')
-          $env:HARBOR_FIXTURE_SOURCE | Set-Content -Encoding ascii (Join-Path $dest.FullName 'SOURCE.txt')
-          $expectedLabel | Set-Content -Encoding ascii (Join-Path $dest.FullName 'BUILD_LABEL.txt')
-          'Internal synthetic diagnostic only; not a portable release or update asset.' | Set-Content -Encoding ascii (Join-Path $dest.FullName 'DIAGNOSTIC_ONLY.txt')
-          Copy-Item -LiteralPath LICENSE -Destination $dest.FullName
+      - name: Stage portable package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item target/release/fag-console.exe dist/
+          Copy-Item README.md dist/
+          if (Test-Path CHANGELOG.md) { Copy-Item CHANGELOG.md dist/ }
+          if (Test-Path LICENSE) { Copy-Item LICENSE dist/ }
+          Get-FileHash dist/fag-console.exe -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLowerInvariant())  fag-console.exe" } |
+            Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          if ($env:HARBOR_PACKAGE_SOURCE) {
+            if ($env:HARBOR_BUILD_TAG -cne 'v0.1.2-test.19') { throw 'Unexpected Test channel version' }
+            $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath 'dist/fag-console.exe').Path)
+            if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4d -or $bytes[1] -ne 0x5a) { throw 'Console is not a PE executable' }
+            $pe = [BitConverter]::ToInt32($bytes, 60)
+            if ($pe -lt 64 -or $pe -gt ($bytes.Length - 6) -or
+                [BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or
+                [BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664) { throw 'Console is not a Windows x64 PE executable' }
+            $raw = [Text.Encoding]::ASCII.GetString($bytes)
+            if (!$raw.Contains($env:HARBOR_BUILD_TAG) -or !$raw.Contains($env:HARBOR_PACKAGE_SOURCE)) {
+              throw 'Candidate lacks the version/source build identity'
+            }
+            $env:HARBOR_PACKAGE_SOURCE | Set-Content -Encoding ascii dist/SOURCE.txt
+            $env:HARBOR_BUILD_TAG | Set-Content -Encoding ascii dist/TAG.txt
+          }
       - uses: actions/upload-artifact@v4
-        if: ${{ env.HARBOR_FIXTURE_SOURCE != '' }}
         with:
-          name: harbor-console-fixture-frame-${{ github.run_id }}-windows-x64-internal
-          path: fixture-dist/
+          name: ${{ env.HARBOR_PACKAGE_SOURCE && format('harbor-console-{0}-windows-x64-staging', env.HARBOR_BUILD_TAG) || 'agent-harbor-console-windows-x64' }}
+          path: dist/
           if-no-files-found: error
-          retention-days: 7

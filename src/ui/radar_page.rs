@@ -1,9 +1,10 @@
 //! Radar catalog and explicit navigation to the existing local management workflow.
 use crate::gateway::{self, Fetcher, RadarCatalog};
 use crate::kernel::i18n::{t, tf};
-use crate::theme::*;
-use crate::widgets::{page_header, primary_button, outline_button_enabled};
-use egui::{Frame, Margin, RichText, Ui};
+use crate::theme::graphite::{self, palette_for_ui};
+use crate::ui::trace_page::observation_skin as skin;
+use crate::widgets::{self, surface::{self, Tone}};
+use egui::{RichText, Ui};
 
 #[derive(Default)]
 pub struct RadarUi {
@@ -42,17 +43,22 @@ pub enum RadarAction {
 }
 
 pub fn show(ui: &mut Ui, state: &mut RadarUi, connected: bool, busy: bool) -> RadarAction {
+    graphite::page(ui, |ui| show_surface(ui, state, connected, busy))
+}
+
+fn show_surface(ui: &mut Ui, state: &mut RadarUi, connected: bool, busy: bool) -> RadarAction {
+    let p = palette_for_ui(ui);
     let mut action = RadarAction::None;
-    Frame::new().inner_margin(Margin::symmetric(28, 14)).show(ui, |ui| {
-        page_header(ui, t("资源雷达"), t("发现候选资源，复用网关的渠道和密钥管理"), |ui| {
-            if ui.add_enabled_ui(!state.data.loading, |ui| primary_button(ui, t("刷新")).clicked()).inner {
+    widgets::page_frame(ui).show(ui, |ui| {
+        skin::page_header(ui, t("资源雷达"), t("发现候选资源，复用网关的渠道和密钥管理"), |ui| {
+            if ui.add_enabled_ui(!state.data.loading, |ui| skin::primary_button(ui, t("刷新")).clicked()).inner {
                 action = RadarAction::Refresh;
             }
             if state.data.loading { ui.spinner(); }
         });
         if let Some(err) = &state.data.err {
-            ui.colored_label(RED, err);
-            if state.data.value.is_some() { ui.colored_label(AMBER, t("显示上次成功读取的数据，可能已过期")); }
+            ui.colored_label(p.red, err);
+            if state.data.value.is_some() { ui.colored_label(p.amber, t("显示上次成功读取的数据，可能已过期")); }
         }
         let Some(catalog) = state.data.value.as_ref() else {
             if state.data.loading { ui.label(t("加载中…")); }
@@ -62,29 +68,29 @@ pub fn show(ui: &mut Ui, state: &mut RadarUi, connected: bool, busy: bool) -> Ra
         let missing = catalog.resources.iter().filter(|r| r.connection_status == "not_detected").count();
         let without_key = catalog.resources.iter().filter(|r| r.connection_status == "configured_without_key").count();
         let cards = [
-            (t("候选资源"), catalog.resources.len(), TEXT),
-            (t("已配置密钥"), configured, BLUE),
-            (t("未检测到配置"), missing, AMBER),
-            (t("已配置渠道，无密钥"), without_key, TEXT_MUTED),
+            (t("候选资源"), catalog.resources.len(), p.text),
+            (t("已配置密钥"), configured, p.blue),
+            (t("未检测到配置"), missing, p.amber),
+            (t("已配置渠道，无密钥"), without_key, p.text_muted),
         ];
         let cols = if ui.available_width() >= 850.0 { 4 } else { 2 };
         for row in cards.chunks(cols) {
             ui.columns(cols, |columns| {
                 for (i, (label, value, color)) in row.iter().enumerate() {
                     let width = columns[i].available_width();
-                    crate::widgets::stat_card(&mut columns[i], width, label, &value.to_string(), "", *color);
+                    surface::stat_card(&mut columns[i], width, label, &value.to_string(), "", *color);
                 }
             });
             ui.add_space(6.0);
         }
         ui.label(if catalog.live_sync { t("后端报告已开启同步") } else { t("内置候选目录，尚未自动同步") });
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(tf("目录来源：{}", &[&catalog.source])).small().color(TEXT_MUTED));
+            ui.label(RichText::new(tf("目录来源：{}", &[&catalog.source])).small().color(p.text_muted));
             if let Some(last) = state.data.loaded_at {
-                ui.label(RichText::new(tf("上次成功读取：{} 秒前", &[&last.elapsed().as_secs()])).small().color(TEXT_MUTED));
+                ui.label(RichText::new(tf("上次成功读取：{} 秒前", &[&last.elapsed().as_secs()])).small().color(p.text_muted));
             }
         });
-        ui.label(RichText::new(t("候选不代表免费、可用或已授权；真实额度需单独核实。")).color(AMBER));
+        ui.label(RichText::new(t("候选不代表免费、可用或已授权；真实额度需单独核实。")).color(p.amber));
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             ui.add_sized([260.0, 30.0], egui::TextEdit::singleline(&mut state.search).hint_text(t("搜索 Provider")));
@@ -93,7 +99,7 @@ pub fn show(ui: &mut Ui, state: &mut RadarUi, connected: bool, busy: bool) -> Ra
                 .selected_text([t("全部"), t("未检测到配置"), t("已配置渠道"), t("已配置渠道，无密钥")][state.tab.min(3)])
                 .show_ui(ui, |ui| {
                     for (index, label) in [t("全部"), t("未检测到配置"), t("已配置渠道"), t("已配置渠道，无密钥")].into_iter().enumerate() {
-                        ui.selectable_value(&mut state.tab, index, label);
+                        if surface::choice(ui, state.tab == index, label).clicked() { state.tab = index; }
                     }
                 });
         });
@@ -116,44 +122,44 @@ pub fn show(ui: &mut Ui, state: &mut RadarUi, connected: bool, busy: bool) -> Ra
                     for (index, resource) in row.iter().enumerate() {
                         let ui = &mut columns[index];
                         ui.push_id(&resource.id, |ui| {
-                            crate::widgets::section_card(ui, |ui| {
+                            skin::section_card(ui, |ui| {
                                 ui.set_min_height(156.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&resource.name).size(17.0).strong().color(TEXT));
-                        let color = match resource.connection_status.as_str() {
-                            "configured_with_key" => GREEN,
-                            "configured_without_key" => AMBER,
-                            _ => TEXT_MUTED,
+                        ui.label(RichText::new(&resource.name).size(17.0).strong().color(p.text));
+                        let tone = match resource.connection_status.as_str() {
+                            "configured_with_key" => Tone::Success,
+                            "configured_without_key" => Tone::Warning,
+                            _ => Tone::Neutral,
                         };
-                        crate::widgets::badge_color(ui, connection_label(&resource.connection_status), SECONDARY, color);
+                        surface::badge(ui, connection_label(&resource.connection_status), tone);
                     });
                     ui.horizontal_wrapped(|ui| {
-                        crate::widgets::badge(ui, &resource.adapter_hint);
+                        surface::badge(ui, &resource.adapter_hint, Tone::Neutral);
                         let policy = if resource.policy_status == "unverified" { t("政策未核实") } else { resource.policy_status.as_str() };
-                        crate::widgets::badge_color(ui, policy, SECONDARY, AMBER);
-                        ui.label(RichText::new(if resource.quota.is_none() { t("额度未知") } else { t("已返回额度元数据，仍需核实") }).small().color(TEXT_MUTED));
+                        surface::badge(ui, policy, Tone::Warning);
+                        ui.label(RichText::new(if resource.quota.is_none() { t("额度未知") } else { t("已返回额度元数据，仍需核实") }).small().color(p.text_muted));
                     });
-                    crate::widgets::divider(ui);
+                    skin::divider(ui);
                     if resource.configured_channels.is_empty() {
                         // Public metadata is a lead, not trusted routing configuration.
-                        if outline_button_enabled(ui, t("新建渠道草稿"), !busy).clicked() {
+                        if skin::outline_button_enabled(ui, t("新建渠道草稿"), !busy).clicked() {
                             action = RadarAction::Draft { id: resource.id.clone(), adapter: resource.adapter_hint.clone() };
                         }
-                        ui.label(RichText::new(t("先核对官方文档、调用地址与收费政策，再手动填写 Key。")).small().color(TEXT_MUTED));
+                        ui.label(RichText::new(t("先核对官方文档、调用地址与收费政策，再手动填写 Key。")).small().color(p.text_muted));
                     }
                     for channel in &resource.configured_channels {
                         ui.label(tf("渠道 {} · {} · {} 个配置密钥", &[&channel.name, &if channel.enabled { t("已启用") } else { t("已停用") }, &channel.configured_key_count]));
                         ui.horizontal_wrapped(|ui| {
-                            if outline_button_enabled(ui, t("添加密钥"), !busy).clicked() {
+                            if skin::outline_button_enabled(ui, t("添加密钥"), !busy).clicked() {
                                 action = RadarAction::AddKey(channel.name.clone());
                             }
-                            if outline_button_enabled(ui, t("管理密钥"), !busy).clicked() {
+                            if skin::outline_button_enabled(ui, t("管理密钥"), !busy).clicked() {
                                 action = RadarAction::ManageKeys(channel.name.clone());
                             }
-                            if outline_button_enabled(ui, t("刷新模型"), !busy && connected && channel.enabled && channel.configured_key_count > 0).clicked() {
+                            if skin::outline_button_enabled(ui, t("刷新模型"), !busy && connected && channel.enabled && channel.configured_key_count > 0).clicked() {
                                 action = RadarAction::DiscoverModels(channel.name.clone());
                             }
-                            if outline_button_enabled(ui, t("查看模型"), !busy && connected).clicked() {
+                            if skin::outline_button_enabled(ui, t("查看模型"), !busy && connected).clicked() {
                                 action = RadarAction::ManageModels(channel.name.clone());
                             }
                         });
@@ -176,4 +182,39 @@ pub fn show(ui: &mut Ui, state: &mut RadarUi, connected: bool, busy: bool) -> Ra
         });
     });
     action
+}
+
+
+#[cfg(test)]
+#[test]
+fn radar_entire_surface_paints_catalog_and_unverified_status_in_both_modes() {
+    use crate::ui::widgets::surface_paint_test_support as paint;
+    for dark in [false, true] {
+        let ctx = paint::context(dark);
+        let p = graphite::palette(&ctx);
+        let mut state = RadarUi::default();
+        state.data.value = Some(serde_json::from_value(serde_json::json!({
+            "schema_version": 1, "source": "fixture", "live_sync": false,
+            "resources": [{
+                "id": "test-candidate", "name": "Radar fixture", "official_portal": "https://example.com/keys",
+                "official_docs": "https://example.com/docs", "adapter_hint": "test-adapter", "policy_status": "unverified",
+                "quota": null, "connection_status": "not_detected", "configured_channels": []
+            }]
+        })).unwrap());
+        for width in [900.0, 1600.0] {
+            let output = ctx.run_ui(paint::input(width), |ui| {
+                assert!(matches!(show(ui, &mut state, false, true), RadarAction::None));
+                // The wrapper must not darken the surrounding legacy UI.
+                assert_eq!(palette_for_ui(ui).card, crate::theme::CARD);
+            });
+            paint::assert_ink(&output.shapes, "Radar fixture", p.text);
+            paint::assert_ink(&output.shapes, "test-adapter", p.text_muted);
+            paint::assert_ink(&output.shapes, t("政策未核实"), p.amber);
+            paint::assert_fill(&output.shapes, p.card);
+            paint::assert_fill(&output.shapes, p.secondary);
+            assert_eq!(state.tab, 0);
+            assert!(state.search.is_empty());
+            assert_eq!(state.data.value.as_ref().unwrap().resources.len(), 1);
+        }
+    }
 }

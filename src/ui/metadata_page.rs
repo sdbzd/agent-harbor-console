@@ -4,7 +4,9 @@
 use crate::kernel::i18n;
 use crate::gateway::{FamilyView, MetaModelView, SyncView};
 use crate::theme::*;
-use crate::widgets::*;
+use crate::theme::graphite::{self, is_graphite_ui, palette_for_ui};
+use crate::ui::trace_page::observation_skin as skin;
+use crate::widgets::{*, surface::{self, Tone}};
 use egui::{Align, Frame, Label, Layout, Margin, RichText, Ui};
 use egui_extras::Column;
 
@@ -28,6 +30,18 @@ pub fn show(
     loading: bool,
     mui: &mut MetaUi,
 ) -> bool {
+    graphite::page(ui, |ui| show_surface(ui, meta, sync, families, loading, mui))
+}
+
+fn show_surface(
+    ui: &mut Ui,
+    meta: Option<&Vec<MetaModelView>>,
+    sync: Option<&Vec<SyncView>>,
+    families: Option<&Vec<FamilyView>>,
+    loading: bool,
+    mui: &mut MetaUi,
+) -> bool {
+    let p = palette_for_ui(ui);
     let mut refresh = false;
     Frame::new()
         .inner_margin(Margin {
@@ -38,21 +52,21 @@ pub fn show(
             ..Default::default()
         })
         .show(ui, |ui| {
-            page_header(
+            skin::page_header(
                 ui,
                 i18n::t("元数据"),
                 i18n::t("模型能力、价格、上下文窗口与同步源"),
                 |ui| {
-                    if primary_button(ui, i18n::t("刷新")).clicked() {
+                    if skin::primary_button(ui, i18n::t("刷新")).clicked() {
                         refresh = true;
                     }
                     if loading {
-                        ui.label(RichText::new(i18n::t("加载中…")).small().color(TEXT_MUTED));
+                        ui.label(RichText::new(i18n::t("加载中…")).small().color(p.text_muted));
                     }
                 },
             );
             ui.add_space(10.0);
-            mui.tab = segmented(ui, &[i18n::t("模型元数据"), i18n::t("同步源"), i18n::t("模型家族")], mui.tab);
+            mui.tab = skin::segmented(ui, &[i18n::t("模型元数据"), i18n::t("同步源"), i18n::t("模型家族")], mui.tab);
             ui.add_space(10.0);
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
@@ -71,7 +85,7 @@ pub fn show(
 // Share the same measured, responsive stat layout as other pages; no fixed
 // four-column width or unscoped change to the following toolbar's spacing.
 fn metadata_model_summary(ui: &mut Ui, total: usize, with_ctx: usize, with_pricing: usize, with_vision: usize) {
-    stat_grid(ui, &[
+    skin::stat_grid(ui, &[
         (i18n::t("元数据模型"), fmt_num(total as u64), i18n::t("条").into(), TEXT),
         (i18n::t("有上下文窗口"), fmt_num(with_ctx as u64), i18n::t("条").into(), TEXT),
         (i18n::t("有价格"), fmt_num(with_pricing as u64), i18n::t("条").into(), TEXT),
@@ -80,15 +94,19 @@ fn metadata_model_summary(ui: &mut Ui, total: usize, with_ctx: usize, with_prici
 }
 
 fn metadata_sync_summary(ui: &mut Ui, sources: usize, found: u64, updated: u64, errs: usize) {
-    stat_grid(ui, &[
+    // The shared dark grid maps legacy semantic roles to graphite. On light,
+    // use the stronger text ink directly for error counts.
+    let error_ink = if is_graphite_ui(ui) { RED } else { palette_for_ui(ui).red };
+    skin::stat_grid(ui, &[
         (i18n::t("同步源"), sources.to_string(), i18n::t("个").into(), TEXT),
         (i18n::t("发现条目"), fmt_num(found), i18n::t("条").into(), TEXT),
         (i18n::t("更新条目"), fmt_num(updated), i18n::t("条").into(), TEXT),
-        (i18n::t("异常"), errs.to_string(), i18n::t("个").into(), if errs > 0 { RED } else { TEXT_MUTED }),
+        (i18n::t("异常"), errs.to_string(), i18n::t("个").into(), if errs > 0 { error_ink } else { TEXT_MUTED }),
     ]);
 }
 
 fn tab_models(ui: &mut Ui, meta: Option<&Vec<MetaModelView>>, mui: &mut MetaUi) {
+    let p = palette_for_ui(ui);
     let all = meta.map(|v| v.as_slice()).unwrap_or(&[]);
     let q = mui.search.trim().to_lowercase();
     let list: Vec<&MetaModelView> = all
@@ -127,14 +145,14 @@ fn tab_models(ui: &mut Ui, meta: Option<&Vec<MetaModelView>>, mui: &mut MetaUi) 
         if ui.checkbox(&mut p, i18n::t("有价格")).changed() {
             mui.pricing_only = p;
         }
-        muted(ui, &i18n::tf("{} / {} 条", &[&list.len(), &all.len()]));
+        skin::muted(ui, &i18n::tf("{} / {} 条", &[&list.len(), &all.len()]));
     });
     ui.add_space(8.0);
 
-    card(ui, |ui| {
+    skin::card(ui, |ui| {
         ui.set_width(ui.available_width());
         if list.is_empty() {
-            muted(ui, i18n::t("暂无元数据"));
+            skin::muted(ui, i18n::t("暂无元数据"));
             return;
         }
         let w = ui.available_width();
@@ -160,7 +178,7 @@ fn tab_models(ui: &mut Ui, meta: Option<&Vec<MetaModelView>>, mui: &mut MetaUi) 
                 i18n::t("更新"),
             ] {
                 h.col(|ui| {
-                    ui.label(RichText::new(t).size(12.0).strong().color(TEXT));
+                    ui.label(RichText::new(t).size(12.0).strong().color(p.text));
                 });
             }
         })
@@ -173,15 +191,15 @@ fn tab_models(ui: &mut Ui, meta: Option<&Vec<MetaModelView>>, mui: &mut MetaUi) 
                     } else {
                         &m.display_name
                     };
-                    ui.add(Label::new(RichText::new(name).size(12.0)).truncate()).on_hover_text(&m.model_id);
+                    ui.add(Label::new(RichText::new(name).size(12.0).color(p.text)).truncate()).on_hover_text(&m.model_id);
                 });
                 row.col(|ui| {
-                    ui.add(Label::new(RichText::new(&m.provider).size(11.5)).truncate()).on_hover_text(&m.provider);
+                    ui.add(Label::new(RichText::new(&m.provider).size(11.5).color(p.text)).truncate()).on_hover_text(&m.provider);
                 });
-                row.col(|ui| muted(ui, &fmt_tokens(m.context_window)));
-                row.col(|ui| muted(ui, &fmt_tokens(m.max_completion_tokens)));
-                row.col(|ui| muted(ui, &fmt_price(m.pricing_prompt)));
-                row.col(|ui| muted(ui, &fmt_price(m.pricing_completion)));
+                row.col(|ui| skin::muted(ui, &fmt_tokens(m.context_window)));
+                row.col(|ui| skin::muted(ui, &fmt_tokens(m.max_completion_tokens)));
+                row.col(|ui| skin::muted(ui, &fmt_price(m.pricing_prompt)));
+                row.col(|ui| skin::muted(ui, &fmt_price(m.pricing_completion)));
                 row.col(|ui| {
                     let mut caps = Vec::new();
                     if m.supports_tools {
@@ -194,17 +212,17 @@ fn tab_models(ui: &mut Ui, meta: Option<&Vec<MetaModelView>>, mui: &mut MetaUi) 
                         caps.push(i18n::t("推理"));
                     }
                     if caps.is_empty() {
-                        muted(ui, "—");
+                        skin::muted(ui, "—");
                     } else {
-                        ui.label(RichText::new(caps.join(" ")).size(10.5).color(TEXT_MUTED));
+                        ui.label(RichText::new(caps.join(" ")).size(10.5).color(p.text_muted));
                     }
                 });
-                row.col(|ui| muted(ui, &ago(m.last_updated_at)));
+                row.col(|ui| skin::muted(ui, &ago(m.last_updated_at)));
             });
         });
         if list.len() > 600 {
             ui.add_space(6.0);
-            muted(
+            skin::muted(
                 ui,
                 &i18n::tf("仅显示前 600 条（共 {} 条，请用筛选缩小范围）", &[&list.len()]),
             );
@@ -213,22 +231,23 @@ fn tab_models(ui: &mut Ui, meta: Option<&Vec<MetaModelView>>, mui: &mut MetaUi) 
 }
 
 fn tab_sync(ui: &mut Ui, sync: Option<&Vec<SyncView>>) {
+    let p = palette_for_ui(ui);
     let list = sync.map(|v| v.as_slice()).unwrap_or(&[]);
     let errs = list.iter().filter(|s| s.error.is_some()).count();
     metadata_sync_summary(ui, list.len(),
         list.iter().map(|s| s.items_found).sum::<u64>(),
         list.iter().map(|s| s.items_updated).sum::<u64>(), errs);
 
-    card(ui, |ui| {
+    skin::card(ui, |ui| {
         ui.set_width(ui.available_width());
-        section_title(
+        skin::section_title(
             ui,
             i18n::t("同步源"),
             i18n::t("模型元数据来源（models.dev / 各供应商 / 本地）"),
         );
         ui.add_space(8.0);
         if list.is_empty() {
-            muted(ui, i18n::t("暂无同步记录"));
+            skin::muted(ui, i18n::t("暂无同步记录"));
             return;
         }
         compact_data_table(ui, "meta_sync", &[Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::remainder()],
@@ -236,7 +255,7 @@ fn tab_sync(ui: &mut Ui, sync: Option<&Vec<SyncView>>) {
             .header(META_HEADER_H, |mut h| {
                 for t in [i18n::t("来源"), i18n::t("发现"), i18n::t("更新"), i18n::t("最近同步"), i18n::t("错误")] {
                     h.col(|ui| {
-                        ui.label(RichText::new(t).size(12.0).strong().color(TEXT));
+                        ui.label(RichText::new(t).size(12.0).strong().color(p.text));
                     });
                 }
             })
@@ -244,19 +263,19 @@ fn tab_sync(ui: &mut Ui, sync: Option<&Vec<SyncView>>) {
                 body.rows(META_ROW_H, list.len(), |mut row| {
                     let s = &list[row.index()];
                     row.col(|ui| {
-                        ui.add(Label::new(RichText::new(&s.source).size(12.5)).truncate());
+                        ui.add(Label::new(RichText::new(&s.source).size(12.5).color(p.text)).truncate());
                     });
-                    row.col(|ui| muted(ui, &fmt_num(s.items_found)));
-                    row.col(|ui| muted(ui, &fmt_num(s.items_updated)));
-                    row.col(|ui| muted(ui, &fmt_dt(s.last_sync_at)));
+                    row.col(|ui| skin::muted(ui, &fmt_num(s.items_found)));
+                    row.col(|ui| skin::muted(ui, &fmt_num(s.items_updated)));
+                    row.col(|ui| skin::muted(ui, &fmt_dt(s.last_sync_at)));
                     row.col(|ui| match &s.error {
                         Some(e) => {
                             ui.add(
-                                Label::new(RichText::new(short(e, 40)).size(11.0).color(RED))
+                                Label::new(RichText::new(short(e, 40)).size(11.0).color(p.red))
                                     .truncate(),
                             );
                         }
-                        None => status_text(ui, i18n::t("正常"), GREEN),
+                        None => surface::status(ui, i18n::t("正常"), Tone::Success),
                     });
                 });
             });
@@ -264,15 +283,16 @@ fn tab_sync(ui: &mut Ui, sync: Option<&Vec<SyncView>>) {
 }
 
 fn tab_families(ui: &mut Ui, families: Option<&Vec<FamilyView>>) {
+    let p = palette_for_ui(ui);
     let list = families.map(|v| v.as_slice()).unwrap_or(&[]);
     if list.is_empty() {
-        card(ui, |ui| muted(ui, i18n::t("暂无模型家族")));
+        skin::card(ui, |ui| skin::muted(ui, i18n::t("暂无模型家族")));
         return;
     }
     ui.label(
         RichText::new(i18n::tf("共 {} 个模型家族（同一模型在多个供应商提供）", &[&list.len()]))
         .small()
-        .color(TEXT_MUTED),
+        .color(p.text_muted),
     );
     ui.add_space(8.0);
     let mut sorted: Vec<&FamilyView> = list.iter().collect();
@@ -282,14 +302,14 @@ fn tab_families(ui: &mut Ui, families: Option<&Vec<FamilyView>>) {
             .then_with(|| a.id.cmp(&b.id))
     });
     for f in sorted {
-        card(ui, |ui| {
+        skin::card(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(&f.id).size(13.0).strong());
+                ui.label(RichText::new(&f.id).size(13.0).strong().color(p.text));
                 ui.add_space(6.0);
-                badge(ui, &i18n::tf("{} 个供应商", &[&f.provider_count]));
+                surface::badge(ui, &i18n::tf("{} 个供应商", &[&f.provider_count]), Tone::Neutral);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    muted(
+                    skin::muted(
                         ui,
                         &i18n::tf("最大上下文 {}", &[&fmt_tokens(f.max_context_window)]),
                     );
@@ -298,7 +318,7 @@ fn tab_families(ui: &mut Ui, families: Option<&Vec<FamilyView>>) {
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 for p in &f.providers {
-                    badge(ui, p);
+                    surface::badge(ui, p, Tone::Neutral);
                     ui.add_space(4.0);
                 }
             });
@@ -326,18 +346,20 @@ fn metadata_summary_cards_fit_narrow_and_keep_following_toolbar_spacing() {
         };
         let values = if sync { ["7".to_owned(), fmt_num(303_456_789), fmt_num(103_456_789), "3".to_owned()] }
             else { [fmt_num(12_345), fmt_num(10_123), fmt_num(9_876), fmt_num(1_234)] };
-        for width in [1200.0, 500.0, 350.0] {
+        for (width, dark) in [1200.0, 500.0, 350.0].into_iter().flat_map(|width| [(width, false), (width, true)]) {
             let ctx = egui::Context::default();
             crate::theme::apply_light(&ctx);
-            crate::theme::set_graphite(&ctx, false);
+            crate::theme::set_graphite(&ctx, dark);
             let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1000.0));
             let output = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
-                let old_spacing = ui.spacing().item_spacing.x;
-                if sync { metadata_sync_summary(ui, 7, 303_456_789, 103_456_789, 3); }
-                else { metadata_model_summary(ui, 12_345, 10_123, 9_876, 1_234); }
-                assert_eq!(ui.spacing().item_spacing.x, old_spacing);
+                graphite::scope(ui, |ui| {
+                    let old_spacing = ui.spacing().item_spacing.x;
+                    if sync { metadata_sync_summary(ui, 7, 303_456_789, 103_456_789, 3); }
+                    else { metadata_model_summary(ui, 12_345, 10_123, 9_876, 1_234); }
+                    assert_eq!(ui.spacing().item_spacing.x, old_spacing);
+                });
             });
-            let cards = labels.map(|label| layout::card(&output.shapes, i18n::t(label), false));
+            let cards = labels.map(|label| layout::card(&output.shapes, i18n::t(label), dark));
             for (i, rect) in cards.iter().enumerate() {
                 assert!(viewport.expand(1.0).contains_rect(*rect), "card exceeds viewport {width}: {rect:?}");
                 layout::in_card(*rect, layout::text_in(&output.shapes, &values[i], Some(*rect)));
@@ -383,12 +405,11 @@ fn metadata_lists_use_natural_sparse_height_and_preserve_dense_caps() {
                     let _ = render(&mut mui);
                     let frame = render(&mut mui);
                     let case = format!("dark={dark} width={width} sync={sync} count={count}");
-                    // Metadata retains its existing shared card fill in both
-                    // themes; the test checks geometry, not a palette change.
+                    // Check the same geometry against the actual scoped card fill.
                     let id = if count == 0 {
                         if sync { i18n::t("暂无同步记录") } else { i18n::t("暂无元数据") }
                     } else if sync { "sync-000" } else { "model-000" };
-                    let panel = layout::card(&frame.shapes, id, false);
+                    let panel = layout::card(&frame.shapes, id, dark);
                     let max_h = if count == 0 { if sync { 130.0 } else { 60.0 } }
                         else if count <= 4 { 30.0 + count as f32 * 40.0 + if sync { 110.0 } else { 45.0 } }
                         else if sync { 420.0 } else { 550.0 };
@@ -400,6 +421,63 @@ fn metadata_lists_use_natural_sparse_height_and_preserve_dense_caps() {
                     }
                 }
             }
+        }
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn metadata_all_tabs_paint_scoped_content_and_keep_unknown_distinct_from_free() {
+    use crate::ui::widgets::surface_paint_test_support as paint;
+    assert_eq!(fmt_price(None), "—");
+    assert_eq!(fmt_price(Some(0.0)), i18n::t("免费"));
+    assert_eq!(fmt_price(Some(0.0025)), "$0.0025");
+    let models = vec![MetaModelView {
+        display_name: "Metadata fixture".into(), model_id: "meta-fixture-id".into(),
+        provider: "fixture-provider".into(), pricing_prompt: None, pricing_completion: Some(0.0),
+        context_window: None, max_completion_tokens: Some(4096), ..Default::default()
+    }];
+    let sources = vec![
+        SyncView { source: "fixture-sync-error".into(), error: Some("Fixture sync error".into()), ..Default::default() },
+        SyncView { source: "fixture-sync-ok".into(), ..Default::default() },
+    ];
+    let families = vec![FamilyView {
+        id: "Fixture family".into(), provider_count: 1,
+        providers: vec!["fixture-family-provider".into()], max_context_window: None, ..Default::default()
+    }];
+    for dark in [false, true] {
+        let ctx = paint::context(dark);
+        let p = graphite::palette(&ctx);
+        for tab in [0, 1, 2] {
+            let mut mui = MetaUi { tab, ..Default::default() };
+            let render = |mui: &mut MetaUi| ctx.run_ui(paint::input(1600.0), |ui| {
+                assert!(!show(ui, Some(&models), Some(&sources), Some(&families), false, mui));
+                assert_eq!(palette_for_ui(ui).card, crate::theme::CARD);
+            });
+            let _ = render(&mut mui);
+            let frame = render(&mut mui);
+            paint::assert_fill(&frame.shapes, p.card);
+            match tab {
+                0 => {
+                    paint::assert_ink(&frame.shapes, "Metadata fixture", p.text);
+                    paint::assert_ink(&frame.shapes, "—", p.text_muted);
+                    paint::assert_ink(&frame.shapes, i18n::t("免费"), p.text_muted);
+                }
+                1 => {
+                    paint::assert_ink(&frame.shapes, "fixture-sync-error", p.text);
+                    paint::assert_ink(&frame.shapes, "Fixture sync error", p.red);
+                    paint::assert_ink(&frame.shapes, i18n::t("正常"), p.green);
+                }
+                _ => {
+                    paint::assert_ink(&frame.shapes, "Fixture family", p.text);
+                    paint::assert_ink(&frame.shapes, "fixture-family-provider", p.text_muted);
+                    paint::assert_fill(&frame.shapes, p.secondary);
+                }
+            }
+            assert_eq!(mui.tab, tab);
+            assert!(mui.search.is_empty());
+            assert!(!mui.vision_only && !mui.tools_only && !mui.pricing_only);
         }
     }
 }

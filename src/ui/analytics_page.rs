@@ -42,10 +42,11 @@ pub fn show(
     base: &str,
 ) -> bool {
     let mut refresh = false;
+    let horizontal_margin = crate::widgets::page_margin_x(ui);
     Frame::new()
         .inner_margin(Margin {
-            left: 28,
-            right: 28,
+            left: horizontal_margin,
+            right: horizontal_margin,
             top: 14,
             bottom: 20,
             ..Default::default()
@@ -323,97 +324,237 @@ fn daily_model_usage(
                 ));
             (date, counts)
         }).collect::<Vec<_>>();
+        // These are one linked workflow: selecting a gateway-local date in
+        // the calendar immediately updates the selected-day model detail.
+        // A wide view can show both without squeezing the seven-column
+        // detail below its measured minimum. Normal/narrow views keep the
+        // same vertical reading order, labels and all data.
         ui.add_space(6.0);
-        if ui.available_width() >= 530.0 {
-            let w = ui.available_width();
-            data_table(ui, "model-usage-calendar", &[
-                Column::initial(w * 0.24), Column::initial(w * 0.15),
-                Column::initial(w * 0.17), Column::initial(w * 0.17), Column::remainder(),
-            ], 218.0)
-            .header(26.0, |mut head| {
-                head.col(|ui| { ui.strong(i18n::t("日期")); });
-                for title in ["请求数", "输入 Token", "输出 Token", "总 Token"] {
-                    head.col(|ui| usage_number(ui, i18n::t(title).into(), false));
-                }
-            })
-            .body(|body| {
-                body.rows(26.0, series.len(), |mut line| {
-                    let (date, (requests, input, output)) = series[line.index()];
-                    line.col(|ui| select_usage_date(ui, aui, date, today));
-                    line.col(|ui| usage_number(ui, fmt_num(requests), false));
-                    line.col(|ui| usage_number(ui, fmt_num(input), false));
-                    line.col(|ui| usage_number(ui, fmt_num(output), false));
-                    line.col(|ui| usage_number(ui, format!("{} Token", fmt_num(input.saturating_add(output))), true));
+        let width = ui.available_width() - ui.spacing().item_spacing.x;
+        let calendar_min = model_usage_table_layout(ui, true, true).minimum_width();
+        let detail_min = model_usage_table_layout(ui, false, true).minimum_width();
+        if width >= calendar_min + detail_min {
+            // Prefer the linked 39:61 flow, but reserve the measured minimum
+            // for both tables. Font/locale changes may instead require stacking.
+            let left = (width * 0.39).clamp(calendar_min, width - detail_min);
+            let right = width - left;
+            // Give nested scrolling tables a finite max-rect height hint;
+            // a 0-height child could suppress every table body. egui allocates
+            // only the used min_rect, so this is not a fixed panel height.
+            let table_room = 240.0 + 120.0;
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(egui::Vec2::new(left, table_room), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(left);
+                    daily_model_calendar(ui, &series, aui, today, true);
+                });
+                ui.allocate_ui_with_layout(egui::Vec2::new(right, table_room), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(right);
+                    daily_model_detail(ui, &filtered, aui, today, true);
                 });
             });
         } else {
-            // Keep the exact values readable without squeezing them into tiny columns.
-            for (date, (requests, input, output)) in &series {
-                ui.horizontal_wrapped(|ui| {
-                    select_usage_date(ui, aui, date, today);
-                    ui.label(RichText::new(format!("{} Token", fmt_num(input.saturating_add(*output)))).monospace().strong());
-                });
-                muted(ui, &i18n::tf("{} 次请求 · 输入 {} / 输出 {}", &[&fmt_num(*requests), &fmt_num(*input), &fmt_num(*output)]));
-            }
-        }
-
-        let date = aui.model_usage_date.as_ref().unwrap_or(today);
-        let mut rows = filtered.into_iter().filter(|row| &row.date == date).collect::<Vec<&ModelUsageDay>>();
-        rows.sort_by(|a, b| b.tokens().cmp(&a.tokens())
-            .then_with(|| a.provider.cmp(&b.provider)).then_with(|| a.model_id.cmp(&b.model_id)));
-        ui.add_space(9.0);
-        ui.label(RichText::new(i18n::tf("{} 模型用量", &[&date])).strong());
-        muted(ui, i18n::t("网关已记录用量，不等同上游账单。旧记录可能未区分实报与估算。"));
-        if rows.is_empty() {
-            muted(ui, i18n::t("该日没有匹配的网关用量记录"));
-            return;
-        }
-        let w = ui.available_width();
-        if w < 720.0 {
-            for row in &rows {
-                divider(ui);
-                ui.add(Label::new(RichText::new(&row.model_id).strong()).truncate()).on_hover_text(&row.model_id);
-                muted(ui, &row.provider);
-                ui.label(RichText::new(format!("{} Token", fmt_num(row.tokens()))).monospace());
-                muted(ui, &i18n::tf("{} 次请求 · 输入 {} / 输出 {}", &[
-                    &fmt_num(row.total_requests), &fmt_num(row.total_prompt_tokens), &fmt_num(row.total_completion_tokens),
-                ]));
-                ui.horizontal_wrapped(|ui| {
-                    muted(ui, &format!("{} {}", i18n::t("上游实报"), known_usage(row, row.reported())));
-                    muted(ui, &format!("{} {}", i18n::t("本地估算"), known_usage(row, row.estimated())));
-                });
-            }
-        } else {
-            // Keep short model results compact in both themes.
-            let body_height = (rows.len() as f32 * 42.0 + 12.0).min(240.0);
-            data_table(ui, "daily-model-usage", &[
-                Column::initial(w * 0.28), Column::initial(w * 0.10),
-                Column::initial(w * 0.11), Column::initial(w * 0.11),
-                Column::initial(w * 0.12), Column::initial(w * 0.11), Column::remainder(),
-            ], body_height)
-                .header(28.0, |mut h| {
-                    h.col(|ui| { ui.strong(i18n::t("模型 / 供应商")); });
-                    for title in ["请求数", "输入 Token", "输出 Token", "已记录合计", "上游实报", "本地估算"] {
-                        h.col(|ui| usage_number(ui, i18n::t(title).into(), false));
-                    }
-                })
-                .body(|body| {
-                    body.rows(42.0, rows.len(), |mut line| {
-                        let row = rows[line.index()];
-                        line.col(|ui| {
-                            ui.add(Label::new(RichText::new(&row.model_id).strong()).truncate()).on_hover_text(&row.model_id);
-                            muted(ui, &row.provider);
-                        });
-                        line.col(|ui| usage_number(ui, fmt_num(row.total_requests), false));
-                        line.col(|ui| usage_number(ui, fmt_num(row.total_prompt_tokens), false));
-                        line.col(|ui| usage_number(ui, fmt_num(row.total_completion_tokens), false));
-                        line.col(|ui| usage_number(ui, fmt_num(row.tokens()), true));
-                        line.col(|ui| usage_number(ui, known_usage(row, row.reported()), false));
-                        line.col(|ui| usage_number(ui, known_usage(row, row.estimated()), false));
-                    });
-                });
+            daily_model_calendar(ui, &series, aui, today, false);
+            ui.add_space(9.0);
+            daily_model_detail(ui, &filtered, aui, today, false);
         }
     });
+}
+
+fn daily_calendar_label() -> &'static str {
+    if i18n::is_zh() { "每日合计" } else { "Daily totals" }
+}
+
+// The shared table helper reserves an 8pt gap between columns and uses
+// ScrollStyle::solid(). Count widths are measured in the actual UI's
+// monospace font, not guessed pixel counts: a common billion-token value
+// must remain fully readable even in the compact two-panel layout.
+const MODEL_USAGE_TABLE_GAP: f32 = 8.0;
+const MODEL_USAGE_COMMON_COUNT: &str = "1,000,000,000";
+const CALENDAR_NUMBER_HEADS: [(&str, &str, &str); 4] = [
+    ("请求数", "请求", "Requests"),
+    ("输入 Token", "输入Token", "In Tok."),
+    ("输出 Token", "输出Token", "Out Tok."),
+    ("总 Token", "总Token", "Total Tok."),
+];
+const DETAIL_NUMBER_HEADS: [(&str, &str, &str); 6] = [
+    ("请求数", "请求", "Requests"),
+    ("输入 Token", "输入Token", "In Tok."),
+    ("输出 Token", "输出Token", "Out Tok."),
+    ("已记录合计", "记录合计", "Recorded"),
+    ("上游实报", "上游实报", "Reported"),
+    ("本地估算", "本地估算", "Estimated"),
+];
+
+fn compact_number_head(spec: (&'static str, &'static str, &'static str), zh: bool) -> &'static str {
+    if zh { spec.1 } else { spec.2 }
+}
+
+fn model_usage_headers(calendar: bool, compact: bool) -> Vec<(&'static str, &'static str)> {
+    let specs: &[(&str, &str, &str)] = if calendar { &CALENDAR_NUMBER_HEADS } else { &DETAIL_NUMBER_HEADS };
+    specs.iter().copied().map(|spec| {
+        let full = i18n::t(spec.0);
+        let visible = if compact { compact_number_head(spec, i18n::is_zh()) } else { full };
+        (visible, full)
+    }).collect()
+}
+
+fn measured_text_width(ui: &Ui, text: &str, style: egui::TextStyle) -> f32 {
+    ui.painter().layout_no_wrap(text.to_owned(), style.resolve(ui.style()), egui::Color32::WHITE).size().x.ceil()
+}
+
+struct ModelUsageTableLayout {
+    identity_min: f32,
+    number_widths: Vec<f32>,
+}
+impl ModelUsageTableLayout {
+    fn minimum_width(&self) -> f32 {
+        self.identity_min + self.number_widths.iter().sum::<f32>()
+            + MODEL_USAGE_TABLE_GAP * self.number_widths.len() as f32
+            + egui::style::ScrollStyle::solid().allocated_width()
+    }
+
+    // The old fractional widths (and a different locale/font) cannot
+    // safely seed this measured layout. The shared helper also incorporates
+    // viewport width, so deliberate resizing persists within this layout.
+    fn table_id(&self, base: &str, compact: bool) -> String {
+        format!("{base}|{}|{}|{:.0}|{:?}", compact, i18n::is_zh(), self.identity_min, self.number_widths)
+    }
+
+    // All spare room belongs to the date or model/provider identity, never
+    // to needless expansion of numeric columns. User resizing remains intact.
+    fn columns(&self) -> Vec<Column> {
+        std::iter::once(Column::remainder())
+            .chain(self.number_widths.iter().map(|width| Column::initial(*width)))
+            .collect()
+    }
+}
+
+fn model_usage_table_layout(ui: &Ui, calendar: bool, compact: bool) -> ModelUsageTableLayout {
+    let measured = |text: &str| measured_text_width(ui, text, egui::TextStyle::Monospace);
+    // Include a small layout tolerance rather than shortening actual values.
+    let count_width = measured(MODEL_USAGE_COMMON_COUNT) + 4.0;
+    let headers = model_usage_headers(calendar, compact);
+    let number_widths = headers.iter().enumerate().map(|(i, (visible, _))| {
+        let minimum = if calendar && !compact && i + 1 == headers.len() {
+            measured("1,000,000,000 Token") + 4.0
+        } else { count_width };
+        minimum.max(measured(visible) + 4.0)
+    }).collect();
+    let identity_min = if calendar {
+        let label = format!("{} 2026-12-31", i18n::t("今天"));
+        measured_text_width(ui, &label, egui::TextStyle::Body)
+            + 2.0 * ui.spacing().button_padding.x + 4.0
+    } else {
+        // Long model names still use their existing full tooltip. Allocate
+        // a meaningful identity column, not a single unreadable fragment.
+        (measured("provider/long-model-name") + 4.0).max(
+            measured_text_width(ui, i18n::t("模型 / 供应商"), egui::TextStyle::Body) + 4.0)
+    };
+    ModelUsageTableLayout { identity_min, number_widths }
+}
+
+fn daily_model_calendar(ui: &mut Ui, series: &[(&String, (u64, u64, u64))], aui: &mut AnalyticsUi, today: &String, paired: bool) {
+    ui.strong(daily_calendar_label());
+    ui.add_space(6.0);
+    let table = model_usage_table_layout(ui, true, paired);
+    if ui.available_width() + 0.01 >= table.minimum_width() {
+        data_table(ui, &table.table_id("model-usage-calendar-measured", paired), &table.columns(), 218.0)
+        .header(26.0, |mut head| {
+            head.col(|ui| { ui.strong(i18n::t("日期")); });
+            for (visible, full) in model_usage_headers(true, paired) {
+                head.col(|ui| usage_number_with_hover(ui, visible.into(), false, Some(full.into())));
+            }
+        })
+        .body(|body| {
+            body.rows(26.0, series.len(), |mut line| {
+                let (date, (requests, input, output)) = series[line.index()];
+                line.col(|ui| select_usage_date(ui, aui, date, today));
+                line.col(|ui| usage_number(ui, fmt_num(requests), false));
+                line.col(|ui| usage_number(ui, fmt_num(input), false));
+                line.col(|ui| usage_number(ui, fmt_num(output), false));
+                line.col(|ui| {
+                    let number = fmt_num(input.saturating_add(output));
+                    // The column header already identifies Token in the
+                    // paired chart; preserve the original explicit tooltip.
+                    if paired {
+                        let hover = format!("{number} Token");
+                        usage_number_with_hover(ui, number, true, Some(hover));
+                    } else {
+                        usage_number(ui, format!("{number} Token"), true);
+                    }
+                });
+            });
+        });
+    } else {
+        // Keep the exact values readable without squeezing them into tiny columns.
+        for (date, (requests, input, output)) in series {
+            ui.horizontal_wrapped(|ui| {
+                select_usage_date(ui, aui, date, today);
+                ui.label(RichText::new(format!("{} Token", fmt_num(input.saturating_add(*output)))).monospace().strong());
+            });
+            muted(ui, &i18n::tf("{} 次请求 · 输入 {} / 输出 {}", &[&fmt_num(*requests), &fmt_num(*input), &fmt_num(*output)]));
+        }
+    }
+}
+
+fn daily_model_detail(ui: &mut Ui, filtered: &[&ModelUsageDay], aui: &AnalyticsUi, today: &String, paired: bool) {
+    let date = aui.model_usage_date.as_ref().unwrap_or(today);
+    let mut rows = filtered.iter().copied().filter(|row| &row.date == date).collect::<Vec<&ModelUsageDay>>();
+    rows.sort_by(|a, b| b.tokens().cmp(&a.tokens())
+        .then_with(|| a.provider.cmp(&b.provider)).then_with(|| a.model_id.cmp(&b.model_id)));
+    ui.label(RichText::new(i18n::tf("{} 模型用量", &[&date])).strong());
+    muted(ui, i18n::t("网关已记录用量，不等同上游账单。旧记录可能未区分实报与估算。"));
+    if rows.is_empty() {
+        muted(ui, i18n::t("该日没有匹配的网关用量记录"));
+        return;
+    }
+    let table = model_usage_table_layout(ui, false, paired);
+    if ui.available_width() + 0.01 < table.minimum_width() {
+        for row in &rows {
+            divider(ui);
+            ui.add(Label::new(RichText::new(&row.model_id).strong()).truncate()).on_hover_text(&row.model_id);
+            muted(ui, &row.provider);
+            ui.label(RichText::new(format!("{} Token", fmt_num(row.tokens()))).monospace());
+            muted(ui, &i18n::tf("{} 次请求 · 输入 {} / 输出 {}", &[
+                &fmt_num(row.total_requests), &fmt_num(row.total_prompt_tokens), &fmt_num(row.total_completion_tokens),
+            ]));
+            ui.horizontal_wrapped(|ui| {
+                muted(ui, &format!("{} {}", i18n::t("上游实报"), known_usage(row, row.reported())));
+                muted(ui, &format!("{} {}", i18n::t("本地估算"), known_usage(row, row.estimated())));
+            });
+        }
+    } else {
+        // Keep short model results compact in both themes.
+        let body_height = (rows.len() as f32 * (42.0 + ui.spacing().item_spacing.y) + 8.0).min(240.0);
+        data_table(ui, &table.table_id("daily-model-usage-measured", paired), &table.columns(), body_height)
+            .header(28.0, |mut h| {
+                h.col(|ui| { ui.strong(i18n::t("模型 / 供应商")); });
+                for (visible, full) in model_usage_headers(false, paired) {
+                    h.col(|ui| usage_number_with_hover(ui, visible.into(), false, Some(full.into())));
+                }
+            })
+            .body(|body| {
+                body.rows(42.0, rows.len(), |mut line| {
+                    let row = rows[line.index()];
+                    line.col(|ui| {
+                        // The shared table cell is left-to-right. Keep the
+                        // model and provider on separate lines so one long
+                        // identifier cannot consume the other's width.
+                        ui.vertical(|ui| {
+                            ui.add(Label::new(RichText::new(&row.model_id).strong()).truncate()).on_hover_text(&row.model_id);
+                            ui.add(Label::new(RichText::new(&row.provider).small().color(skin::color(ui, TEXT_MUTED)))
+                                .truncate()).on_hover_text(&row.provider);
+                        });
+                    });
+                    line.col(|ui| usage_number(ui, fmt_num(row.total_requests), false));
+                    line.col(|ui| usage_number(ui, fmt_num(row.total_prompt_tokens), false));
+                    line.col(|ui| usage_number(ui, fmt_num(row.total_completion_tokens), false));
+                    line.col(|ui| usage_number(ui, fmt_num(row.tokens()), true));
+                    line.col(|ui| usage_number(ui, known_usage(row, row.reported()), false));
+                    line.col(|ui| usage_number(ui, known_usage(row, row.estimated()), false));
+                });
+            });
+    }
 }
 
 fn select_usage_date(ui: &mut Ui, aui: &mut AnalyticsUi, date: &str, today: &str) {
@@ -424,10 +565,14 @@ fn select_usage_date(ui: &mut Ui, aui: &mut AnalyticsUi, date: &str, today: &str
 }
 
 fn usage_number(ui: &mut Ui, text: String, emphasized: bool) {
+    usage_number_with_hover(ui, text, emphasized, None);
+}
+
+fn usage_number_with_hover(ui: &mut Ui, text: String, emphasized: bool, hover: Option<String>) {
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         let value = RichText::new(&text).monospace();
         let value = if emphasized { value.strong() } else { value };
-        ui.add(Label::new(value).truncate()).on_hover_text(text);
+        ui.add(Label::new(value).truncate()).on_hover_text(hover.unwrap_or(text));
     });
 }
 
@@ -838,6 +983,222 @@ mod daily_model_render_tests {
                 // keeps the original u64, not the chart's float rendering.
                 layout::text_in(&frame.shapes,"1,234,567",Some(detail));
             }
+        }
+    }
+
+    #[test]
+    fn daily_model_calendar_and_selected_detail_share_available_width_without_losing_digits() {
+        use crate::dashboard_page::compact_layout_test_support as layout;
+        use egui::{Pos2, Rect};
+        // An historical residual gives an unknown estimate even though an
+        // upstream count is known. Include an exact measured zero and a
+        // second, fully attributed billion-token record.
+        let date = "2026-12-15";
+        let model = "fixture/very-long-model-identifier-with-a-distinct-suffix-and-extended-production-variant";
+        let mut historical = fixture("fixture-historical-a", date, 1_303_000_000);
+        historical.model_id = model.into();
+        historical.total_requests = 1_234_567_890;
+        historical.total_completion_tokens = 1_000_456_789;
+        historical.reported_prompt_tokens = 1_000_000_000;
+        historical.reported_completion_tokens = 0;
+        historical.estimated_prompt_tokens = 0;
+        historical.estimated_completion_tokens = 0;
+        let mut zero = historical.clone();
+        zero.provider = "fixture-historical-zero".into();
+        zero.model_id = "fixture-zero".into();
+        zero.total_requests = 0;
+        zero.total_prompt_tokens = 0;
+        zero.total_completion_tokens = 0;
+        zero.reported_prompt_tokens = 0;
+        zero.token_reported_requests = 0;
+        let mut attributed = fixture("fixture-attributed", date, 1_100_000_000);
+        attributed.total_completion_tokens = 1_200_000_000;
+        attributed.total_requests = 100;
+        attributed.reported_prompt_tokens = 1_100_000_000;
+        attributed.reported_completion_tokens = 0;
+        attributed.estimated_prompt_tokens = 0;
+        attributed.estimated_completion_tokens = 1_200_000_000;
+        let today = fixture("fixture-today-other-day", "2026-12-16", 10);
+        assert_eq!(known_usage(&historical, historical.estimated()), "—");
+        assert_eq!(known_usage(&zero, zero.reported()), "0");
+        // Check both translated compact strings without mutating global locale
+        // during Rust's parallel tests. Render below asserts the current locale's
+        // actual painted labels and values.
+        for spec in CALENDAR_NUMBER_HEADS.into_iter().chain(DETAIL_NUMBER_HEADS) {
+            assert!(!compact_number_head(spec, true).is_empty());
+            assert!(compact_number_head(spec, false).chars().count() <= MODEL_USAGE_COMMON_COUNT.len());
+        }
+
+        // Galley::text() is the original (non-elided) input. The intrinsic
+        // size comes from the actual font before wrapping/truncating, and
+        // Label::truncate sets max_width to this cell's available width.
+        #[derive(Debug)]
+        struct TextPaint {
+            bounds: Rect,
+            clip: Rect,
+            elided: bool,
+            intrinsic: f32,
+            available: f32,
+            max_rows: usize,
+            break_anywhere: bool,
+        }
+        fn find_text(s: &egui::Shape, clip: Rect, expected: &str, panel: Rect) -> Option<TextPaint> {
+            match s {
+                egui::Shape::Text(t) if t.galley.text() == expected => {
+                    let bounds = t.galley.rect.translate(t.pos.to_vec2());
+                    if !panel.expand(1.0).contains_rect(bounds) { return None; }
+                    Some(TextPaint {
+                        bounds, clip, elided: t.galley.elided,
+                        intrinsic: t.galley.intrinsic_size().x,
+                        available: t.galley.job.wrap.max_width,
+                        max_rows: t.galley.job.wrap.max_rows,
+                        break_anywhere: t.galley.job.wrap.break_anywhere,
+                    })
+                }
+                egui::Shape::Vec(xs) => xs.iter().find_map(|x| find_text(x, clip, expected, panel)),
+                _ => None,
+            }
+        }
+        fn text_paint(frame: &egui::FullOutput, expected: &str, panel: Rect) -> Option<TextPaint> {
+            frame.shapes.iter().find_map(|s| find_text(&s.shape, s.clip_rect, expected, panel))
+        }
+        fn has_text(frame: &egui::FullOutput, expected: &str, panel: Rect) -> bool {
+            text_paint(frame, expected, panel).is_some_and(|paint| {
+                assert!(paint.clip.expand(1.0).contains_rect(paint.bounds),
+                    "text escaped its own layout: {expected}; paint={paint:?}");
+                true
+            })
+        }
+
+        for dark in [false, true] {
+            let mut saw_narrow_or_paired_elision = false;
+            for (width, paired) in [(1600.0, true), (1280.0, false), (900.0, false), (500.0, false)] {
+                let mut history = crate::gateway::UsageHistory::new(crate::kernel::repaint::repaint_fn(|| {}));
+                history.model_week.value = Some(ModelUsageWeek {
+                    dates: (10..=16).map(|day| format!("2026-12-{day:02}")).collect(),
+                    models: Some(vec![historical.clone(), zero.clone(), attributed.clone(), today.clone()]),
+                });
+                let mut state = AnalyticsUi { model_usage_date: Some(date.to_owned()), ..Default::default() };
+                let ctx = egui::Context::default();
+                crate::theme::apply_light(&ctx);
+                crate::theme::set_graphite(&ctx, dark);
+                let render = |state: &mut AnalyticsUi, events: Vec<egui::Event>| {
+                    ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1700.0))),
+                        events, ..Default::default()
+                    }, |ui| {
+                        crate::theme::graphite::scope(ui, |ui| {
+                            show(ui, &Snapshot::default(), None, None, &history, false, state, "");
+                        });
+                    })
+                };
+                let frame = render(&mut state, Vec::new());
+                let card = layout::card(&frame.shapes, i18n::t("模型每日 Token"), dark);
+                let calendar = layout::text_in(&frame.shapes, daily_calendar_label(), Some(card));
+                let title = i18n::tf("{} 模型用量", &[&date]);
+                let detail = layout::text_in(&frame.shapes, &title, Some(card));
+                let (calendar_region, detail_region) = if paired {
+                    assert!(calendar.right() < detail.left() && (calendar.top()-detail.top()).abs()<8.0);
+                    (Rect::from_min_max(card.min, Pos2::new(detail.left()-1.0, card.bottom())),
+                     Rect::from_min_max(Pos2::new(detail.left()-2.0, card.top()), card.max))
+                } else {
+                    assert!(detail.top() > calendar.bottom());
+                    (Rect::from_min_max(card.min, Pos2::new(card.right(), detail.top()-1.0)),
+                     Rect::from_min_max(Pos2::new(card.left(), detail.top()-2.0), card.max))
+                };
+                let total = if paired { "4,603,456,789" } else { "4,603,456,789 Token" };
+                let calendar_total = layout::text_in(&frame.shapes, total, Some(calendar_region));
+                layout::text_in(&frame.shapes, date, Some(calendar_region));
+                let calendar_table = has_text(&frame, i18n::t("日期"), calendar_region);
+                let detail_table = has_text(&frame, i18n::t("模型 / 供应商"), detail_region);
+                if paired { assert!(calendar_table && detail_table, "wide pair lost a table"); }
+                if width == 500.0 { assert!(!calendar_table && !detail_table, "narrow layout must not clip columns"); }
+                if calendar_table {
+                    for (visible, full) in model_usage_headers(true, paired) {
+                        layout::text_in(&frame.shapes, visible, Some(calendar_region));
+                        assert!(!full.is_empty());
+                    }
+                    for expected in ["2,403,000,000", "2,200,456,789", "1,234,567,990"] {
+                        layout::text_in(&frame.shapes, expected, Some(calendar_region));
+                    }
+                } else {
+                    let summary = i18n::tf("{} 次请求 · 输入 {} / 输出 {}",
+                        &[&"1,234,567,990", &"2,403,000,000", &"2,200,456,789"]);
+                    layout::text_in(&frame.shapes, &summary, Some(calendar_region));
+                }
+                if detail_table {
+                    for (visible, full) in model_usage_headers(false, paired) {
+                        layout::text_in(&frame.shapes, visible, Some(detail_region));
+                        assert!(!full.is_empty());
+                    }
+                    for expected in ["2,303,456,789", "1,303,000,000", "1,000,456,789",
+                        "1,234,567,890", "1,000,000,000", "1,100,000,000", "1,200,000,000", "—", "0"] {
+                        layout::text_in(&frame.shapes, expected, Some(detail_region));
+                    }
+                } else {
+                    layout::text_in(&frame.shapes, "2,303,456,789 Token", Some(detail_region));
+                    let summary = i18n::tf("{} 次请求 · 输入 {} / 输出 {}",
+                        &[&"1,234,567,890", &"1,303,000,000", &"1,000,456,789"]);
+                    layout::text_in(&frame.shapes, &summary, Some(detail_region));
+                    for expected in [
+                        format!("{} 1,000,000,000", i18n::t("上游实报")),
+                        format!("{} 1,200,000,000", i18n::t("本地估算")),
+                        format!("{} —", i18n::t("本地估算")),
+                        format!("{} 0", i18n::t("上游实报")),
+                    ] {
+                        layout::text_in(&frame.shapes, &expected, Some(detail_region));
+                    }
+                }
+                for provider in ["fixture-historical-a", "fixture-historical-zero", "fixture-attributed"] {
+                    layout::text_in(&frame.shapes, provider, Some(detail_region));
+                }
+                let model_paint = text_paint(&frame, model, detail_region).unwrap_or_else(|| {
+                    let elsewhere = text_paint(&frame, model, Rect::EVERYTHING);
+                    panic!("long model not bounded by the detail panel: width={width}, dark={dark}, paired={paired}, panel={detail_region:?}, elsewhere={elsewhere:?}")
+                });
+                // The exact full name must be preserved in the galley's input
+                // and confined to this actual UI cell; it may fit unelided in
+                // a wide stacked detail table. Do not require false ellipsis.
+                assert!(model_paint.clip.expand(1.0).contains_rect(model_paint.bounds)
+                    && model_paint.available.is_finite() && model_paint.available > 0.0
+                    && model_paint.intrinsic.is_finite() && model_paint.intrinsic > 0.0
+                    && model_paint.max_rows == 1 && model_paint.break_anywhere,
+                    "model lost bounded truncate policy: width={width}, dark={dark}, paired={paired}, paint={model_paint:?}");
+                // egui rounds the actual glyph layout to pixels. A small
+                // boundary tolerance avoids mistaking rounding for clipping.
+                if model_paint.intrinsic > model_paint.available + 1.0 {
+                    assert!(model_paint.elided,
+                        "overflowing model not elided: width={width}, dark={dark}, paired={paired}, paint={model_paint:?}");
+                    if paired || width < 1280.0 { saw_narrow_or_paired_elision = true; }
+                } else if model_paint.intrinsic + 1.0 < model_paint.available {
+                    assert!(!model_paint.elided,
+                        "fitting model unnecessarily elided: width={width}, dark={dark}, paired={paired}, paint={model_paint:?}");
+                }
+                let provider_bounds = layout::text_in(&frame.shapes, "fixture-historical-a", Some(detail_region));
+                assert!(model_paint.bounds.bottom() <= provider_bounds.top()+1.0,
+                    "model/provider competed for the same identity row: width={width}, dark={dark}, paired={paired}, paint={model_paint:?}, provider={provider_bounds:?}");
+                if !paired { assert!(calendar_total.bottom() <= detail.top()+1.0); }
+                assert_eq!(state.model_usage_date.as_deref(), Some(date));
+                assert!(state.model_usage_selection.is_none());
+
+                // Click today's actual selector, not a state-only test. It
+                // must update the linked detail in both paired and stacked modes.
+                let today_label = format!("{} 2026-12-16", i18n::t("今天"));
+                let pos = layout::text_in(&frame.shapes, &today_label, Some(calendar_region)).center();
+                let pointer = |pressed| egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                };
+                render(&mut state, vec![egui::Event::PointerMoved(pos), pointer(true)]);
+                render(&mut state, vec![pointer(false)]);
+                assert!(state.model_usage_date.is_none(), "calendar click failed to select current date");
+                let today_frame = render(&mut state, Vec::new());
+                let today_card = layout::card(&today_frame.shapes, i18n::t("模型每日 Token"), dark);
+                layout::text_in(&today_frame.shapes, "fixture-today-other-day", Some(today_card));
+                let today_detail = i18n::tf("{} 模型用量", &[&"2026-12-16"]);
+                layout::text_in(&today_frame.shapes, &today_detail, Some(today_card));
+                assert!(!has_text(&today_frame, "fixture-historical-a", today_card));
+            }
+            assert!(saw_narrow_or_paired_elision, "no measured narrow/paired model elision exercised: dark={dark}");
         }
     }
 

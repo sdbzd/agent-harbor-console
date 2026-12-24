@@ -906,7 +906,7 @@ pub fn show(
 
     graphite_page(ui, |ui| {
     Frame::new()
-        .inner_margin(Margin { left: 28, right: 28, top: 14, bottom: 20, ..Default::default() })
+        .inner_margin(Margin { left: crate::widgets::page_margin_x(ui), right: crate::widgets::page_margin_x(ui), top: 14, bottom: 20, ..Default::default() })
         .show(ui, |ui| {
             // 页面级滚动条不绘制、不占宽度；滚动条交给表格自己
             egui::ScrollArea::vertical()

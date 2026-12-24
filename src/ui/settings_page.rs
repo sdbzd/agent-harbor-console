@@ -5,7 +5,7 @@ use crate::gateway::{ConfigView, Snapshot};
 use crate::theme;
 use crate::theme::*;
 use crate::widgets::*;
-use egui::{Align, Color32, Frame, Layout, Margin, RichText, TextEdit, Ui};
+use egui::{Color32, Frame, Margin, RichText, TextEdit, Ui};
 
 use crate::kernel::config_io::{ConfigIo, Target};
 use serde_yaml::Value;
@@ -77,6 +77,60 @@ fn appearance_controls(ui: &mut Ui, dark: bool) -> [egui::Response; 2] {
     ]).inner
 }
 
+// Keep the information and controls together without forcing two cards into
+// a narrow viewport. Column width includes each card's own inner margins.
+fn status_and_appearance(ui: &mut Ui, snap: Option<&Snapshot>, action: &mut Action) {
+    let status = |ui: &mut Ui| {
+        section_card(ui, |ui| {
+            section_title(ui, i18n::t("网关状态"), i18n::t("来自 /admin/status"));
+            ui.add_space(8.0);
+            match snap {
+                Some(s) => {
+                    kv(ui, i18n::t("版本"), &s.version);
+                    kv(ui, i18n::t("运行时长"), &fmt_uptime(s.uptime_seconds));
+                    kv(ui, i18n::t("提供方"), &s.providers.len().to_string());
+                    kv(ui, i18n::t("密钥"), &s.providers.iter().map(|p| p.total_keys).sum::<u64>().to_string());
+                    kv(ui, i18n::t("总请求"), &fmt_num(s.total_requests));
+                    kv(ui, i18n::t("总错误"), &fmt_num(s.total_errors));
+                }
+                None => muted(ui, i18n::t("正在连接…")),
+            }
+        });
+    };
+    let mut appearance = |ui: &mut Ui| {
+        section_card(ui, |ui| {
+            section_title(ui, i18n::t("外观"), i18n::t("当前主题"));
+            ui.add_space(8.0);
+            let dark = theme::prefers_graphite(ui.ctx());
+            let [light, graphite] = appearance_controls(ui, dark);
+            if light.clicked() && dark { *action = Action::SetGraphite(false); }
+            if graphite.clicked() && !dark { *action = Action::SetGraphite(true); }
+            ui.add_space(6.0);
+            muted(ui, if i18n::is_zh() {
+                "适用于主导航和六个主要页面。"
+            } else { "Applies to navigation and the six primary pages." });
+            ui.add_space(8.0);
+            divider(ui);
+            ui.add_space(8.0);
+            section_title(ui, i18n::t("关于"), "");
+            ui.add_space(4.0);
+            kv(ui, i18n::t("控制台"), "FAG Console 0.1.0");
+            kv(ui, i18n::t("技术栈"), "egui 0.34 / eframe 0.34 (glow)");
+            kv(ui, i18n::t("数据源"), i18n::t("HTTP 只读 + 密钥动作"));
+        });
+    };
+    if ui.available_width() >= 760.0 {
+        ui.columns(2, |cols| {
+            status(&mut cols[0]);
+            appearance(&mut cols[1]);
+        });
+    } else {
+        status(ui);
+        ui.add_space(8.0);
+        appearance(ui);
+    }
+}
+
 pub fn show(
     ui: &mut Ui,
     snap: Option<&Snapshot>,
@@ -96,8 +150,8 @@ pub fn show(
 
     Frame::new()
         .inner_margin(Margin {
-            left: 28,
-            right: 28,
+            left: page_margin_x(ui),
+            right: page_margin_x(ui),
             top: 14,
             bottom: 20,
             ..Default::default()
@@ -318,70 +372,8 @@ pub fn show(
                     });
                     ui.add_space(14.0);
 
-                    // ── 网关状态 ──
-                    ui.horizontal_top(|ui| {
-                        let w = (ui.available_width() * 0.5).max(300.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(w, 190.0),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                card(ui, |ui| {
-                                    ui.set_width(w - 30.0);
-                                    section_title(ui, i18n::t("网关状态"), i18n::t("来自 /admin/status"));
-                                    ui.add_space(8.0);
-                                    match snap {
-                                        Some(s) => {
-                                            kv(ui, i18n::t("版本"), &s.version);
-                                            kv(ui, i18n::t("运行时长"), &fmt_uptime(s.uptime_seconds));
-                                            kv(ui, i18n::t("提供方"), &s.providers.len().to_string());
-                                            kv(
-                                                ui,
-                                                i18n::t("密钥"),
-                                                &s.providers
-                                                    .iter()
-                                                    .map(|p| p.total_keys)
-                                                    .sum::<u64>()
-                                                    .to_string(),
-                                            );
-                                            kv(ui, i18n::t("总请求"), &fmt_num(s.total_requests));
-                                            kv(ui, i18n::t("总错误"), &fmt_num(s.total_errors));
-                                        }
-                                        None => {
-                                            muted(ui, i18n::t("正在连接…"));
-                                        }
-                                    }
-                                });
-                            },
-                        );
-                        ui.add_space(12.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(ui.available_width(), 190.0),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                card(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    section_title(ui, i18n::t("外观"), i18n::t("当前主题"));
-                                    ui.add_space(8.0);
-                                    let dark = theme::prefers_graphite(ui.ctx());
-                                    let [light, graphite] = appearance_controls(ui, dark);
-                                    if light.clicked() && dark { action = Action::SetGraphite(false); }
-                                    if graphite.clicked() && !dark { action = Action::SetGraphite(true); }
-                                    ui.add_space(6.0);
-                                    muted(ui, if i18n::is_zh() {
-                                        "适用于主导航和六个主要页面。"
-                                    } else { "Applies to navigation and the six primary pages." });
-                                    ui.add_space(8.0);
-                                    divider(ui);
-                                    ui.add_space(8.0);
-                                    section_title(ui, i18n::t("关于"), "");
-                                    ui.add_space(4.0);
-                                    kv(ui, i18n::t("控制台"), "FAG Console 0.1.0");
-                                    kv(ui, i18n::t("技术栈"), "egui 0.34 / eframe 0.34 (glow)");
-                                    kv(ui, i18n::t("数据源"), i18n::t("HTTP 只读 + 密钥动作"));
-                                });
-                            },
-                        );
-                    });
+                    // ── 网关状态与外观：按内容宽度自适应排列 ──
+                    status_and_appearance(ui, snap, &mut action);
                     ui.add_space(14.0);
 
                     // ── 路由配置 ──
@@ -653,5 +645,32 @@ fn both_appearance_controls_accept_pointer_input() {
         ];
         assert_eq!(frame(dark, event(true)).1, [false; 2]);
         assert!(frame(dark, event(false)).1[index]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn settings_status_and_appearance_pair_wide_stack_narrow_without_clipping() {
+    use crate::ui::dashboard_page::compact_layout_test_support as layout;
+    let snap = Snapshot { version: "0.3.3-test.123456789".into(), total_requests: 303_456_789,
+        ..Default::default() };
+    for (width, paired) in [(1200.0, true), (900.0, true), (500.0, false)] {
+        let ctx = egui::Context::default();
+        theme::apply_light(&ctx);
+        theme::set_graphite(&ctx, false);
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1000.0));
+        let output = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            let mut action = Action::None;
+            status_and_appearance(ui, Some(&snap), &mut action);
+            assert!(matches!(action, Action::None));
+        });
+        let gateway = layout::card(&output.shapes, i18n::t("网关状态"), false);
+        let appearance = layout::card(&output.shapes, i18n::t("外观"), false);
+        layout::no_overlap(gateway, appearance, paired);
+        assert!(viewport.expand(1.0).contains_rect(gateway));
+        assert!(viewport.expand(1.0).contains_rect(appearance));
+        layout::in_card(gateway, layout::text(&output.shapes, &snap.version));
+        layout::in_card(appearance, layout::text(&output.shapes, i18n::t("关于")));
+        layout::in_card(appearance, layout::text(&output.shapes, "FAG Console 0.1.0"));
     }
 }

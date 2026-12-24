@@ -236,7 +236,7 @@ fn small_button(ui: &mut egui::Ui, label: &str, fill: Color32) -> egui::Response
 pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
     let mut action = LogsAction::None;
 
-    widgets::page_frame().show(ui, |ui| {
+    widgets::page_frame(ui).show(ui, |ui| {
         widgets::page_header(
             ui,
             i18n::t("日志"),

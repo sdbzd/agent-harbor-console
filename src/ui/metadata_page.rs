@@ -28,8 +28,8 @@ pub fn show(
     let mut refresh = false;
     Frame::new()
         .inner_margin(Margin {
-            left: 28,
-            right: 28,
+            left: page_margin_x(ui),
+            right: page_margin_x(ui),
             top: 14,
             bottom: 20,
             ..Default::default()
@@ -65,6 +65,26 @@ pub fn show(
     refresh
 }
 
+// Share the same measured, responsive stat layout as other pages; no fixed
+// four-column width or unscoped change to the following toolbar's spacing.
+fn metadata_model_summary(ui: &mut Ui, total: usize, with_ctx: usize, with_pricing: usize, with_vision: usize) {
+    stat_grid(ui, &[
+        (i18n::t("元数据模型"), fmt_num(total as u64), i18n::t("条").into(), TEXT),
+        (i18n::t("有上下文窗口"), fmt_num(with_ctx as u64), i18n::t("条").into(), TEXT),
+        (i18n::t("有价格"), fmt_num(with_pricing as u64), i18n::t("条").into(), TEXT),
+        (i18n::t("支持视觉"), fmt_num(with_vision as u64), i18n::t("条").into(), TEXT),
+    ]);
+}
+
+fn metadata_sync_summary(ui: &mut Ui, sources: usize, found: u64, updated: u64, errs: usize) {
+    stat_grid(ui, &[
+        (i18n::t("同步源"), sources.to_string(), i18n::t("个").into(), TEXT),
+        (i18n::t("发现条目"), fmt_num(found), i18n::t("条").into(), TEXT),
+        (i18n::t("更新条目"), fmt_num(updated), i18n::t("条").into(), TEXT),
+        (i18n::t("异常"), errs.to_string(), i18n::t("个").into(), if errs > 0 { RED } else { TEXT_MUTED }),
+    ]);
+}
+
 fn tab_models(ui: &mut Ui, meta: Option<&Vec<MetaModelView>>, mui: &mut MetaUi) {
     let all = meta.map(|v| v.as_slice()).unwrap_or(&[]);
     let q = mui.search.trim().to_lowercase();
@@ -84,23 +104,11 @@ fn tab_models(ui: &mut Ui, meta: Option<&Vec<MetaModelView>>, mui: &mut MetaUi) 
     let with_ctx = all.iter().filter(|m| m.context_window.is_some()).count();
     let with_pricing = all.iter().filter(|m| m.pricing_prompt.is_some()).count();
     let with_vision = all.iter().filter(|m| m.supports_vision).count();
-    let w = ((ui.available_width() - 36.0) / 4.0).max(120.0);
-    // 行内间距归零：卡片间距由 add_space 精确控制，避免 item_spacing 叠加
-    ui.spacing_mut().item_spacing.x = 0.0;
-    ui.horizontal(|ui| {
-        stat_card(ui, w, i18n::t("元数据模型"), &fmt_num(all.len() as u64), i18n::t("条"), TEXT);
-        ui.add_space(12.0);
-        stat_card(ui, w, i18n::t("有上下文窗口"), &fmt_num(with_ctx as u64), i18n::t("条"), TEXT);
-        ui.add_space(12.0);
-        stat_card(ui, w, i18n::t("有价格"), &fmt_num(with_pricing as u64), i18n::t("条"), TEXT);
-        ui.add_space(12.0);
-        stat_card(ui, w, i18n::t("支持视觉"), &fmt_num(with_vision as u64), i18n::t("条"), TEXT);
-    });
-    ui.add_space(12.0);
+    metadata_model_summary(ui, all.len(), with_ctx, with_pricing, with_vision);
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.add_sized(
-            [240.0, 26.0],
+            [ui.available_width().min(240.0), 26.0],
             egui::TextEdit::singleline(&mut mui.search).hint_text(i18n::t("搜索模型 / 供应商…")),
         );
         ui.add_space(4.0);
@@ -116,9 +124,7 @@ fn tab_models(ui: &mut Ui, meta: Option<&Vec<MetaModelView>>, mui: &mut MetaUi) 
         if ui.checkbox(&mut p, i18n::t("有价格")).changed() {
             mui.pricing_only = p;
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            muted(ui, &i18n::tf("{} / {} 条", &[&list.len(), &all.len()]));
-        });
+        muted(ui, &i18n::tf("{} / {} 条", &[&list.len(), &all.len()]));
     });
     ui.add_space(8.0);
 
@@ -205,40 +211,9 @@ fn tab_models(ui: &mut Ui, meta: Option<&Vec<MetaModelView>>, mui: &mut MetaUi) 
 fn tab_sync(ui: &mut Ui, sync: Option<&Vec<SyncView>>) {
     let list = sync.map(|v| v.as_slice()).unwrap_or(&[]);
     let errs = list.iter().filter(|s| s.error.is_some()).count();
-    let w = ((ui.available_width() - 36.0) / 4.0).max(120.0);
-    // 行内间距归零：卡片间距由 add_space 精确控制，避免 item_spacing 叠加
-    ui.spacing_mut().item_spacing.x = 0.0;
-    ui.horizontal(|ui| {
-        stat_card(ui, w, i18n::t("同步源"), &list.len().to_string(), i18n::t("个"), TEXT);
-        ui.add_space(12.0);
-        stat_card(
-            ui,
-            w,
-            i18n::t("发现条目"),
-            &fmt_num(list.iter().map(|s| s.items_found).sum::<u64>()),
-            i18n::t("条"),
-            TEXT,
-        );
-        ui.add_space(12.0);
-        stat_card(
-            ui,
-            w,
-            i18n::t("更新条目"),
-            &fmt_num(list.iter().map(|s| s.items_updated).sum::<u64>()),
-            i18n::t("条"),
-            TEXT,
-        );
-        ui.add_space(12.0);
-        stat_card(
-            ui,
-            w,
-            i18n::t("异常"),
-            &errs.to_string(),
-            i18n::t("个"),
-            if errs > 0 { RED } else { TEXT_MUTED },
-        );
-    });
-    ui.add_space(12.0);
+    metadata_sync_summary(ui, list.len(),
+        list.iter().map(|s| s.items_found).sum::<u64>(),
+        list.iter().map(|s| s.items_updated).sum::<u64>(), errs);
 
     card(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -333,5 +308,41 @@ fn fmt_price(p: Option<f64>) -> String {
         Some(v) if v <= 0.0 => i18n::t("免费").to_string(),
         Some(v) if v < 0.01 => format!("${v:.4}"),
         Some(v) => format!("${v:.2}"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn metadata_summary_cards_fit_narrow_and_keep_following_toolbar_spacing() {
+    use crate::ui::dashboard_page::compact_layout_test_support as layout;
+    for sync in [false, true] {
+        let labels = if sync { ["同步源", "发现条目", "更新条目", "异常"] } else {
+            ["元数据模型", "有上下文窗口", "有价格", "支持视觉"]
+        };
+        let values = if sync { ["7".to_owned(), fmt_num(303_456_789), fmt_num(103_456_789), "3".to_owned()] }
+            else { [fmt_num(12_345), fmt_num(10_123), fmt_num(9_876), fmt_num(1_234)] };
+        for width in [1200.0, 500.0, 350.0] {
+            let ctx = egui::Context::default();
+            crate::theme::apply_light(&ctx);
+            crate::theme::set_graphite(&ctx, false);
+            let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1000.0));
+            let output = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                let old_spacing = ui.spacing().item_spacing.x;
+                if sync { metadata_sync_summary(ui, 7, 303_456_789, 103_456_789, 3); }
+                else { metadata_model_summary(ui, 12_345, 10_123, 9_876, 1_234); }
+                assert_eq!(ui.spacing().item_spacing.x, old_spacing);
+            });
+            let cards = labels.map(|label| layout::card(&output.shapes, i18n::t(label), false));
+            for (i, rect) in cards.iter().enumerate() {
+                assert!(viewport.expand(1.0).contains_rect(*rect), "card exceeds viewport {width}: {rect:?}");
+                layout::in_card(*rect, layout::text_in(&output.shapes, &values[i], Some(*rect)));
+                for other in &cards[..i] {
+                    assert!(!rect.shrink(0.5).intersects(other.shrink(0.5)), "stat cards overlap: {rect:?}, {other:?}");
+                }
+            }
+            let first_row = cards.iter().filter(|r| (r.top() - cards[0].top()).abs() < 4.0).count();
+            if width >= 1200.0 { assert_eq!(first_row, 4); }
+            else { assert!(first_row < 4, "fixed four-column layout survived at {width}"); }
+        }
     }
 }

@@ -279,6 +279,15 @@ impl SnapshotReceipt {
     }
 }
 
+/// Counts from the fresh sampled request list, not throughput or delivery receipts.
+#[derive(Clone, Copy)]
+pub(crate) struct LivePreview {
+    pub active_attempts: usize,
+    pub upstream_recent: usize,
+    pub downstream_recent: usize,
+    pub age_ms: u64,
+}
+
 #[derive(Default)]
 pub struct LiveUi {
     snapshot: Option<Snapshot>,
@@ -366,6 +375,29 @@ impl LiveUi {
         }
         if !self.paused { ctx.request_repaint_after(Duration::from_millis(500)); }
     }
+    /// Dashboard shares this sampler; never launch a second worker for the same base.
+    /// A paused, stale or failed sample is not evidence of current traffic.
+    pub(crate) fn dashboard_preview(&mut self, ctx: &egui::Context, base: &str) -> Option<LivePreview> {
+        self.sync_base(base);
+        self.poll(ctx, base);
+        self.fresh_dashboard_preview()
+    }
+
+    fn fresh_dashboard_preview(&self) -> Option<LivePreview> {
+        let age_ms = u64::try_from(self.received?.elapsed().as_millis()).ok()?;
+        if self.paused || self.awaiting_resumed_snapshot || self.error.is_some() || age_ms >= RECENT_MS {
+            return None;
+        }
+        let s = self.snapshot.as_ref()?;
+        if !s.available { return None; }
+        Some(LivePreview {
+            active_attempts: s.requests.iter().filter(|r| r.active_attempt().is_some()).count(),
+            upstream_recent: s.requests.iter().filter(|r| r.upstream_returning(age_ms)).count(),
+            downstream_recent: s.requests.iter().filter(|r| r.returning(age_ms)).count(),
+            age_ms,
+        })
+    }
+
     pub fn show(&mut self, ui: &mut Ui, base: &str) {
         self.sync_base(base);
         ui.add_space(8.0);
@@ -932,6 +964,29 @@ mod tests {
         });
         row.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         serde_json::from_value(row).unwrap()
+    }
+
+    #[test]
+    fn dashboard_preview_requires_fresh_observed_events() {
+        let active = request_with(serde_json::json!({
+            "status":"responding", "last_response_ms":0, "last_upstream_ms":0,
+            "attempts":[{"provider":"local","model":"m","status":"upstream_ready","index":1}]
+        }));
+        let historical = request_with(serde_json::json!({"status":"finished","last_response_ms":0,"last_upstream_ms":0}));
+        let mut ui = LiveUi {
+            snapshot: Some(Snapshot { available:true, counters:None, dropped:0, requests:vec![active,historical] }),
+            received:Some(Instant::now()), ..Default::default()
+        };
+        let got=ui.fresh_dashboard_preview().unwrap();
+        assert_eq!((got.active_attempts,got.upstream_recent,got.downstream_recent),(1,1,1));
+        ui.paused=true;
+        assert!(ui.fresh_dashboard_preview().is_none());
+        ui.paused=false;
+        ui.received=Some(Instant::now()-Duration::from_secs(6));
+        assert!(ui.fresh_dashboard_preview().is_none());
+        ui.received=Some(Instant::now());
+        ui.error=Some("unavailable".into());
+        assert!(ui.fresh_dashboard_preview().is_none());
     }
 
     #[test]

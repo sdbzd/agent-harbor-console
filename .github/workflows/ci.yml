@@ -31,42 +31,45 @@ jobs:
               $head -cnotmatch '^[0-9a-f]{40}$' -or $head -cne $env:EXPECTED_HEAD -or
               $env:EXPECTED_PR -cne '36' -or $env:EXPECTED_BASE_REF -cne 'stage/daily-usage-console-test-011-1' -or
               $env:EXPECTED_BASE_SHA -cne '0e2d681c3e6776332e45ff17ffed5d4c646c2383') {
-            throw 'Unexpected Test.19 repository or exact PR identity'
+            throw 'Unexpected Test.20 repository or exact PR identity'
           }
           # W is a normal two-parent integration wrapper over the existing integration
           # branch; P is the clean, single-parent production commit. Build only their
           # identical reviewed tree, and identify the resulting binary by P, not W.
-          $previousTip = '3051fdcaf19e786933a02fe44c7eb3541d39dff5'
-          $productionBase = 'fd980404822b4ecffbb86f61ae155a75d1daa8ac'
+          $previousTip = '8183299fc609872ddc5707192e7fe607308cce2a'
+          $productionBase = '6e1ebe482580843348b5709e70675ace29be4739'
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
           if ($parents.Count -ne 3 -or $parents[0] -cne $head -or
-              $parents[1] -cne $previousTip -or $parents[2] -cnotmatch '^[0-9a-f]{40}$' -or
-              (git rev-parse "$previousTip^{tree}").Trim() -cne 'ccfe99fb12377d36de37b106c0be31b13a06c156') {
-            throw 'Unexpected Test.19 two-parent integration wrapper or preceding integration lineage'
+              $parents[1] -cne $previousTip -or $parents[2] -cnotmatch '^[0-9a-f]{40}$') {
+            throw 'Unexpected Test.20 two-parent integration wrapper or preceding integration lineage'
           }
           $production = $parents[2]
           $productionParents = @((git rev-list --parents -n 1 $production).Trim() -split '\s+')
           if ($productionParents.Count -ne 2 -or $productionParents[0] -cne $production -or
               $productionParents[1] -cne $productionBase -or
-              (git rev-parse "$productionBase^{tree}").Trim() -cne 'ccfe99fb12377d36de37b106c0be31b13a06c156' -or
+              (git rev-parse "$productionBase^{tree}").Trim() -cne '9516b5eafab21e345afd8808ca90b10a684c1bf7' -or
               (git rev-parse "$production^{tree}").Trim() -cne (git rev-parse 'HEAD^{tree}').Trim()) {
-            throw 'Unexpected Test.19 clean production parent or wrapper/production tree mismatch'
+            throw 'Unexpected Test.20 clean production parent or wrapper/production tree mismatch'
           }
           $expectedBlobs = @{
-            'src/ui/reliability_page.rs' = '00c02691afee0aba8e4168f8bd50c93c4e790348'
+            'src/main.rs' = '5437a4c8c03ec68804551c8b6dd401d586f6c1e6'
+            'src/ui/dashboard_page.rs' = '02cfcd00140baed863524bbd569befb04b244e40'
+            'src/ui/keys_page.rs' = '346792b120af120ec65c6b17c87fed79d2da0cd9'
+            'src/ui/dialogs.rs' = '031f0b2dad378e0da698e89e74e5515b08a04635'
+            'src/ui/live_flow_page.rs' = 'ac2e043bec0293f4e6f710f6a0b929cfc81d1f7c'
           }
           # Compare P to the preceding clean Test.19 production baseline, not W to its integration
           # first parent. This excludes every fixture-only or unrelated change.
           $changed = @(git diff --name-only --no-renames $productionBase $production)
           $expectedPaths = @('.github/workflows/ci.yml') + @($expectedBlobs.Keys)
           if ($changed.Count -ne $expectedPaths.Count -or (Compare-Object $changed $expectedPaths -CaseSensitive)) {
-            throw 'Unexpected Test.19 production candidate paths'
+            throw 'Unexpected Test.20 production candidate paths'
           }
           foreach ($item in $expectedBlobs.GetEnumerator()) {
             $entry = (git ls-tree HEAD -- $item.Key).Trim()
             if ($item.Value -cnotmatch '^[0-9a-f]{40}$' -or
                 $entry -cne "100644 blob $($item.Value)`t$($item.Key)") {
-              throw "Unexpected independently reviewed Test.19 source: $($item.Key)"
+              throw "Unexpected independently reviewed Test.20 source: $($item.Key)"
             }
           }
           if (@(git ls-tree HEAD -- 'src/fixture_capture.rs').Count -ne 0 -or
@@ -76,58 +79,15 @@ jobs:
               (git rev-parse 'HEAD:build.rs').Trim() -cne 'e490745c5231b0b1c4fe29ade9b78c40e78bf013' -or
               (git rev-parse 'HEAD:src/build_identity.rs').Trim() -cne 'f2301ee1a08b1c5ae26405ac65707a36cf5a9089' -or
               (git rev-parse 'HEAD:tests/fixtures/owned_core_fixture.rs.txt').Trim() -cne '3d2ec421cf1a9cda894f32c18ade04f9beede645') {
-            throw 'Test.19 changed audited package, dependency lock, identity or HTTP fixture, or retained a diagnostic-only capture source'
+            throw 'Test.20 changed audited package, dependency lock, identity or HTTP fixture, or retained a diagnostic-only capture source'
           }
-          "HARBOR_BUILD_TAG=v0.1.2-test.19" | Add-Content -LiteralPath $env:GITHUB_ENV
+          "HARBOR_BUILD_TAG=v0.1.2-test.20" | Add-Content -LiteralPath $env:GITHUB_ENV
           "HARBOR_PACKAGE_SOURCE=$production" | Add-Content -LiteralPath $env:GITHUB_ENV
           "Clean production P=$production; tested wrapper W=$head; identical tree=$((git rev-parse 'HEAD^{tree}').Trim())." | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-          'Full Windows locked checks/tests and exact unpublished Test.19 build; reviewed scoped theme parity, model and analytics layout, truthful fallback rates, error categories, long provider identities and scroll reachability. Existing exact paint tests distinguish header from badge, wait for modal fade-in and check visible actionable circuit rows and final-row scrolling. No diagnostic fixture, Core, Key/Settings mutation behavior, dependency or routing change.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          'Full Windows locked tests and exact unpublished Test.20 native layout build. Preserve all existing pages and data interfaces; seven top-level destinations, dense dashboard and Key workbench. Native screenshots follow successful build; no HTML or diagnostic fixture in product.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
       - run: rustup update stable
       - run: cargo +stable check --locked --all-targets
-      - name: Test corrected input interaction against pinned full Windows receipt
-        if: ${{ env.HARBOR_BUILD_TAG == 'v0.1.2-test.19' }}
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $env:CARGO_TERM_COLOR = 'never'
-          $repo = 'sdbzd/agent-harbor-console'
-          $prior = gh api "repos/$repo/actions/runs/51575232035" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $prior.head_sha -cne '3051fdcaf19e786933a02fe44c7eb3541d39dff5' -or
-              $prior.status -cne 'completed' -or $prior.conclusion -cne 'failure' -or $prior.event -cne 'pull_request' -or
-              $prior.path -cne '.github/workflows/ci.yml') { throw 'Previous reviewed full test run identity changed' }
-          $job = gh api "repos/$repo/actions/jobs/159403480121" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $job.run_id -ne 51575232035 -or $job.conclusion -cne 'failure' -or
-              @($job.steps | Where-Object { $_.name -ceq 'Run cargo +stable check --locked --all-targets' -and $_.conclusion -ceq 'success' }).Count -ne 1 -or
-              @($job.steps | Where-Object { $_.name -ceq 'Run all Windows locked tests once and verify exact reviewed regression cases' -and $_.conclusion -ceq 'failure' }).Count -ne 1) {
-            throw 'Previous full test receipt invalid'
-          }
-          # The preceding exact product tree had 258 passing tests, one failing
-          # input interaction test and two ignored. Independently verify the
-          # source change is exclusively inside the one corrected test.
-          $old = 'fd980404822b4ecffbb86f61ae155a75d1daa8ac'
-          $marker = 'fn reliability_actual_surface_theme_keeps_metrics_errors_unknown_and_dense_rows()'
-          $previous = (& git show "${old}:src/ui/reliability_page.rs") -join "`n"
-          $current = (Get-Content -LiteralPath 'src/ui/reliability_page.rs' -Raw).Replace("`r`n","`n")
-          $a = $previous.IndexOf($marker,[StringComparison]::Ordinal)
-          $b = $current.IndexOf($marker,[StringComparison]::Ordinal)
-          if ($a -lt 0 -or $b -lt 0 -or $previous.Substring(0,$a) -cne $current.Substring(0,$b)) {
-            throw 'Production or other tests changed; full Windows validation is required'
-          }
-          $test = 'ui::reliability_page::compact_reliability_tests::reliability_actual_surface_theme_keeps_metrics_errors_unknown_and_dense_rows'
-          $log = Join-Path $env:RUNNER_TEMP 'harbor-console-targeted-test19.log'
-          & cargo +stable test --locked --bin fag-console $test -- --exact --test-threads=1 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -FilePath $log
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $lines = Get-Content -LiteralPath $log
-          if (@($lines | Where-Object { $_ -cmatch ('^test ' + [regex]::Escape($test) + ' \.\.\. ok$') }).Count -ne 1 -or
-              @($lines | Where-Object { $_ -cmatch '^running 1 test$' }).Count -ne 1 -or
-              @($lines | Where-Object { $_ -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;' }).Count -ne 1) {
-            throw 'Exact corrected test did not run and pass once'
-          }
-          'Reused 258 passing Windows tests (52 reviewed exact cases) from run 51575232035/job 159403480121; rechecked the one changed test on the exact new product. No other runtime source changed.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-      - name: Run normal Windows locked tests
-        if: ${{ env.HARBOR_BUILD_TAG != 'v0.1.2-test.19' }}
+      - name: Run all Windows locked tests
         shell: pwsh
         run: cargo +stable test --locked --all-targets
       - name: Build Windows portable executable
@@ -137,7 +97,7 @@ jobs:
           cargo +stable build --locked --release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke exact Windows Console release executable without opening a GUI
-        if: ${{ env.HARBOR_BUILD_TAG == 'v0.1.2-test.19' }}
+        if: ${{ env.HARBOR_BUILD_TAG == 'v0.1.2-test.20' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -176,7 +136,7 @@ jobs:
             ForEach-Object { "$($_.Hash.ToLowerInvariant())  fag-console.exe" } |
             Set-Content -Encoding ascii dist/SHA256SUMS.txt
           if ($env:HARBOR_PACKAGE_SOURCE) {
-            if ($env:HARBOR_BUILD_TAG -cne 'v0.1.2-test.19') { throw 'Unexpected Test channel version' }
+            if ($env:HARBOR_BUILD_TAG -cne 'v0.1.2-test.20') { throw 'Unexpected Test channel version' }
             $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath 'dist/fag-console.exe').Path)
             if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4d -or $bytes[1] -ne 0x5a) { throw 'Console is not a PE executable' }
             $pe = [BitConverter]::ToInt32($bytes, 60)

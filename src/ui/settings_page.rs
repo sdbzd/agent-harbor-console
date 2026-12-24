@@ -674,3 +674,11 @@ fn settings_status_and_appearance_pair_wide_stack_narrow_without_clipping() {
         layout::in_card(appearance, layout::text(&output.shapes, "FAG Console 0.1.0"));
     }
 }
+
+#[cfg(all(windows, feature = "fixture-frame-export"))]
+pub(crate) fn fixture_status_appearance(ui: &mut Ui, snap: &Snapshot) {
+    // Only this exact read-only production block: no SettingsUi, UpdateUi,
+    // Svc, local configuration, process scan, updater or service command.
+    let mut action = Action::None;
+    status_and_appearance(ui, Some(snap), &mut action);
+}

@@ -15,7 +15,7 @@ jobs:
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' && github.event.pull_request.head.sha || github.sha }}
           fetch-depth: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' && '5' || '1' }}
-      - name: Bind the exact fixture identity successor to the validated Test16 lineage
+      - name: Bind the exact fixture geometry successor to the validated Test16 lineage
         if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' }}
         shell: pwsh
         env:
@@ -32,17 +32,24 @@ jobs:
               $env:EXPECTED_BASE_SHA -cne '0e2d681c3e6776332e45ff17ffed5d4c646c2383') {
             throw 'Unexpected internal fixture repository or exact PR identity'
           }
-          $actualParent = '4583ec0736b6e481d9ecf5974b05e3135a5758be'
+          $actualParent = '9c76dea26306c559172ce027b881f04dedc1fd33'
+          $identityParent = '4583ec0736b6e481d9ecf5974b05e3135a5758be'
           $validatedTest16 = '3bc30cc0739f48d853683677739b8fd4553826f1'
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
           if ($parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $actualParent -or
-              (git rev-parse "$actualParent^{tree}").Trim() -cne 'c83e15d7237b5cdf057906c2dd1a47b1eef14e78') {
-            throw 'Unexpected exact fixture identity successor parent'
+              (git rev-parse "$actualParent^{tree}").Trim() -cne 'c9a187c856e1a79dd42a30771a908c15c3cb2afa') {
+            throw 'Unexpected exact fixture geometry successor parent'
           }
           $previous = @((git rev-list --parents -n 1 $actualParent).Trim() -split '\s+')
-          if ($previous.Count -ne 2 -or $previous[0] -cne $actualParent -or $previous[1] -cne $validatedTest16 -or
+          if ($previous.Count -ne 2 -or $previous[0] -cne $actualParent -or $previous[1] -cne $identityParent -or
+              (git rev-parse "$identityParent^{tree}").Trim() -cne 'c83e15d7237b5cdf057906c2dd1a47b1eef14e78') {
+            throw 'Unexpected previous fixture identity ancestry'
+          }
+          $initialFixture = @((git rev-list --parents -n 1 $identityParent).Trim() -split '\s+')
+          if ($initialFixture.Count -ne 2 -or $initialFixture[0] -cne $identityParent -or
+              $initialFixture[1] -cne $validatedTest16 -or
               (git rev-parse "$validatedTest16^{tree}").Trim() -cne 'ff8cabf6a18635428e6c0e0e604a852b1be1dfbd') {
-            throw 'Unexpected previous fixture and validated Test.16 ancestry'
+            throw 'Unexpected initial fixture and validated Test.16 ancestry'
           }
           $original = @((git rev-list --parents -n 1 $validatedTest16).Trim() -split '\s+')
           if ($original.Count -ne 2 -or $original[0] -cne $validatedTest16 -or
@@ -56,7 +63,7 @@ jobs:
             'src/ui/dashboard_page.rs' = 'f890a83af5985ac658229cf1e5971003980f6039'
             'src/ui/analytics_page.rs' = '1d506c622f83dc2f0b27c0282599062e2b1d9670'
             'src/ui/context_inspector.rs' = 'f4d71ef9b4f387fa0e732c2fb891dedff6dcacda'
-            'src/fixture_capture.rs' = '7e4ddd0c8bf2363c858b6238945eb5c87f7bac36'
+            'src/fixture_capture.rs' = 'bec5315f893273c26d1759c0f145476e88a55f2d'
           }
           $changed = @(git diff --name-only --no-renames $actualParent $head)
           $expectedPaths = @('.github/workflows/ci.yml', 'src/fixture_capture.rs')
@@ -78,7 +85,7 @@ jobs:
             throw 'Unexpected audited diagnostic Cargo, lock, build identity or HTTP fixture'
           }
           "HARBOR_FIXTURE_SOURCE=$head" | Add-Content -LiteralPath $env:GITHUB_ENV
-          'Internal Windows fixture-only successor: exact parent run 51517399626, job 159212877340, passed normal Windows check/227 tests/release build/isolated CLI smoke and feature build/tests before its PE substring packaging guard failed. Only the feature-gated fixture module and this workflow changed. This exact lineage reuses the feature-off evidence; this job validates only the diagnostic feature and runtime identity, never a Console update.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          'Internal Windows fixture-only geometry successor: original fixture run 51517399626, job 159212877340, passed normal Windows check/227 tests/release build/isolated CLI smoke. Exact parent run 51521755003, job 159226974892, passed feature tests/build/runtime identity/artifact. Only the feature-gated fixture module and this workflow changed. Reuse exact feature-off evidence; validate only the diagnostic feature and runtime identity. Never a Console update.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
       - run: rustup update stable
       - run: cargo +stable check --locked --all-targets
         if: ${{ env.HARBOR_FIXTURE_SOURCE == '' }}
@@ -171,7 +178,7 @@ jobs:
           & cargo +stable test --locked --features fixture-frame-export --bin fag-console 'fixture_capture::tests::' 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -FilePath $log
           if ($LASTEXITCODE -ne 0) { throw 'Fixture feature tests failed' }
           $lines = Get-Content -LiteralPath $log
-          foreach ($test in @('fixed_fixture_arguments_are_strict','output_path_accepts_only_fresh_adjacent_directory','frame_oracle_rejects_blank_or_wrong_geometry','fixture_identity_request_is_exact_and_compile_time_only')) {
+          foreach ($test in @('fixed_fixture_arguments_are_strict','output_path_accepts_only_fresh_adjacent_directory','frame_oracle_rejects_blank_or_wrong_geometry','fixture_identity_request_is_exact_and_compile_time_only','fixture_fit_preserves_logical_size_within_physical_monitor_budget','fixture_geometry_requires_settled_scale_and_native_pixels')) {
             if (@($lines | Where-Object { $_ -cmatch ('^test fixture_capture::tests::' + [regex]::Escape($test) + ' \.\.\. ok$') }).Count -ne 1) {
               throw "Missing exact fixture regression: $test"
             }

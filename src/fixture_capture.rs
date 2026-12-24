@@ -94,6 +94,97 @@ impl Geometry {
             && self.content_width.is_finite() && self.content_width > 0.0 && self.content_width <= self.width + 2.0
             && self.pixels_per_point.is_finite() && (0.5..=4.0).contains(&self.pixels_per_point)
     }
+    fn record(self) -> serde_json::Value {
+        serde_json::json!({"width_points":self.width, "height_points":self.height,
+            "content_width_points":self.content_width, "pixels_per_point":self.pixels_per_point})
+    }
+}
+
+// Inspect only the window owned by this synthetic fixture. Never enumerate
+// other windows or read the desktop. Winit reports physical size directly.
+#[derive(Clone, Copy)]
+struct NativeFrame {
+    inner_pixels: [u32; 2],
+    monitor_pixels: Option<[u32; 2]>,
+    native_ppp: f32,
+}
+impl NativeFrame {
+    fn current(frame: &eframe::Frame) -> Option<Self> {
+        let window = frame.winit_window()?;
+        let inner = window.inner_size();
+        let monitor_pixels = window.current_monitor().map(|monitor| {
+            let size = monitor.size();
+            [size.width, size.height]
+        });
+        Some(Self { inner_pixels:[inner.width,inner.height],
+            monitor_pixels, native_ppp:window.scale_factor() as f32 })
+    }
+    fn record(self) -> serde_json::Value {
+        serde_json::json!({"inner_pixels":self.inner_pixels, "monitor_pixels":self.monitor_pixels,
+            "native_pixels_per_point":self.native_ppp})
+    }
+}
+#[derive(Clone, Copy)]
+struct Observation {
+    geometry: Geometry, native: Option<NativeFrame>,
+    egui_native_ppp: Option<f32>, visible: Option<bool>,
+}
+impl Observation {
+    fn current(ctx:&Context,frame:&eframe::Frame,content_width:f32) -> Self {
+        Self { geometry:Geometry::current(ctx,content_width), native:NativeFrame::current(frame),
+            egui_native_ppp:ctx.native_pixels_per_point(), visible:ctx.input(|i| i.viewport().visible()) }
+    }
+    fn record(self) -> serde_json::Value {
+        serde_json::json!({"viewport":self.geometry.record(), "native":self.native.map(NativeFrame::record),
+            "egui_native_pixels_per_point":self.egui_native_ppp, "visible":self.visible})
+    }
+}
+
+// Initial Windows viewport sizes can be monitor-clamped. Fit the *same*
+// requested logical geometry into the current monitor with a conservative
+// 96 physical pixel allowance for borders/taskbar. Only this fixture's egui
+// scale changes. Never change OS display settings or request an oversized
+// window. If the monitor cannot fit at least 0.5 px/point, fail closed.
+const MONITOR_MARGIN_PIXELS: u32 = 96;
+fn fit_ppp(s:&Selection,monitor:[u32;2]) -> Option<f32> {
+    let width = monitor[0].checked_sub(MONITOR_MARGIN_PIXELS)? as f32;
+    let height = monitor[1].checked_sub(MONITOR_MARGIN_PIXELS)? as f32;
+    let max = (width/s.width).min(height/s.height).min(1.0);
+    let ppp = (max*20.0).floor()/20.0;
+    (ppp.is_finite() && (0.5..=1.0).contains(&ppp)).then_some(ppp)
+}
+fn close_scale(a:f32,b:f32) -> bool { (a-b).abs() <= 0.001 }
+#[derive(Clone, Copy)]
+struct FitPlan { monitor_pixels:[u32;2], native_ppp:f32, target_ppp:f32 }
+impl FitPlan {
+    fn choose(s:&Selection, native:NativeFrame) -> Option<Self> {
+        let monitor_pixels=native.monitor_pixels?;
+        let target_ppp=fit_ppp(s,monitor_pixels)?;
+        if !native.native_ppp.is_finite() || native.native_ppp <= 0.0 {return None;}
+        Some(Self{monitor_pixels,native_ppp:native.native_ppp,target_ppp})
+    }
+    fn native_matches(self, o:Observation) -> bool {
+        o.native.is_some_and(|n| n.monitor_pixels==Some(self.monitor_pixels)
+            && close_scale(n.native_ppp,self.native_ppp))
+            && o.egui_native_ppp.is_some_and(|n| close_scale(n,self.native_ppp))
+    }
+    fn scale_ready(self,o:Observation) -> bool {
+        self.native_matches(o) && close_scale(o.geometry.pixels_per_point,self.target_ppp)
+    }
+    fn geometry_ready(self,s:&Selection,o:Observation) -> bool {
+        self.scale_ready(o) && o.visible!=Some(false) && o.geometry.correct(s)
+            && o.native.is_some_and(|n| {
+                let width=n.inner_pixels[0] as f32;
+                let height=n.inner_pixels[1] as f32;
+                (width-s.width*self.target_ppp).abs()<=3.0 && (height-s.height*self.target_ppp).abs()<=3.0
+                    && (width-o.geometry.width*o.geometry.pixels_per_point).abs()<=3.0
+                    && (height-o.geometry.height*o.geometry.pixels_per_point).abs()<=3.0
+            })
+    }
+    fn record(self) -> serde_json::Value {
+        serde_json::json!({"monitor_pixels":self.monitor_pixels,"native_pixels_per_point":self.native_ppp,
+            "target_pixels_per_point":self.target_ppp})
+    }
 }
 fn valid_frame(image: &ColorImage, g: Geometry) -> bool {
     let [w,h] = image.size;
@@ -139,58 +230,197 @@ fn write_frame(dir: &Path, s: &Selection, g: Geometry, image: &ColorImage) -> Re
 
 struct FixtureApp {
     selection: Selection, dir: PathBuf, token: UserData, started: Instant,
-    requests: u8, last_request: Option<Instant>, requested_geometry: Option<Geometry>,
+    first: Option<Observation>, latest: Option<Observation>, last_layout: Option<Geometry>,
+    plan: Option<FitPlan>, resize_sent: Option<Instant>, stable_frames: u8,
+    request: Option<Observation>, callbacks: u8, callback_pixels: Option<[usize;2]>,
     success: Arc<AtomicBool>, done: bool,
 }
 impl FixtureApp {
-    fn close(&mut self,ctx:&Context) {
+    fn observe(&mut self,o:Observation) {
+        if self.first.is_none() {self.first=Some(o);}
+        self.latest=Some(o);
+    }
+    // Exactly one bounded, content-free final receipt on stderr, including
+    // failures that occur before the screenshot command is even submitted.
+    // No extra files are created on timeout; identity stdout stays unchanged.
+    fn receipt(&self,status:&str) {
+        let record=serde_json::json!({
+            "schema":"harbor-console-fixture-frame-receipt-v1", "synthetic_only":true,
+            "status":status, "case":self.selection.case.name(), "theme":if self.selection.dark {"graphite"} else {"light"},
+            "nonce":self.selection.nonce, "pid":std::process::id(),
+            "build_version":env!("HARBOR_CONSOLE_BUILD_VERSION"), "build_sha":env!("HARBOR_CONSOLE_BUILD_SHA"),
+            "elapsed_ms":self.started.elapsed().as_millis() as u64,
+            "requested_points":[self.selection.width,self.selection.height],
+            "first_observation":self.first.map(Observation::record),
+            "last_observation":self.latest.map(Observation::record),
+            "last_layout":self.last_layout.map(Geometry::record),
+            "fit_plan":self.plan.map(FitPlan::record),
+            "resize_requests":u8::from(self.resize_sent.is_some()),
+            "stable_frames":self.stable_frames,
+            "screenshot_requests":u8::from(self.request.is_some()),
+            "screenshot_request_geometry":self.request.map(Observation::record),
+            "matching_callbacks":self.callbacks, "callback_pixels":self.callback_pixels,
+        });
+        let stderr=std::io::stderr();
+        let mut writer=stderr.lock();
+        if serde_json::to_writer(&mut writer,&record).is_ok() {
+            let _=writer.write_all(b"\n");
+            let _=writer.flush();
+        }
+    }
+    fn finish(&mut self,ctx:&Context,status:&str) {
+        if self.done {return;}
         self.done=true;
+        self.receipt(status);
         ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+    fn timeout_status(&self)->&'static str {
+        if self.plan.is_none() {"monitor-or-native-scale-unavailable"}
+        else if self.resize_sent.is_none() {"fixture-scale-not-settled"}
+        else if self.request.is_none() {"viewport-geometry-not-settled"}
+        else {"screenshot-callback-missing"}
+    }
+}
+impl Drop for FixtureApp {
+    fn drop(&mut self) {
+        if !self.done {self.receipt("window-closed-or-integration-aborted");}
     }
 }
 impl eframe::App for FixtureApp {
-    fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        if self.done || ctx.viewport_id() != ViewportId::ROOT {return;}
-        if self.started.elapsed() >= Duration::from_secs(15) {
-            eprintln!("Fixture frame timeout or viewport unavailable");
-            self.close(ctx);
+    fn logic(&mut self, ctx:&Context, frame:&mut eframe::Frame) {
+        if self.done || ctx.viewport_id()!=ViewportId::ROOT {return;}
+        let o=Observation::current(ctx,frame,f32::NAN);
+        self.observe(o);
+        if let Some(requested)=self.request {
+            let (count,captured)=ctx.input(|input| {
+                let mut count=0u8;
+                let mut captured=None;
+                for event in &input.events {
+                    if let Event::Screenshot {viewport_id,user_data,image}=event {
+                        if *viewport_id==ViewportId::ROOT && *user_data==self.token {
+                            count=count.saturating_add(1);
+                            if captured.is_none() {captured=Some(image.clone());}
+                        }
+                    }
+                }
+                (count,captured)
+            });
+            if let Some(image)=captured {
+                self.callbacks=count;
+                self.callback_pixels=Some(image.size);
+                if self.started.elapsed()>=Duration::from_secs(15) {
+                    self.finish(ctx,"screenshot-callback-after-deadline");
+                    return;
+                }
+                // The callback is a later pass, before its UI layout. Retain
+                // the measured content width of the exact requested frame,
+                // but separately require the current native/logical geometry
+                // to still match it and the returned pixels to match native.
+                let current=Observation {geometry:Geometry {content_width:requested.geometry.content_width,
+                    ..o.geometry},..o};
+                let same_native=requested.native.zip(current.native).is_some_and(|(a,b)|
+                    a.inner_pixels==b.inner_pixels && image.size==[b.inner_pixels[0] as usize,b.inner_pixels[1] as usize]);
+                if count!=1 || !same_native || !self.plan.is_some_and(|p|
+                    p.geometry_ready(&self.selection,requested) && p.geometry_ready(&self.selection,current)) {
+                    self.finish(ctx,"screenshot-callback-geometry-mismatch");
+                    return;
+                }
+                if !valid_frame(&image,requested.geometry) {
+                    self.finish(ctx,"screenshot-callback-invalid-or-blank");
+                    return;
+                }
+                match write_frame(&self.dir,&self.selection,requested.geometry,&image) {
+                    Ok(())=>{
+                        self.success.store(true,Ordering::Release);
+                        self.finish(ctx,"ok");
+                    }
+                    Err(e)=>{
+                        eprintln!("Fixture frame export failed: {e}");
+                        self.finish(ctx,"frame-write-failed");
+                    }
+                }
+                return;
+            }
+        }
+        if self.started.elapsed()>=Duration::from_secs(15) {
+            self.finish(ctx,self.timeout_status());
             return;
         }
-        let Some(g)=self.requested_geometry else{return;};
-        let captured=ctx.input(|input| input.events.iter().find_map(|event| match event {
-            Event::Screenshot {viewport_id,user_data,image}
-                if *viewport_id==ViewportId::ROOT && *user_data==self.token => Some(image.clone()),
-            _=>None,
-        }));
-        if let Some(image)=captured {
-            if !g.correct(&self.selection) || !valid_frame(&image,g) {return;}
-            match write_frame(&self.dir,&self.selection,g,&image) {
-                Ok(())=>{self.success.store(true,Ordering::Release);}
-                Err(e)=>eprintln!("Fixture frame export failed: {e}"),
-            }
-            self.close(ctx);
-        }
+        // The integration can call logic without painting a hidden window.
+        // Keep the single overall deadline observable in that case as well.
+        ctx.request_repaint_after(Duration::from_millis(150));
     }
-    fn ui(&mut self, ui:&mut Ui, _frame:&mut eframe::Frame) {
+    fn ui(&mut self, ui:&mut Ui, frame:&mut eframe::Frame) {
         let ctx=ui.ctx().clone();
         if self.done || ctx.viewport_id()!=ViewportId::ROOT {return;}
+        let mut o=Observation::current(&ctx,frame,ui.available_width());
+        self.observe(o);
+        if self.plan.is_none() {
+            ui.label("Preparing fixed synthetic viewport");
+            if let Some(n)=o.native {
+                if n.monitor_pixels.is_some() && n.native_ppp.is_finite() && n.native_ppp>0.0
+                    && o.egui_native_ppp.is_some_and(|p| close_scale(p,n.native_ppp)) {
+                    let Some(plan)=FitPlan::choose(&self.selection,n) else {
+                        self.finish(&ctx,"monitor-too-small-for-minimum-fixture-scale");
+                        return;
+                    };
+                    // Egui applies the requested scale at the next pass.
+                    // Do not issue the resize until that scale is effective.
+                    self.plan=Some(plan);
+                    ctx.set_pixels_per_point(plan.target_ppp);
+                }
+            }
+            return;
+        }
+        let Some(plan)=self.plan else {return;};
+        if !plan.native_matches(o) {
+            self.finish(&ctx,"native-monitor-or-scale-changed");
+            return;
+        }
+        if self.resize_sent.is_none() {
+            ui.label("Waiting for fixture scale");
+            if plan.scale_ready(o) {
+                self.resize_sent=Some(Instant::now());
+                // Winit converts points using its current pixels_per_point.
+                // This is the sole programmatic resize, after scale settles.
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(
+                    self.selection.width,self.selection.height)));
+            }
+            return;
+        }
+        if !plan.geometry_ready(&self.selection,o) {
+            self.stable_frames=0;
+            if self.request.is_some() {
+                self.finish(&ctx,"viewport-changed-after-screenshot-request");
+            } else {
+                ui.label("Waiting for exact logical viewport");
+            }
+            return;
+        }
         ui.label("SYNTHETIC VISUAL FIXTURE — actual component frame, no user data");
         ui.add_space(6.0);
-        let mut content_width = f32::NAN;
+        let mut content_width=f32::NAN;
         crate::theme::graphite::scope(ui, |ui| {
-            content_width = ui.available_width();
+            content_width=ui.available_width();
             self.selection.case.show(ui);
         });
-        let g=Geometry::current(&ctx, content_width);
-        // Let the native viewport settle, then up to four app-owned frame callbacks; never fake a size.
-        if g.correct(&self.selection) && self.requests<4 && self.started.elapsed()>=Duration::from_millis(600)
-            && self.last_request.is_none_or(|t|t.elapsed()>=Duration::from_millis(600)) {
-            self.requests+=1;
-            self.last_request=Some(Instant::now());
-            self.requested_geometry=Some(g);
+        o=Observation::current(&ctx,frame,content_width);
+        self.observe(o);
+        self.last_layout=Some(o.geometry);
+        if !plan.geometry_ready(&self.selection,o) {
+            self.stable_frames=0;
+            if self.request.is_some() {self.finish(&ctx,"layout-changed-after-screenshot-request");}
+            return;
+        }
+        self.stable_frames=self.stable_frames.saturating_add(1);
+        // Let the accepted geometry persist for at least two rendered passes
+        // and 300 ms after the one resize. Request exactly one app-owned frame.
+        // No blind retries on blank, wrong-sized, or missing callbacks.
+        if self.request.is_none() && self.stable_frames>=2
+            && self.resize_sent.is_some_and(|t| t.elapsed()>=Duration::from_millis(300)) {
+            self.request=Some(o);
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(self.token.clone()));
         }
-        ctx.request_repaint_after(Duration::from_millis(100));
     }
 }
 // Runtime identity is a structured receipt, not a raw optimized PE substring.
@@ -229,8 +459,8 @@ pub(crate) fn run() -> Result<(),eframe::Error> {
     let options=eframe::NativeOptions {
         viewport:egui::ViewportBuilder::default()
             .with_title(format!("Harbor Synthetic Fixture — {}",selection.case.name()))
-            .with_inner_size([selection.width,selection.height])
-            .with_resizable(false),
+            .with_inner_size([640.0,400.0])
+            .with_resizable(true),
         persist_window: false,
         ..Default::default()
     };
@@ -240,8 +470,9 @@ pub(crate) fn run() -> Result<(),eframe::Error> {
         crate::theme::set_graphite(&cc.egui_ctx,selection.dark);
         crate::kernel::i18n::set_lang(crate::kernel::i18n::Lang::Zh);
         let token=UserData::new(selection.nonce.clone());
-        Ok(Box::new(FixtureApp{selection,dir,token,started:Instant::now(),requests:0,
-            last_request:None,requested_geometry:None,success:receipt,done:false}))
+        Ok(Box::new(FixtureApp{selection,dir,token,started:Instant::now(),
+            first:None,latest:None,last_layout:None,plan:None,resize_sent:None,stable_frames:0,
+            request:None,callbacks:0,callback_pixels:None,success:receipt,done:false}))
     }))?;
     if !success.load(Ordering::Acquire) {std::process::exit(2);}
     Ok(())
@@ -306,6 +537,50 @@ mod tests {
         assert_eq!(fs::read(dir.join("frame.png")).unwrap(),b"existing");
         fs::remove_file(&exe).unwrap();
         assert!(output_dir(&exe,&s).is_err());
+    }
+    #[test]
+    fn fixture_fit_preserves_logical_size_within_physical_monitor_budget() {
+        let nonce="0123456789abcdef0123456789abcdef";
+        let wide=parse(&args("analytics-week","1600","graphite",nonce)).unwrap();
+        let narrow=parse(&args("context","900","light",nonce)).unwrap();
+        for monitor in [[1280,720],[1920,1080],[2560,1440]] {
+            for s in [&wide,&narrow] {
+                let ppp=fit_ppp(s,monitor).unwrap();
+                assert!((0.5..=1.0).contains(&ppp));
+                assert!(s.width*ppp <= (monitor[0]-MONITOR_MARGIN_PIXELS) as f32);
+                assert!(s.height*ppp <= (monitor[1]-MONITOR_MARGIN_PIXELS) as f32);
+            }
+        }
+        assert_eq!(fit_ppp(&wide,[1280,720]),Some(0.60));
+        assert_eq!(fit_ppp(&narrow,[1280,720]),Some(0.55));
+        assert_eq!(fit_ppp(&wide,[720,480]),None);
+        assert_eq!(fit_ppp(&wide,[0,720]),None);
+    }
+    #[test]
+    fn fixture_geometry_requires_settled_scale_and_native_pixels() {
+        let s=parse(&args("analytics-week","1600","graphite","0123456789abcdef0123456789abcdef")).unwrap();
+        let mut native=NativeFrame {inner_pixels:[960,600],monitor_pixels:Some([1280,720]),native_ppp:1.25};
+        let plan=FitPlan::choose(&s,native).unwrap();
+        let g=Geometry {width:1600.0,height:1000.0,content_width:1590.0,pixels_per_point:0.60};
+        let mut observation=Observation {geometry:g,native:Some(native),egui_native_ppp:Some(1.25),visible:Some(true)};
+        assert!(plan.geometry_ready(&s,observation));
+        observation.geometry.pixels_per_point=1.25;
+        assert!(!plan.geometry_ready(&s,observation));
+        observation.geometry=g;
+        native.inner_pixels=[958,550];
+        observation.native=Some(native);
+        assert!(!plan.geometry_ready(&s,observation));
+        native.inner_pixels=[960,600];
+        native.monitor_pixels=Some([1920,1080]);
+        observation.native=Some(native);
+        assert!(!plan.geometry_ready(&s,observation));
+        native.monitor_pixels=Some([1280,720]);
+        observation.native=Some(native);
+        observation.geometry.width=1590.0;
+        assert!(!plan.geometry_ready(&s,observation));
+        observation.geometry=g;
+        observation.visible=Some(false);
+        assert!(!plan.geometry_ready(&s,observation));
     }
     #[test]
     fn frame_oracle_rejects_blank_or_wrong_geometry() {

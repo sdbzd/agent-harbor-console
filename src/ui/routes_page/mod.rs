@@ -670,7 +670,11 @@ mod responsive_route_layout_tests {
             eprintln!("short route modal: dark={dark}, group initial");
             let saved=action(&frame,"保存");
             action(&frame,"取消");
-            let pos=action(&frame,"组名").center();
+            let name=action(&frame,"组名");
+            let members=action(&frame,"渠道成员");
+            assert!((0.0..=84.0).contains(&(members.top()-name.bottom())),
+                "group member label is not top-aligned with the first wrapped row: name={name:?}, members={members:?}");
+            let pos=name.center();
             let frame=scroll(&mut render,&mut rui,pos);
             eprintln!("short route modal: dark={dark}, group scrolled");
             action(&frame,"模型规则");

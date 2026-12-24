@@ -52,7 +52,7 @@ pub enum ModelsAction {
     /// 启用/停用：provider, model
     Toggle(String, String, bool),
     /// 自动路由参与/排除：provider, model
-    ToggleAuto(String, String),
+    ToggleAuto(String, String, bool),
 }
 
 #[derive(Default)]
@@ -67,9 +67,11 @@ pub struct ModelsUi {
     pub detail: Option<(ModelView, Option<StrategyEntryView>)>,
     deployments_view: bool,
     inspected_id: Option<String>,
+    auto_file_confirmation: Option<(String, String, bool)>,
 }
 
 impl ModelsUi {
+    pub(crate) fn clear_auto_confirmation(&mut self) { self.auto_file_confirmation = None; }
     /// 点表头：同列切升降序，异列默认升序（评分列默认降序）
     fn toggle_sort(&mut self, key: SortKey) {
         self.sort_asc = if self.sort == key {
@@ -191,6 +193,31 @@ fn excluded(exclude: &[String], provider: &str, model: &str) -> bool {
     exclude.iter().any(|e| e == model || e == &full)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutoRowState { Disabled, Unknown, GlobalExcluded, ProviderExcluded, Included }
+
+// Core's flat exclusion strings can match both a bare ID and a composite.
+pub(crate) fn auto_entry_unambiguous(rows: &[ModelView], provider: &str, model: &str) -> bool {
+    let entry = format!("{provider}/{model}");
+    let mut selected = 0;
+    for row in rows {
+        if row.provider == provider && row.model == model { selected += 1; }
+        else if row.model == entry || format!("{}/{}", row.provider, row.model) == entry {
+            return false;
+        }
+    }
+    selected == 1
+}
+
+fn auto_row_state(enabled: bool, exclude: Option<&[String]>, provider: &str, model: &str) -> AutoRowState {
+    if !enabled { return AutoRowState::Disabled; }
+    let Some(exclude) = exclude else { return AutoRowState::Unknown; };
+    if exclude.iter().any(|e| e == model) { AutoRowState::GlobalExcluded }
+    else if excluded(exclude, provider, model) { AutoRowState::ProviderExcluded }
+    else { AutoRowState::Included }
+}
+
+
 fn pct(v: f64, total: f64) -> String {
     if total <= 0.0 {
         "0%".to_string()
@@ -216,7 +243,9 @@ pub fn show(
     ui: &mut Ui,
     models: &[ModelView],
     enabled: Option<&[String]>,
-    exclude: &[String],
+    exclude: Option<&[String]>,
+    exclude_error: Option<&str>,
+    auto_actions_ready: bool,
     strategy: Option<&StrategyView>,
     loading: bool,
     toggle_busy: bool,
@@ -228,8 +257,9 @@ pub fn show(
         if ui.button(ctl_text("← 模型概览", "← Model overview")).clicked() {
             mui.deployments_view = false;
             mui.detail = None;
+            mui.auto_file_confirmation = None;
         } else {
-            return show_deployments(ui, models, enabled, exclude, strategy, loading, toggle_busy, err, cfg_dir, mui);
+            return show_deployments(ui, models, enabled, exclude, exclude_error, auto_actions_ready, strategy, loading, toggle_busy, err, cfg_dir, mui);
         }
     }
     graphite_page(ui, |ui| show_catalog(ui, models, loading, err, mui))
@@ -475,7 +505,9 @@ fn show_deployments(
     ui: &mut Ui,
     models: &[ModelView],
     enabled: Option<&[String]>,
-    exclude: &[String],
+    exclude: Option<&[String]>,
+    exclude_error: Option<&str>,
+    auto_actions_ready: bool,
     strategy: Option<&StrategyView>,
     loading: bool,
     toggle_busy: bool,
@@ -556,8 +588,9 @@ fn show_deployments(
             SortKey::On => a.0.enabled.cmp(&b.0.enabled),
             // 自动路由列：参与 /auto = 已启用 且 未排除
             SortKey::Auto => {
-                let auto_a = a.0.enabled && !excluded(exclude, &a.0.provider, &a.0.model);
-                let auto_b = b.0.enabled && !excluded(exclude, &b.0.provider, &b.0.model);
+                let auto = |m: &ModelView| exclude.map(|list| m.enabled && !excluded(list, &m.provider, &m.model));
+                let auto_a = auto(a.0);
+                let auto_b = auto(b.0);
                 auto_a.cmp(&auto_b)
             }
             // 能力列：支持的能力数（工具+视觉+推理）
@@ -700,23 +733,45 @@ fn show_deployments(
         });
         ui.add_space(12.0);
 
-        // ── 「自动」列写的是哪份配置：明示实际目录 ──
-        // 部署目录（fag-release）和仓库目录（free-agent-gateway）不是一回事：
-        // 写错文件时 UI 上完全看不出来（开关照画、点完回弹），所以这里把路径
-        // 和排除条数一起显示出来，用户一眼能核对。
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(i18n::tf("自动列写入：{}", &[&config_path_of(cfg_dir)]))
-                    .size(10.5)
-                    .color(TEXT_MUTED),
-            );
-            ui.label(
-                RichText::new(i18n::tf("· 排除名单 {} 条", &[&exclude.len()]))
-                    .size(10.5)
-                    .color(TEXT_MUTED),
-            );
-        });
+        // File state is valid only for the explicitly matched local target.
+        if let Some(exclude) = exclude {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(i18n::tf("自动列写入：{}", &[&config_path_of(cfg_dir)]))
+                    .size(10.5).color(TEXT_MUTED));
+                ui.label(RichText::new(i18n::tf("· 排除名单 {} 条", &[&exclude.len()]))
+                    .size(10.5).color(TEXT_MUTED));
+                muted(ui, ctl_text("本地文件条目，待网关热加载", "Local file entry; awaiting gateway reload"));
+            });
+        } else {
+            ui.label(RichText::new(ctl_text(
+                "Auto 配置未确认：请使用 Console 启动并管理的本机 Core，匹配本地配置后刷新。",
+                "Auto configuration unverified: start and manage the matching local Core with Console, then refresh.",
+            )).color(AMBER)).on_hover_text(exclude_error.unwrap_or(""));
+        }
         ui.add_space(8.0);
+
+        if let Some((provider, model, expected_excluded)) = mui.auto_file_confirmation.clone() {
+            let entry = format!("{provider}/{model}");
+            let eligible = auto_actions_ready && !loading && !toggle_busy && err.is_none()
+                && auto_entry_unambiguous(models, &provider, &model)
+                && models.iter().any(|row| row.provider == provider && row.model == model &&
+                    matches!(auto_row_state(row.enabled, exclude, &provider, &model),
+                        AutoRowState::ProviderExcluded | AutoRowState::Included))
+                && exclude.is_some_and(|list| list.iter().any(|e| e == &entry) == expected_excluded);
+            ui.label(ctl_text("确认本地文件条目修改（不是网关即时状态）", "Confirm local file entry edit (not immediate runtime state)"));
+            ui.monospace(&entry);
+            ui.label(ctl_text("Core 的平面名单按裸模型名或渠道/模型匹配，当前未显示或未来发现的模型也可能命中该条目。",
+                "Core matches bare IDs or provider/model strings; hidden or future models can also match this entry."));
+            ui.horizontal_wrapped(|ui| {
+                let verb = if expected_excluded { ctl_text("确认移除此文件条目", "Confirm remove file entry") }
+                    else { ctl_text("确认添加此文件条目", "Confirm add file entry") };
+                if ui.add_enabled(eligible, egui::Button::new(verb)).clicked() {
+                    action = ModelsAction::ToggleAuto(provider, model, expected_excluded);
+                    mui.auto_file_confirmation = None;
+                }
+                if ui.button(ctl_text("取消", "Cancel")).clicked() { mui.auto_file_confirmation = None; }
+            });
+        }
 
         // ── 放行闸状态提示：0 个模型放行 = 网关什么都不服务，如实说明 ──
         if gate_enabled == Some(0) {
@@ -1014,21 +1069,40 @@ fn show_deployments(
                             // 候选池，所以画成「——」而不是一个灰色开关 —— 灰开关会让
                             // 用户以为「点了没反应」，用户就是这么报的。
                             // 未放行的模型不写 exclude_models（写进去也没意义）。
-                            if !m.enabled {
-                                ui.add(
-                                    Label::new(RichText::new("——").size(11.0).color(TEXT_MUTED))
-                                        .truncate(),
-                                )
-                                .on_hover_text(i18n::t("该模型未放行，不在 /auto 候选池里 —— 先在「启用」列打开"));
+                            let on_now = match auto_row_state(m.enabled, exclude, &m.provider, &m.model) {
+                                AutoRowState::Disabled => {
+                                    ui.add(Label::new(RichText::new("——").size(11.0).color(TEXT_MUTED)).truncate())
+                                        .on_hover_text(i18n::t("该模型未放行，不在 /auto 候选池里 —— 先在「启用」列打开"));
+                                    return;
+                                }
+                                AutoRowState::Unknown => {
+                                    ui.label(RichText::new("—").color(TEXT_MUTED))
+                                        .on_hover_text(ctl_text("Auto 配置未确认", "Auto configuration unverified"));
+                                    return;
+                                }
+                                AutoRowState::GlobalExcluded => {
+                                    ui.label(RichText::new(ctl_text("全局排除", "Global exclusion")).color(AMBER))
+                                        .on_hover_text(ctl_text(
+                                            "裸模型名排除适用于所有渠道，不能从单个渠道开关恢复。",
+                                            "A bare model exclusion applies to every provider; a row cannot restore it.",
+                                        ));
+                                    return;
+                                }
+                                AutoRowState::ProviderExcluded => false,
+                                AutoRowState::Included => true,
+                            };
+                            if !auto_actions_ready || !auto_entry_unambiguous(models, &m.provider, &m.model) {
+                                ui.label(RichText::new(ctl_text("待核实", "Unverified")).color(TEXT_MUTED))
+                                    .on_hover_text(ctl_text("完整目录未确认、过期或条目存在歧义，请刷新；歧义条目不可修改。",
+                                        "Catalog unverified, stale, or ambiguous. Refresh; ambiguous entries cannot be edited."));
                                 return;
                             }
-                            let on_now = !excluded(exclude, &m.provider, &m.model);
-                            let mut on = on_now;
-                            let resp = switch_sized(ui, &mut on, 34.0, 20.0, true);
-                            let tip = i18n::t("开 = 参与 /auto 自动路由；关 = 排除（写 adaptive_routing.exclude_models，只影响自动模式，/v1 显式调用不受影响）");
-                            if resp.on_hover_text(tip).changed() {
-                                action =
-                                    ModelsAction::ToggleAuto(m.provider.clone(), m.model.clone());
+                            let caption = if on_now { ctl_text("未排除", "Included entry") }
+                                else { ctl_text("已排除", "Excluded entry") };
+                            if ui.add_enabled(!toggle_busy && !loading && err.is_none(), egui::Button::new(caption))
+                                .on_hover_text(ctl_text("选择精确本地文件条目，确认后修改。", "Select exact local file entry; edit only after confirmation.")).clicked()
+                            {
+                                mui.auto_file_confirmation = Some((m.provider.clone(), m.model.clone(), !on_now));
                             }
                         }
                         Some(SortKey::Model) => {
@@ -1365,3 +1439,33 @@ fn show_detail(ui: &mut Ui, m: &ModelView, sc: Option<&StrategyEntryView>) -> bo
         });
     resp.should_close() || close
 }
+
+#[cfg(test)]
+mod auto_file_row_tests {
+    use super::*;
+
+    #[test]
+    fn flat_entry_requires_unique_current_catalog_match() {
+        let row = |p: &str, m: &str| ModelView { provider:p.into(), model:m.into(), ..Default::default() };
+        let match_row = row("p", "vendor/m");
+        assert!(auto_entry_unambiguous(&[match_row.clone(), row("q","vendor/m")], "p", "vendor/m"));
+        assert!(!auto_entry_unambiguous(&[match_row.clone(), row("q","p/vendor/m")], "p", "vendor/m"));
+        assert!(!auto_entry_unambiguous(&[match_row.clone(), row("p/vendor","m")], "p", "vendor/m"));
+        assert!(!auto_entry_unambiguous(&[match_row.clone(), match_row], "p", "vendor/m"));
+        assert!(!auto_entry_unambiguous(&[], "p", "vendor/m"));
+    }
+
+    #[test]
+    fn auto_row_distinguishes_unknown_global_and_provider_state() {
+        let global = ["vendor/model".to_owned(), "p/vendor/model".to_owned()];
+        let provider_only = ["p/vendor/model".to_owned()];
+        assert_eq!(auto_row_state(true, None, "p", "vendor/model"), AutoRowState::Unknown);
+        assert_eq!(auto_row_state(false, None, "p", "vendor/model"), AutoRowState::Disabled);
+        assert_eq!(auto_row_state(true, Some(&global), "p", "vendor/model"), AutoRowState::GlobalExcluded);
+        assert_eq!(auto_row_state(true, Some(&global), "q", "vendor/model"), AutoRowState::GlobalExcluded);
+        assert_eq!(auto_row_state(true, Some(&provider_only), "p", "vendor/model"), AutoRowState::ProviderExcluded);
+        assert_eq!(auto_row_state(true, Some(&provider_only), "q", "vendor/model"), AutoRowState::Included);
+        assert_eq!(auto_row_state(true, Some(&[]), "p", "vendor/model"), AutoRowState::Included);
+    }
+}
+

@@ -67,7 +67,10 @@ impl Control {
     }
 }
 
+static NEXT_OWNER_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub(super) struct OwnedChild {
+    pub(super) generation: u64,
     child: Child,
     control: Option<Control>,
     ready: bool,
@@ -99,6 +102,26 @@ impl OwnedChild {
         }
     }
 
+    // Read-only proof on the existing retained Child handle; no process launch,
+    // termination, or reopening a detached PID. The same exact listener check
+    // already used by the update recovery path is reused here.
+    pub(super) fn verify_auto_file_owner(&mut self, dir: &Path, exe: &Path, port: u16) -> Result<(), String> {
+        if !self.can_drain()
+            || dir.canonicalize().ok().as_ref() != Some(&self.dir)
+            || exe.canonicalize().ok().as_ref() != Some(&self.exe)
+            || self.try_wait().map_err(|_| "Unable to verify owned Core")?.is_some()
+        { return Err("Selected local deployment is not the live owned Core".into()); }
+        let path = self.dir.join("config.yaml");
+        let meta = fs::symlink_metadata(&path).map_err(|_| "Cannot verify local config file")?;
+        if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
+            return Err("Local config must be an ordinary file".into());
+        }
+        if !detached_process::listener_ready(self.id(), port)?
+            || self.try_wait().map_err(|_| "Unable to verify owned Core")?.is_some()
+        { return Err("Selected listener is not the live owned Core".into()); }
+        Ok(())
+    }
+
     pub(super) fn can_drain(&self) -> bool {
         self.ready && self.control.is_some() && self.pending_recovery.is_none()
     }
@@ -116,6 +139,9 @@ fn nonce() -> Result<String, String> {
 }
 
 pub(super) fn spawn(mut cmd: Command, exe: PathBuf, dir: PathBuf, log: File) -> Result<OwnedChild, String> {
+    let generation = NEXT_OWNER_GENERATION.fetch_update(std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed, |n| n.checked_add(1))
+        .map_err(|_| "Owned Core generation exhausted")?;
     cmd.env_remove("HARBOR_LOCAL_DRAIN_PROTOTYPE").env_remove("HARBOR_OWNED_DRAIN_NONCE");
     let nonce = nonce().ok();
     if let Some(n) = &nonce {
@@ -159,7 +185,7 @@ pub(super) fn spawn(mut cmd: Command, exe: PathBuf, dir: PathBuf, log: File) -> 
         });
         Some(Control { input, replies })
     } else { None };
-    Ok(OwnedChild { child, control, ready: false, pending_recovery: None, exe, dir })
+    Ok(OwnedChild { generation, child, control, ready: false, pending_recovery: None, exe, dir })
 }
 
 fn capture(mut command: Command, timeout: Duration) -> Result<String, String> {
@@ -1686,6 +1712,13 @@ try {
         app.0.begin(SvcAction::Start).unwrap();
         poll(&mut app.0).unwrap();
         let original_pid = app.0.child.as_ref().unwrap().id();
+        let original_generation = app.0.auto_file_owner_generation().unwrap();
+        assert!(app.0.verify_auto_file_owner(&root.root, port, original_generation).is_ok());
+        assert!(app.0.verify_auto_file_owner(&files.root, port, original_generation).is_err());
+        assert!(app.0.verify_auto_file_owner(&root.root, port.wrapping_add(1), original_generation).is_err());
+        let mut unowned = Svc::new(&root.root);
+        assert!(unowned.verify_auto_file_owner(&root.root, port, original_generation).is_err());
+
 
         let mut corrupt = candidate.clone();
         corrupt.sha256 = "0".repeat(64);
@@ -1700,11 +1733,19 @@ try {
         app.0.begin_core_install(candidate.clone(), zip.clone(), "1.0.0-test.1".into()).unwrap();
         assert!(poll(&mut app.0).unwrap_err().contains("previous Core restored and healthy"));
         assert_ne!(app.0.child.as_ref().unwrap().id(), original_pid);
+        let rollback_generation = app.0.auto_file_owner_generation().unwrap();
+        assert_ne!(rollback_generation, original_generation);
+        assert!(app.0.verify_auto_file_owner(&root.root, port, original_generation).is_err());
+        assert!(app.0.verify_auto_file_owner(&root.root, port, rollback_generation).is_ok());
         assert_eq!(file_sha(&target).unwrap(), old_sha);
         fs::remove_file(&marker).unwrap();
 
         app.0.begin_core_install(candidate, zip, "1.0.0-test.1".into()).unwrap();
         assert!(poll(&mut app.0).unwrap().contains("v1.0.0-test.2"));
+        let updated_generation = app.0.auto_file_owner_generation().unwrap();
+        assert_ne!(updated_generation, rollback_generation);
+        assert!(app.0.verify_auto_file_owner(&root.root, port, rollback_generation).is_err());
+        assert!(app.0.verify_auto_file_owner(&root.root, port, updated_generation).is_ok());
         assert_eq!(file_sha(&target).unwrap(), new_sha);
 
         // The marker makes a drain path abort on a missing commit reply. Force must
@@ -1715,6 +1756,10 @@ try {
         let err = poll(&mut app.0).unwrap_err();
         assert!(err.contains("Updated Core exited") && err.contains("previous Core restored and healthy"), "{err}");
         assert_ne!(app.0.child.as_ref().unwrap().id(), drain_installed_pid);
+        let failed_start_generation = app.0.auto_file_owner_generation().unwrap();
+        assert_ne!(failed_start_generation, updated_generation);
+        assert!(app.0.verify_auto_file_owner(&root.root, port, updated_generation).is_err());
+        assert!(app.0.verify_auto_file_owner(&root.root, port, failed_start_generation).is_ok());
         assert_eq!(file_sha(&target).unwrap(), new_sha);
 
         let restored_pid = app.0.child.as_ref().unwrap().id();

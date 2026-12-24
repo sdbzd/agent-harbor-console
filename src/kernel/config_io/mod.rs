@@ -89,6 +89,38 @@ impl Default for ConfigIo {
     }
 }
 
+/// Only the canonical, direct IPv4 loopback HTTP endpoint is eligible for
+/// local-file Auto controls. This is a configuration target check, not proof
+/// of the identity of a detached process currently listening on the port.
+pub fn auto_file_target_port(base: &str) -> Option<u16> {
+    let port = base.trim_end_matches('/').strip_prefix("http://127.0.0.1:")?;
+    let parsed = port.parse::<u16>().ok()?;
+    (parsed != 0 && parsed.to_string() == port).then_some(parsed)
+}
+
+fn auto_exclusions_for_target(v: &serde_yaml::Value, port: u16) -> Result<Vec<String>, String> {
+    let server = v.get("server").filter(|v| v.is_mapping())
+        .ok_or_else(|| "Unverified local server configuration".to_owned())?;
+    let bind = match server.get("host") {
+        None => "127.0.0.1", // Core's documented source default
+        Some(v) => v.as_str().ok_or_else(|| "Invalid local server host".to_owned())?,
+    };
+    let configured_port = match server.get("port") {
+        None => 9000, // Core's source default, only for a successfully parsed mapping
+        Some(v) => v.as_u64().and_then(|n| u16::try_from(n).ok()).filter(|n| *n != 0)
+            .ok_or_else(|| "Invalid local server port".to_owned())?,
+    };
+    if !matches!(bind, "127.0.0.1") || configured_port != port {
+        return Err("Selected endpoint does not match the local config.yaml server".into());
+    }
+    let Some(adaptive) = v.get("adaptive_routing") else { return Ok(Vec::new()); };
+    if !adaptive.is_mapping() { return Err("Invalid adaptive routing configuration".into()); }
+    let Some(list) = adaptive.get("exclude_models") else { return Ok(Vec::new()); };
+    list.as_sequence().ok_or_else(|| "Invalid Auto exclusion list".to_owned())?
+        .iter().map(|item| item.as_str().map(str::to_owned)
+            .ok_or_else(|| "Invalid Auto exclusion entry".to_owned())).collect()
+}
+
 impl ConfigIo {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self { dir: dir.into() }
@@ -335,53 +367,58 @@ impl ConfigIo {
     /// 另一个渠道一起排除。网关侧 `collect_candidates` 同时接受两种写法。
     ///
     /// 返回 `true` = 本次把它排除（开关从开变关），`false` = 重新纳入。
-    pub fn toggle_auto_exclude(&self, provider: &str, model: &str) -> Result<bool, String> {
+    pub fn toggle_auto_exclude(&self, base: &str, provider: &str, model: &str, expected_excluded: bool) -> Result<bool, String> {
+        if provider.is_empty() || model.is_empty() {
+            return Err("Invalid Auto model identity".into());
+        }
         let entry = format!("{provider}/{model}");
-        let v = self.read_value(Target::Config)?;
-        let mut cur: Vec<String> = v["adaptive_routing"]["exclude_models"]
-            .as_sequence()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let was_excluded = cur
-            .iter()
-            .any(|e| e.as_str() == entry.as_str() || e.as_str() == model);
+        let port = auto_file_target_port(base)
+            .ok_or_else(|| "Auto editing requires the direct local HTTP endpoint".to_owned())?;
+        let file = self.config_path();
+        let original = self.read(&file).map_err(|_| "Unable to read local config.yaml")?;
+        let v: serde_yaml::Value = serde_yaml::from_str(&original).map_err(|_| "Invalid local config.yaml")?;
+        let mut cur = auto_exclusions_for_target(&v, port)?;
+        // A bare model name excludes that model across all providers. A row
+        // toggle cannot safely restore it for only one provider.
+        if cur.iter().any(|e| e == model) {
+            return Err("Global model exclusion: per-provider restore is unavailable".into());
+        }
+        let was_excluded = cur.iter().any(|e| e == &entry);
+        if was_excluded != expected_excluded {
+            return Err("Local exclusion changed; refresh and confirm again".into());
+        }
         if was_excluded {
-            cur.retain(|e| e.as_str() != entry.as_str() && e.as_str() != model);
+            cur.retain(|e| e != &entry);
         } else {
             cur.push(entry);
         }
         let seq = serde_yaml::Value::Sequence(
             cur.into_iter().map(serde_yaml::Value::String).collect(),
         );
-        self.set_path(
-            Target::Config,
-            &["adaptive_routing", "exclude_models"],
-            &seq,
-        )?;
+        // Apply the existing targeted list editor to the same validated snapshot.
+        let rendered = serde_yaml::to_string(&seq).map_err(|_| "Unable to encode Auto exclusions")?;
+        let mut lines = split_lines(&original);
+        if set_list(&mut lines, &["adaptive_routing", "exclude_models"], rendered.trim_end_matches('\n'))
+            .map_err(|_| "Unable to edit Auto exclusions")?
+        {
+            if self.read(&file).ok().as_ref() != Some(&original) {
+                return Err("Local config changed during Auto edit; refresh and retry".into());
+            }
+            self.commit(&file, &join_lines(&lines, original.ends_with('\n')))
+                .map_err(|_| "Unable to save Auto exclusion list")?;
+        }
         Ok(!was_excluded)
     }
 
-    /// 读 `adaptive_routing.exclude_models` 的**文件真值**。
-    ///
-    /// 【为什么必须读文件而不是读 `/admin/config`】`/admin/config` 返回的是网关
-    /// **内存**里的配置（`src/api/admin/state.rs: state.config.load()`），而网关的
-    /// 配置文件 watcher 要等一轮（10s）才重载。控制台在写完之后立刻用 `/admin/config`
-    /// 重拉，拿到的还是旧值 —— 开关会「弹回去」，用户看到的就是「点了没反应/点不动」。
-    /// 写下去的是 `config.yaml`，所以读也必须读它，与网关热加载的先后无关。
-    pub fn read_exclude_models(&self) -> Result<Vec<String>, String> {
-        let v = self.read_value(Target::Config)?;
-        Ok(v["adaptive_routing"]["exclude_models"]
-            .as_sequence()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default())
+    /// Read the selected local file only after verifying the endpoint and
+    /// declared server binding from the same successfully parsed config.
+    /// Do not expose parse messages which can contain configuration values.
+    pub fn read_exclude_models_for_target(&self, base: &str) -> Result<Vec<String>, String> {
+        let port = auto_file_target_port(base)
+            .ok_or_else(|| "Auto editing requires the direct local HTTP endpoint".to_owned())?;
+        let v = self.read_value(Target::Config)
+            .map_err(|_| "Unable to read local config.yaml".to_owned())?;
+        auto_exclusions_for_target(&v, port)
     }
 
     /// 删除路径指向的整块（分组、渠道等）。不存在视为成功。

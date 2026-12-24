@@ -491,6 +491,67 @@ mod trace_reconnect_receipt_tests {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AutoCatalogStamp { generation: Option<u64>, serial: u64 }
+#[derive(Default)]
+struct AutoCatalogGate {
+    generation: Option<u64>,
+    serial: u64,
+    complete: bool,
+}
+impl AutoCatalogGate {
+    fn invalidate(&mut self) {
+        self.serial = self.serial.checked_add(1).expect("Auto catalog generation exhausted");
+        self.complete = false;
+    }
+    fn sync_owner(&mut self, generation: Option<u64>) -> bool {
+        if self.generation == generation { return false; }
+        self.generation = generation;
+        self.invalidate();
+        true
+    }
+    fn stamp(&self) -> AutoCatalogStamp {
+        AutoCatalogStamp { generation: self.generation, serial: self.serial }
+    }
+    fn accept(&mut self, stamp: AutoCatalogStamp, complete: bool) -> bool {
+        if stamp != self.stamp() { return false; }
+        self.complete = complete && stamp.generation.is_some();
+        true
+    }
+    fn ready(&self, owner: Option<u64>) -> bool {
+        self.complete && owner.is_some() && self.generation == owner
+    }
+}
+#[cfg(test)]
+mod auto_catalog_generation_tests {
+    use super::*;
+    #[test]
+    fn catalogue_receipt_cannot_cross_owned_replacement_or_reconnect() {
+        let mut gate = AutoCatalogGate::default();
+        assert!(gate.sync_owner(Some(1)));
+        let before = gate.stamp();
+        assert!(gate.accept(before, true));
+        assert!(gate.ready(Some(1)));
+        assert!(!gate.ready(Some(2)));
+        // Same address and deployment, replacement or rollback has a new handle.
+        assert!(gate.sync_owner(Some(2)));
+        assert!(!gate.accept(before, true));
+        assert!(!gate.ready(Some(2)));
+        let current = gate.stamp();
+        assert!(gate.accept(current, true));
+        assert!(gate.ready(Some(2)));
+        gate.invalidate();
+        assert!(!gate.accept(current, true)); // reconnect / explicit refresh
+        assert!(!gate.ready(Some(2)));
+        assert!(gate.sync_owner(None)); // busy, detached or failed transition
+        let no_owner = gate.stamp();
+        assert!(gate.accept(no_owner, true));
+        assert!(!gate.ready(None));
+        assert!(gate.sync_owner(Some(2)));
+        assert!(!gate.accept(no_owner, true));
+    }
+}
+
 struct App {
     #[cfg(windows)]
     update_paint: Option<update_paint::PaintReceipt>,
@@ -510,8 +571,8 @@ struct App {
     detail_rx: Receiver<Result<serde_json::Value, String>>,
     picker_tx: Sender<keys_page::PickerMsg>,
     picker_rx: Receiver<keys_page::PickerMsg>,
-    models_tx: Sender<Result<Vec<ModelView>, String>>,
-    models_rx: Receiver<Result<Vec<ModelView>, String>>,
+    models_tx: Sender<Result<(Vec<ModelView>, bool, AutoCatalogStamp), String>>,
+    models_rx: Receiver<Result<(Vec<ModelView>, bool, AutoCatalogStamp), String>>,
     model_op_tx: Sender<Result<(String, gateway::GatePersistence), String>>,
     model_op_rx: Receiver<Result<(String, gateway::GatePersistence), String>>,
     model_op_busy: bool,
@@ -569,6 +630,7 @@ struct App {
     models_err: Option<String>,
     /// 上次发起模型清单拉取的时刻（用于定时静默刷新）
     models_refreshed_at: Option<Instant>,
+    auto_catalog_gate: AutoCatalogGate,
     /// 配置读写目录（`config.yaml` / `keys.yaml` 所在目录）。裸目录启动参数可改它。
     /// 所有写操作都必须走这里，**不能**用 `ConfigIo::default()` —— 那会绕过
     /// 「拿副本试点击」的安全阀，把测试点击写进线上配置。
@@ -583,7 +645,7 @@ struct App {
     exclude: Vec<String>,
     exclude_loaded: bool,
     exclude_mtime: Option<std::time::SystemTime>,
-    /// 读 `config.yaml` 失败的原因（只用于提示，不阻塞开关）
+    /// 文件不可验证时 Auto 状态未知，禁止本地写入。
     exclude_err: Option<String>,
     /// 启用集（/v1/models 的 data[].id）——模型页开关的唯一事实来源
     en: Fetcher<Vec<String>>,
@@ -767,6 +829,7 @@ impl App {
             models_loading: false,
             models_err: None,
             models_refreshed_at: None,
+            auto_catalog_gate: AutoCatalogGate::default(),
             io: io.clone(),
             exclude: Vec::new(),
             exclude_loaded: false,
@@ -876,15 +939,34 @@ impl App {
         }
     }
 
+    fn reset_auto_catalog(&mut self) {
+        self.auto_catalog_gate.invalidate();
+        (self.models_tx, self.models_rx) = std::sync::mpsc::channel();
+        self.models_loading = false;
+        self.models_refreshed_at = None;
+        self.fetch_attempts.remove("models");
+        self.mui.clear_auto_confirmation();
+    }
+
+    fn sync_auto_catalog_owner(&mut self) {
+        if self.auto_catalog_gate.sync_owner(self.svc.auto_file_owner_generation()) {
+            self.reset_auto_catalog();
+        }
+    }
+
     fn spawn_models(&mut self) {
+        self.sync_auto_catalog_owner();
         if self.models_loading { return; }
         self.fetch_attempts.insert("models", Instant::now());
         self.models_loading = true;
         self.models_err = None;
         self.models_refreshed_at = Some(Instant::now());
+        self.auto_catalog_gate.invalidate();
+        self.mui.clear_auto_confirmation();
+        let stamp = self.auto_catalog_gate.stamp();
         let tx = self.models_tx.clone();
         let base = self.base_url.clone();
-        self.spawn_read(tx, move || gateway::fetch_models(&base));
+        self.spawn_read(tx, move || gateway::fetch_models_with_auto_proof(&base).map(|(rows, complete)| (rows, complete, stamp)));
     }
 
     /// 自动路由排除名单的文件真值（按 mtime 缓存，一次点击只读一次）。
@@ -892,23 +974,27 @@ impl App {
     /// 【不要改回 `self.config.exclude_models`】写下去的是 `config.yaml`，
     /// 而 `/admin/config` 给的是网关内存态，最多滞后 10s（watcher 重载周期）。
     /// 用内存态绑开关 → 点完弹回旧值 → 用户报「开关点不动」。
-    fn exclude_file(&mut self) -> Vec<String> {
+    fn exclude_file(&mut self) -> Option<Vec<String>> {
+        let port = config_io::auto_file_target_port(&self.base_url);
+        if port.is_none() || !self.svc.owned_core_target().is_some_and(|target| Some(target.port) == port)
+            || self.svc.dir.as_path() != self.io.dir()
+        {
+            self.exclude_loaded = false;
+            self.exclude_err = Some("Auto editing requires the selected Console-owned local Core".into());
+            return None;
+        }
         let mtime = std::fs::metadata(self.io.config_path())
-            .ok()
-            .and_then(|m| m.modified().ok());
+            .ok().and_then(|m| m.modified().ok());
         if !self.exclude_loaded || mtime != self.exclude_mtime {
-            match self.io.read_exclude_models() {
-                Ok(v) => self.exclude = v,
-                Err(e) => {
-                    // 读失败不清空已有名单：宁可显示上一次的文件真值，
-                    // 也不要让开关一夜之间全变成「开」。
-                    self.exclude_err = Some(e);
-                }
+            match self.io.read_exclude_models_for_target(&self.base_url) {
+                Ok(v) if mtime.is_some() => { self.exclude = v; self.exclude_err = None; }
+                Ok(_) => { self.exclude_err = Some("Unable to inspect local config.yaml".into()); }
+                Err(e) => { self.exclude_err = Some(e); }
             }
             self.exclude_mtime = mtime;
             self.exclude_loaded = true;
         }
-        self.exclude.clone()
+        self.exclude_err.is_none().then(|| self.exclude.clone())
     }
 
     fn spawn_analytics(&mut self) {
@@ -1052,7 +1138,7 @@ impl App {
         self.fetch_attempts.clear();
         self.usage_receipt_gate.on_reconnect(self.usage_loading);
         self.usage_history.retry_now();
-        self.models_refreshed_at = None;
+        self.reset_auto_catalog();
         self.fb.last_attempt = None;
         self.logs.last_attempt = None;
         self.trace_receipt_gate.on_reconnect(&mut self.trace);
@@ -1134,6 +1220,7 @@ impl App {
         self.models_loading = false;
         self.models_err = None;
         self.models_refreshed_at = None;
+        self.auto_catalog_gate.invalidate();
         self.analytics = None;
         self.analytics_loading = false;
         self.config = None;
@@ -1463,10 +1550,15 @@ impl eframe::App for App {
             self.spawn_models();
             self.en.force(&self.base_url, gateway::fetch_enabled_models);
         }
+        self.sync_auto_catalog_owner();
         while let Ok(r) = self.models_rx.try_recv() {
             self.models_loading = false;
             match r {
-                Ok(v) => { self.models = Some(std::sync::Arc::new(v)); self.models_err = None; }
+                Ok((v, complete, stamp)) => {
+                    if self.auto_catalog_gate.accept(stamp, complete) {
+                        self.models = Some(std::sync::Arc::new(v)); self.models_err = None;
+                    }
+                }
                 Err(e) => self.models_err = Some(e),
             }
         }
@@ -1839,7 +1931,9 @@ impl eframe::App for App {
                     ui,
                     &models,
                     self.en.value.as_deref(),
-                    &exclude,
+                    exclude.as_deref(),
+                    self.exclude_err.as_deref(),
+                    self.conn_ok && self.auto_catalog_gate.ready(self.svc.auto_file_owner_generation()) && self.models_refreshed_at.is_some_and(|t| t.elapsed() < Duration::from_secs(30)),
                     self.strategy.as_ref(),
                     self.models_loading,
                     self.model_op_busy || self.kui.picker_applying,
@@ -1850,6 +1944,8 @@ impl eframe::App for App {
                 match act {
                     models_page::ModelsAction::None => {}
                     models_page::ModelsAction::Refresh => {
+                        self.exclude_loaded = false;
+                        self.reset_auto_catalog();
                         self.spawn_models();
                         let base = self.base_url.clone();
                         self.en.force(&base, gateway::fetch_enabled_models);
@@ -1869,15 +1965,26 @@ impl eframe::App for App {
                             });
                         }
                     }
-                    models_page::ModelsAction::ToggleAuto(p, m) => {
-                        // 本地文件写，毫秒级，不占网络线程。写的是 config.yaml 的
-                        // adaptive_routing.exclude_models —— 网关热加载后立即生效，
-                        // 只影响 /auto 的候选池，/v1 显式调用不受影响。
-                        // 必须用 self.io（启动目录），**不能**用 ConfigIo::default()：
-                        // 后者固定指向线上网关目录，裸目录启动（拿副本试点击）时
-                        // 会把点击写进线上配置，等于把安全阀关掉。
+                    models_page::ModelsAction::ToggleAuto(p, m, expected_excluded) => {
+                        // The row must still refer to the selected gateway.
+                        // Re-read and verify the same local file endpoint and
+                        // exclusion scope immediately before the existing write.
+                        if !self.conn_ok || self.model_op_busy || self.kui.picker_applying || self.models_loading
+                            || self.models_err.is_some() || !self.auto_catalog_gate.ready(self.svc.auto_file_owner_generation())
+                            || !self.models_refreshed_at.is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+                            || !self.models.as_ref().is_some_and(|rows| models_page::auto_entry_unambiguous(rows, &p, &m)
+                                && rows.iter().any(|row| row.provider == p && row.model == m && row.enabled))
+                        {
+                            let _ = self.act_tx.send(Err(i18n::t("模型状态未确认，请刷新后重试").into()));
+                            return;
+                        }
                         let io = self.io.clone();
-                        match io.toggle_auto_exclude(&p, &m) {
+                        let proof = config_io::auto_file_target_port(&self.base_url)
+                            .ok_or_else(|| "Auto editing requires the direct local endpoint".to_owned())
+                            .and_then(|port| self.auto_catalog_gate.stamp().generation
+                                .ok_or_else(|| "Owned Core generation unavailable".to_owned())
+                                .and_then(|generation| self.svc.verify_auto_file_owner(io.dir(), port, generation)));
+                        match proof.and_then(|()| io.toggle_auto_exclude(&self.base_url, &p, &m, expected_excluded)) {
                             Ok(true) => {
                                 let _ = self
                                     .act_tx

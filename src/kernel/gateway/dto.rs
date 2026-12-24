@@ -260,6 +260,9 @@ pub struct HourView {
     pub hour: String,
     pub requests: u64,
     pub errors: u64,
+    // Older gateways may omit the hourly token fields.
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]

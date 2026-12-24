@@ -3,11 +3,14 @@ use crate::config_io::{ConfigIo, Target};
 use crate::dialogs::{DeleteKey, EditKey, ExportState, KeyDetail};
 use crate::gateway::{Cmd, GatePersistence, KeyView, ProviderView, Snapshot};
 use crate::theme::{self, graphite::{AMBER, GREEN, PRIMARY, RED, TEXT_MUTED}};
-use crate::widgets::{confirmed_switch_sized, fmt_num, switch};
+use crate::widgets::{confirmed_switch_sized, fmt_num, switch_sized};
 use egui::containers::scroll_area::ScrollBarVisibility;
 use egui::{Button, Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::RandomState};
+use std::hash::BuildHasher;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::Instant;
 
@@ -33,6 +36,12 @@ pub struct KeysUi {
     pub(crate) key_runtime_accessible: bool,
     /// 直读直写句柄
     pub io: ConfigIo,
+    // An explicit, file-only scope; never inferred from a gateway row.
+    local_dir: Option<PathBuf>,
+    revision_seeds: [RandomState; 2],
+    local_revision: Option<LocalRevision>,
+    draft_revision: Option<LocalRevision>,
+    local_notice: Option<Result<String,String>>,
     /// 上次读盘时刻（节流用）
     pub loaded_at: Option<Instant>,
     /// 最近一次读写失败；不吞掉，显示在页顶
@@ -124,6 +133,11 @@ impl Default for KeysUi {
             // 不能写死 DEFAULT_GATEWAY_DIR —— 那指向仓库目录，而网关读的是部署目录，
             // 于是密钥页的开关会写进没人读的那份 config.yaml，点完毫无反应。
             io: ConfigIo::default(),
+            local_dir: None,
+            revision_seeds: [RandomState::new(), RandomState::new()],
+            local_revision: None,
+            draft_revision: None,
+            local_notice: None,
             loaded_at: None,
             io_error: None,
             delete_confirm: None,
@@ -152,48 +166,138 @@ impl KeysUi {
         self.list_mode = false;
     }
 
-    /// 从文件重读启停状态。失败保留旧值并记错误，不静默清空。
-    pub fn reload(&mut self) {
-        self.io_error = None;
-        match self.io.read_enabled() {
-            Ok(v) => self.prov_enabled = v,
-            Err(e) => self.io_error = Some(e),
-        }
-        match self.io.read_disabled_keys() {
-            Ok(v) => self.key_disabled = v,
-            Err(e) => self.io_error = Some(e),
-        }
-        match self.io.read_keys() {
-            Ok(keys) => {
-                self.configured_keys = keys.into_iter().map(|(provider, values)| {
-                    let rows = values.iter().map(|value| KeyView {
-                        key_id: crate::config_io::key_fingerprint(value),
-                        masked: if value.chars().count() > 8 { format!("••••{}", value.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<String>()) } else { "••••".into() },
-                        status: "pending_config".into(),
-                        ..Default::default()
-                    }).collect();
-                    (provider, rows)
-                }).collect();
-            }
-            Err(e) => self.io_error = Some(e),
-        }
-        self.loaded_at = Some(Instant::now());
+    pub fn local_editor_active(&self) -> bool { self.local_dir.is_some() }
+    pub(crate) fn local_dir_display(&self) -> Option<String> { self.local_dir.as_ref().map(|p| p.display().to_string()) }
+
+    pub(crate) fn note_local(&mut self, result: Result<String,String>) { self.local_notice=Some(result); }
+    pub(crate) fn take_local_notice(&mut self) -> Option<Result<String,String>> { self.local_notice.take() }
+    pub(crate) fn has_local_draft(&self) -> bool { self.draft_revision.is_some() }
+    pub(crate) fn clear_file_drafts(&mut self) {
+        self.adding = None; self.add_provider = None; self.editing = None; self.delete_confirm = None;
+        self.draft_revision = None;
+    }
+    fn clear_scoped_dialogs(&mut self) {
+        self.clear_file_drafts();
+        self.detail = None; self.exporting = None; self.picker = None;
+        self.navigate_to_provider = None;
+    }
+    pub fn leave_local_editor(&mut self) {
+        if self.local_dir.take().is_none() { return; }
+        self.clear_scoped_dialogs();
+        self.prov_enabled.clear(); self.key_disabled.clear(); self.configured_keys.clear();
+        self.local_revision=None; self.loaded_at = None; self.io_error = None;
     }
 
-    /// 节流重读。写完之后调用 `reload()` 立即生效，不等节流。
-    pub fn maybe_reload(&mut self) {
-        let due = match self.loaded_at {
-            Some(t) => t.elapsed() >= RELOAD_INTERVAL,
-            None => true,
+    fn enter_local_editor(&mut self) -> Result<(), String> {
+        let dir = self.io.dir().canonicalize().map_err(|_| local_scope_error())?;
+        let local = ConfigIo::new(dir.clone());
+        let snapshot=read_local_snapshot(&local,&self.revision_seeds)?;
+        self.clear_scoped_dialogs();
+        self.local_dir = Some(dir);
+        self.key_runtime_accessible = false;
+        self.apply_local_snapshot(snapshot);
+        Ok(())
+    }
+
+    fn local_io(&self) -> Result<ConfigIo, String> {
+        let dir = self.local_dir.as_ref().ok_or_else(local_scope_error)?;
+        if self.io.dir().canonicalize().ok().as_ref() != Some(dir) { return Err(local_scope_error()); }
+        Ok(ConfigIo::new(dir.clone()))
+    }
+
+    fn apply_local_snapshot(&mut self, snapshot: LocalSnapshot) {
+        if self.draft_revision.is_some_and(|revision| revision!=snapshot.revision) {
+            self.clear_file_drafts();
+            self.note_local(Err(local_revision_error()));
+        }
+        self.local_revision=Some(snapshot.revision);
+        self.prov_enabled=snapshot.rows.enabled;
+        self.key_disabled=snapshot.rows.disabled;
+        self.configured_keys=snapshot.rows.keys;
+        self.io_error=(!snapshot.layout_supported).then(local_layout_error);
+        self.loaded_at=Some(Instant::now());
+    }
+
+    fn verified_local_revision(&self, expected: LocalRevision, writing: bool) -> Result<ConfigIo,String> {
+        if self.local_revision!=Some(expected) { return Err(local_revision_error()); }
+        let io=self.local_io()?;
+        let snapshot=read_local_snapshot(&io,&self.revision_seeds)?;
+        if snapshot.revision!=expected { return Err(local_revision_error()); }
+        if writing && !snapshot.layout_supported { return Err(local_layout_error()); }
+        Ok(io)
+    }
+
+    fn begin_local_draft(&mut self, expected: Option<LocalRevision>) -> bool {
+        let result=expected.ok_or_else(local_scope_error).and_then(|revision|
+            self.verified_local_revision(revision,false).map(|_|revision));
+        self.clear_file_drafts();
+        match result {
+            Ok(revision)=>{ self.draft_revision=Some(revision); true }
+            Err(e)=>{ self.reload(); self.note_local(Err(e)); false }
+        }
+    }
+
+    // Revalidate full-file revision and exact explicit canonical scope at
+    // the mutation boundary. Existing writer semantics remain; this is not
+    // a lock against same-user filesystem races.
+    fn prepare_local_write(&mut self, expected: Option<LocalRevision>) -> Result<ConfigIo, String> {
+        let result=expected.ok_or_else(local_scope_error).and_then(|revision| self.verified_local_revision(revision,true));
+        let io=match result {
+            Ok(io)=>io,
+            Err(e)=>{ self.clear_file_drafts(); self.reload(); return Err(e); }
         };
-        if due {
-            self.reload();
+        for filename in ["config.yaml", "keys.yaml"] {
+            let file = io.dir().join(filename);
+            // Existing writer uses predictable temp/backup names. Refuse an
+            // existing temp or observed non-regular backup before mutating.
+            match std::fs::symlink_metadata(file.with_extension("yaml.tmp")) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                _ => return Err(local_scope_error()),
+            }
+            let prefix = format!("{filename}.bak-");
+            for entry in std::fs::read_dir(io.dir()).map_err(|_| local_scope_error())? {
+                let entry = entry.map_err(|_| local_scope_error())?;
+                if entry.file_name().to_string_lossy().starts_with(&prefix) && !regular_local_file(&entry.path()) {
+                    return Err(local_scope_error());
+                }
+            }
+        }
+        Ok(io)
+    }
+
+    fn set_local_provider_enabled(&mut self, expected: Option<LocalRevision>, name: &str, on: bool) -> Result<(),String> {
+        self.prepare_local_write(expected).and_then(|io| {
+            io.mutate(Target::Config,name,|e| e.set_scalar("enabled",if on {"true"}else{"false"}))
+                .map_err(|_|local_scope_error())
+        })
+    }
+
+    pub(crate) fn prepare_local_draft_write(&mut self) -> Result<ConfigIo,String> {
+        self.prepare_local_write(self.draft_revision)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_test_local_draft(&mut self) -> bool {
+        self.enter_local_editor().is_ok() && self.begin_local_draft(self.local_revision)
+    }
+
+    pub fn reload(&mut self) {
+        let io=match self.local_io() {
+            Ok(io)=>io,
+            Err(_)=>{ self.leave_local_editor(); self.io_error=Some(local_scope_error()); return; }
+        };
+        match read_local_snapshot(&io,&self.revision_seeds) {
+            Ok(snapshot)=>self.apply_local_snapshot(snapshot),
+            Err(_)=>{
+                self.clear_file_drafts(); self.local_revision=None;
+                self.prov_enabled.clear(); self.key_disabled.clear(); self.configured_keys.clear();
+                self.io_error=Some(local_scope_error()); self.loaded_at=Some(Instant::now());
+            }
         }
     }
 
-    /// 渠道是否启用。文件里没有的渠道按启用处理（网关默认值）。
-    pub fn provider_on(&self, provider: &str) -> bool {
-        self.prov_enabled.get(provider).copied().unwrap_or(true)
+    fn maybe_reload(&mut self) {
+        if self.loaded_at.is_none_or(|t| t.elapsed() >= RELOAD_INTERVAL) { self.reload(); }
     }
 
     fn key_display(&self, provider: &str, key: &KeyView) -> (Option<bool>, Option<bool>, Option<u64>) {
@@ -209,9 +313,8 @@ impl KeysUi {
     /// Confirmed Key admission control, used in both grouped and flat views.
     fn key_switch_widget(&self, ui: &mut egui::Ui, p: &ProviderView, k: &KeyView) -> (egui::Response, bool) {
         let (runtime_disabled, config_disabled, _) = self.key_display(&p.name, k);
-        let prov_on = p.computed_status != "disabled" && p.status != "disabled"
-            && (runtime_disabled.is_some() || self.provider_on(&p.name));
-        let displayed_off = runtime_disabled.unwrap_or_else(|| self.key_off(&p.name, &k.key_id));
+        let prov_on = p.computed_status != "disabled" && p.status != "disabled";
+        let displayed_off = runtime_disabled.unwrap_or(true);
         let displayed_on = prov_on && !displayed_off;
         let invalid_to_enable = !displayed_on && credential_invalid(k);
         let toggle_allowed = prov_on && self.key_runtime_accessible && self.key_switch.is_none()
@@ -221,7 +324,7 @@ impl KeysUi {
             else if invalid_to_enable { ctl_text("凭据失效，请更换凭据", "Invalid credential. Replace it to restore access.") }
             else if config_disabled == Some(true) { i18n::t("配置文件停用，需显式修改配置才能恢复") }
             else if !self.key_runtime_accessible { i18n::t("网关未连接或未通过管理认证，不能切换密钥") }
-            else if config_disabled.is_none() || runtime_disabled.is_none() { i18n::t("仅本地配置，运行态未确认") }
+            else if config_disabled.is_none() || runtime_disabled.is_none() { ctl_text("网关未提供完整运行态字段", "Gateway runtime fields incomplete") }
             else if self.key_switch.is_some() { i18n::t("密钥启停状态正在确认…") }
             else if displayed_on { ctl_text("只停用此 Key 的新请求；已接收的流继续运行", "Stop new requests to this key; admitted streams continue.") }
             else { ctl_text("允许此 Key 接收新请求；不清除冷却或限流", "Allow new requests to this key; cooldowns and limits still apply.") };
@@ -240,7 +343,7 @@ impl KeysUi {
 
     fn send_key_switch(&mut self, ctx: &egui::Context, base: &str, provider: &str, masked: &str,
         fingerprint: &str, desired: bool) -> Result<(), String> {
-        if self.key_switch.is_some() || !self.key_runtime_accessible || fingerprint.is_empty() { return Ok(()); }
+        if self.local_editor_active() || self.key_switch.is_some() || !self.key_runtime_accessible || fingerprint.is_empty() { return Ok(()); }
         let (tx, rx) = std::sync::mpsc::channel();
         let (base, p, k) = (base.to_string(), provider.to_string(), fingerprint.to_string());
         let repaint = ctx.clone();
@@ -294,12 +397,7 @@ impl KeysUi {
         Some(msg)
     }
 
-    /// 这把 key 是否在本地文件被停用（旧网关的只读参考）。
-    pub fn key_off(&self, provider: &str, key_id: &str) -> bool {
-        self.key_disabled
-            .get(provider)
-            .is_some_and(|v: &Vec<String>| v.iter().any(|id| id == key_id))
-    }
+
 }
 
 #[derive(Default, Clone)]
@@ -400,46 +498,363 @@ pub fn offline_banner(ui: &mut egui::Ui, label: &str, err: &str, last_age_secs: 
     ui.data_mut(|d| d.insert_temp(id, expanded));
 }
 
-fn merge_configured_keys(all: &mut Vec<ProviderView>, configured: &HashMap<String, Vec<KeyView>>) {
-    for (name, keys) in configured {
-        if !all.iter().any(|p| &p.name == name) {
-            all.push(ProviderView {
-                name: name.clone(),
-                status: "unknown".into(),
-                computed_status: "unknown".into(),
-                ..Default::default()
-            });
+fn local_scope_error() -> String {
+    ctl_text("本地配置目录或文件未确认，请检查两份 YAML 文件。",
+             "Local configuration directory or files could not be verified; check both YAML files.").into()
+}
+
+fn regular_local_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return false; };
+    if !meta.file_type().is_file() || meta.file_type().is_symlink() { return false; }
+    #[cfg(windows)] {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 { return false; }
+    }
+    true
+}
+
+#[derive(Default)]
+struct LocalRows {
+    enabled: HashMap<String, bool>,
+    disabled: HashMap<String, Vec<String>>,
+    keys: HashMap<String, Vec<KeyView>>,
+}
+
+// A private, per-editor, process-randomized change detector over all bytes
+// of both files. No plaintext or digest is retained in UI rows or emitted
+// in logs. Two independent keyed hashes plus lengths detect ordinary edits;
+// not a cryptographic authenticity guarantee against a same-user adversary.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LocalRevision { config: (usize,u64,u64), keys: (usize,u64,u64) }
+struct LocalSnapshot { rows: LocalRows, revision: LocalRevision, layout_supported: bool }
+
+fn local_revision_error() -> String {
+    ctl_text("本地配置已变化，旧草稿作废；请重新选择后输入。","Local files changed; old draft discarded. Reselect before entering values.").into()
+}
+
+fn local_layout_error() -> String {
+    ctl_text("本地 YAML 布局不支持安全定点编辑；当前仅可查看，请使用标准缩进块和列表。",
+             "Local YAML layout cannot be safely edited; read-only. Use standard indented provider blocks and lists.").into()
+}
+
+// The targeted writer does not support every valid YAML layout. Verify its
+// actual provider/field spans against the parsed document before enabling a
+// local write; do not reinterpret inline lists, aliases, or sibling headers.
+// The original text and parsed tree are from the same revision.
+fn local_edit_layout_supported(bytes: &[u8], doc: &serde_yaml::Value, config: bool) -> bool {
+    use crate::config_io::{split_lines, provider_block, find_field, list_range, parse_item};
+    let Ok(text)=std::str::from_utf8(bytes) else { return false; };
+    let lines=split_lines(text);
+    let Some(provs)=doc.get("providers") else {
+        return !lines.iter().any(|l| l.trim_end()=="providers:");
+    };
+    let Some(provs)=provs.as_mapping() else { return false; };
+    if lines.iter().filter(|l| l.trim_end()=="providers:").count()!=1 { return false; }
+    // Every provider, not just the selected one, must have an unambiguous
+    // block. An adjacent annotated/inline header cannot be swallowed by it.
+    for (name,row) in provs {
+        let Some(name)=name.as_str() else { return false; };
+        let Some((start,end))=provider_block(&lines,name) else { return false; };
+        // Require plain provider headers for this conservative writer.
+        if lines[start].trim_end()!=format!("  {name}:") { return false; }
+        let isolated=format!("providers:\n{}\n",lines[start..end].join("\n"));
+        let Ok(parsed)=serde_yaml::from_str::<serde_yaml::Value>(&isolated) else { return false; };
+        let Some(one)=parsed.get("providers").and_then(|v|v.as_mapping()) else { return false; };
+        if one.len()!=1 || parsed.get("providers").and_then(|v|v.get(name))!=Some(row) { return false; }
+        if config {
+            match (row.get("enabled"),find_field(&lines,start,end,4,"enabled")) {
+                (None,None)=>(),
+                (Some(value),Some(at))=>{
+                    let Some(on)=value.as_bool() else { return false; };
+                    // A plain boolean only; changing an anchor/alias/tag is
+                    // not a line edit of a single independent field.
+                    let Some(t)=lines[at].trim().strip_prefix("enabled:") else { return false; };
+                    let literal=t.split('#').next().unwrap_or("").trim();
+                    if literal!=(if on {"true"}else{"false"}) { return false; }
+                }
+                _=>return false,
+            }
         }
-        if let Some(p) = all.iter_mut().find(|p| &p.name == name) {
-            for key in keys {
-                if !p.keys.iter().any(|k| k.key_id == key.key_id) {
-                    p.keys.push(key.clone());
+        let field=if config {"disabled_keys"}else{"api_keys"};
+        match (row.get(field),find_field(&lines,start,end,4,field)) {
+            (None,None)=>(),
+            (Some(value),Some(at))=>{
+                let Some(seq)=value.as_sequence() else { return false; };
+                // Only the canonical empty flow list is supported; the
+                // local writer converts it to a block on insertion.
+                if seq.is_empty() && lines[at].trim()==format!("{field}: []") { continue; }
+                if lines[at].trim()!=format!("{field}:") { return false; }
+                let Some((first,last))=list_range(&lines,at,end,6) else { return false; };
+                if seq.len()!=last-first+1 { return false; }
+                for (line,item) in lines[first..=last].iter().zip(seq) {
+                    let parsed=parse_item(line);
+                    if parsed.as_deref()!=item.as_str() || parsed.is_none() { return false; }
                 }
             }
-            p.total_keys = p.total_keys.max(p.keys.len() as u64);
+            _=>return false,
         }
     }
+    true
+}
+
+fn read_local_snapshot(io: &ConfigIo, seeds: &[RandomState;2]) -> Result<LocalSnapshot,String> {
+    const MAX_LOCAL_FILE_BYTES: u64=16*1024*1024;
+    fn read(path: &Path) -> Result<Vec<u8>,String> {
+        if !regular_local_file(path) { return Err(local_scope_error()); }
+        let mut bytes=Vec::new();
+        std::fs::File::open(path).map_err(|_|local_scope_error())?
+            .take(MAX_LOCAL_FILE_BYTES+1).read_to_end(&mut bytes).map_err(|_|local_scope_error())?;
+        if bytes.len() as u64>MAX_LOCAL_FILE_BYTES { return Err(local_scope_error()); }
+        Ok(bytes)
+    }
+    // Parse and derive the revision from the same exact in-memory byte
+    // buffers. Neither buffer survives this function.
+    let config=read(&io.config_path())?;
+    let keys=read(&io.keys_path())?;
+    let digest=|bytes: &[u8]| (bytes.len(),seeds[0].hash_one(bytes),seeds[1].hash_one(bytes));
+    let revision=LocalRevision {config:digest(&config),keys:digest(&keys)};
+    let parsed_config=serde_yaml::from_slice(&config).map_err(|_|local_scope_error())?;
+    let parsed_keys=serde_yaml::from_slice(&keys).map_err(|_|local_scope_error())?;
+    let rows=parse_local_rows(&parsed_config,&parsed_keys)?;
+    let layout_supported=local_edit_layout_supported(&config,&parsed_config,true)
+        && local_edit_layout_supported(&keys,&parsed_keys,false);
+    Ok(LocalSnapshot {rows,revision,layout_supported})
+}
+
+fn parse_local_rows(config: &serde_yaml::Value, keys: &serde_yaml::Value) -> Result<LocalRows, String> {
+    fn providers(v: &serde_yaml::Value) -> Result<Option<&serde_yaml::Mapping>, String> {
+        if !v.is_mapping() { return Err(local_scope_error()); }
+        v.get("providers").map(|p| p.as_mapping().ok_or_else(local_scope_error)).transpose()
+    }
+    fn strings(v: &serde_yaml::Value, field: &str) -> Result<Vec<String>, String> {
+        let Some(v) = v.get(field) else { return Ok(Vec::new()); };
+        v.as_sequence().ok_or_else(local_scope_error)?.iter()
+            .map(|x| x.as_str().map(str::to_owned).ok_or_else(local_scope_error)).collect()
+    }
+    let mut out = LocalRows::default();
+    if let Some(provs) = providers(config)? {
+        for (name, row) in provs {
+            let name = name.as_str().filter(|s| !s.is_empty()).ok_or_else(local_scope_error)?;
+            if !row.is_mapping() { return Err(local_scope_error()); }
+            let enabled = row.get("enabled").map(|v| v.as_bool().ok_or_else(local_scope_error)).transpose()?.unwrap_or(true);
+            out.enabled.insert(name.to_owned(), enabled);
+            out.disabled.insert(name.to_owned(), strings(row, "disabled_keys")?);
+        }
+    }
+    if let Some(provs) = providers(keys)? {
+        for (name, row) in provs {
+            let name = name.as_str().filter(|s| !s.is_empty()).ok_or_else(local_scope_error)?;
+            if !row.is_mapping() { return Err(local_scope_error()); }
+            let mut seen = std::collections::HashSet::new();
+            let mut values = Vec::new();
+            for value in strings(row, "api_keys")? {
+                let key_id = crate::config_io::key_fingerprint(&value);
+                if value.is_empty() || !seen.insert(key_id.clone()) { return Err(local_scope_error()); }
+                values.push(KeyView {
+                    key_id,
+                    masked: if value.chars().count() > 8 { format!("••••{}", value.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<String>()) } else { "••••".into() },
+                    status: "pending_config".into(), ..Default::default()
+                });
+            }
+            out.keys.insert(name.to_owned(), values);
+        }
+    }
+    Ok(out)
+}
+
+fn local_editor(ui: &mut egui::Ui, kui: &mut KeysUi) {
+    kui.maybe_reload();
+    if !kui.local_editor_active() {
+        kui.note_local(Err(local_scope_error()));
+        return;
+    }
+    let rendered_revision=kui.local_revision;
+    graphite_page(ui, |ui| {
+        control_heading(ui, ctl_text("本地配置文件", "Local configuration files"),
+            ctl_text("仅编辑此目录，不代表所选网关已生效", "Edits this directory only; no selected gateway application implied"), |ui| {
+            if outline_button(ui, ctl_text("返回网关运行态", "Back to gateway runtime")).clicked() { kui.leave_local_editor(); }
+        });
+        let Some(dir) = kui.local_dir.clone() else { return; };
+        ui.monospace(dir.display().to_string());
+        ui.label(ctl_text("仅显示本地掩码和配置状态；不执行网关测试、刷新模型或启停运行态。",
+                         "Local masked values and file state only; no runtime tests, model refresh or admission changes."));
+        if let Some(error) = &kui.io_error { ui.colored_label(theme::RED,error); }
+        let ready = kui.io_error.is_none() && rendered_revision.is_some();
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(ctl_text("重读文件", "Reload files")).clicked() { kui.reload(); }
+            if ui.add_enabled(ready && !kui.prov_enabled.is_empty(), Button::new(i18n::t("＋ 添加密钥"))).clicked()
+                && kui.begin_local_draft(rendered_revision) {
+                let provider = kui.prov_enabled.keys().min().cloned().unwrap_or_default();
+                kui.adding = Some(AddKey { provider, key: String::new(),tier_paid:false });
+            }
+            if ui.add_enabled(ready,Button::new(i18n::t("＋ 添加渠道"))).clicked() && kui.begin_local_draft(rendered_revision) { kui.add_provider=Some(AddProvider::new()); }
+        });
+        let mut names: Vec<_> = kui.prov_enabled.keys().chain(kui.configured_keys.keys()).cloned().collect();
+        names.sort(); names.dedup();
+        egui::ScrollArea::vertical().show(ui,|ui| {
+            for name in names {
+                let enabled = kui.prov_enabled.get(&name).copied();
+                let rows = kui.configured_keys.get(&name).cloned().unwrap_or_default();
+                control_card(ui,|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(&name);
+                        if let Some(mut on) = enabled {
+                            if switch_sized(ui,&mut on,34.0,20.0,ready).changed() {
+                                let result = kui.set_local_provider_enabled(rendered_revision,&name,on);
+                                kui.reload();
+                                kui.note_local(result.map(|_|ctl_text("本地启停配置已写入，生效未确认","Local enabled setting written; application unconfirmed").into()));
+                            }
+                            ui.label(if on {ctl_text("配置启用","Enabled in file")} else {ctl_text("配置停用","Disabled in file")});
+                        } else {
+                            ui.label(ctl_text("仅 keys.yaml 有记录；配置渠道未确认","Only keys.yaml entry; config provider unconfirmed"));
+                        }
+                        if ui.add_enabled(ready && enabled.is_some(),Button::new(i18n::t("＋ 添加密钥"))).clicked() && kui.begin_local_draft(rendered_revision) {
+                            kui.adding=Some(AddKey {provider:name.clone(),key:String::new(),tier_paid:false});
+                        }
+                    });
+                    for k in rows {
+                        ui.horizontal_wrapped(|ui| {
+                            let masked=key_mask_for_display(&k.masked);
+                            ui.monospace(&masked);
+                            let configured_off=kui.key_disabled.get(&name).is_some_and(|ids| ids.contains(&k.key_id));
+                            ui.label(if configured_off {ctl_text("配置停用","Disabled in file")} else {ctl_text("运行态未知","Runtime unknown")});
+                            if ui.add_enabled(ready && enabled.is_some(),Button::new(ctl_text("更换凭据","Replace credential"))).clicked() && kui.begin_local_draft(rendered_revision) {
+                                // Unknown runtime admission is not permission to activate a replacement.
+                                kui.editing=Some(EditKey {provider:name.clone(),key_id:k.key_id.clone(),masked:masked.clone(),
+                                    draft:String::new(),keep_disabled:true});
+                            }
+                            if ui.add_enabled(ready && enabled.is_some(),Button::new(i18n::t("删除"))).clicked() && kui.begin_local_draft(rendered_revision) {
+                                kui.delete_confirm=Some(DeleteKey {provider:name.clone(), key_id:k.key_id.clone(),masked});
+                            }
+                        });
+                    }
+                });
+            }
+        });
+    });
 }
 
 #[cfg(test)]
 mod configured_key_tests {
     use super::*;
     #[test]
-    fn merges_pending_keys_without_losing_live_stats() {
-        let mut all = vec![ProviderView {
-            name: "p".into(),
-            keys: vec![KeyView { key_id: "a".into(), success_count: 9, ..Default::default() }],
-            ..Default::default()
-        }];
-        let configured = HashMap::from([("p".into(), vec![
-            KeyView { key_id: "a".into(), ..Default::default() },
-            KeyView { key_id: "b".into(), status: "pending_config".into(), ..Default::default() },
-        ])]);
-        merge_configured_keys(&mut all, &configured);
-        merge_configured_keys(&mut all, &configured);
-        assert_eq!(all[0].keys.len(), 2);
-        assert_eq!(all[0].keys[0].success_count, 9);
-        assert_eq!(all[0].keys[1].status, "pending_config");
+    fn local_rows_are_file_only_masked_and_malformed_enabled_rejected() {
+        let config=serde_yaml::from_str("providers:\n  local:\n    enabled: false\n    disabled_keys: [fingerprint]\n").unwrap();
+        let keys=serde_yaml::from_str("providers:\n  local:\n    api_keys: [SYNTHETIC_1234]\n").unwrap();
+        let rows=parse_local_rows(&config,&keys).unwrap();
+        assert_eq!(rows.enabled.get("local"),Some(&false));
+        assert_eq!(rows.keys["local"][0].masked,"••••1234");
+        assert_eq!(rows.disabled["local"],["fingerprint"]);
+        assert!(!rows.enabled.contains_key("remote"));
+        let bad=serde_yaml::from_str("providers:\n  local:\n    enabled: invalid\n").unwrap();
+        assert!(parse_local_rows(&bad,&keys).is_err());
+        let bad=serde_yaml::from_str("providers:\n  local:\n    api_keys: [SYNTHETIC_1234, SYNTHETIC_1234]\n").unwrap();
+        assert!(parse_local_rows(&config,&bad).is_err());
+    }
+    struct FileFixture(PathBuf);
+    impl FileFixture {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+            let id=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+            let root=std::env::temp_dir().join(format!("harbor-key-scope-{}-{id}-{}",std::process::id(),chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)));
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("config.yaml"),"providers:\n  local-file-canary:\n    enabled: false\n").unwrap();
+            std::fs::write(root.join("keys.yaml"),"providers:\n  local-file-canary:\n    api_keys:\n      - SYNTHETIC_1234\n").unwrap();
+            Self(root)
+        }
+    }
+    impl Drop for FileFixture { fn drop(&mut self) { let _=std::fs::remove_dir_all(&self.0); } }
+
+    #[test]
+    fn explicit_file_scope_rejects_changed_dir_and_unsafe_temp_without_writing_other_fixture() {
+        let a=FileFixture::new(); let b=FileFixture::new();
+        let mut state=KeysUi {io:ConfigIo::new(a.0.clone()),..Default::default()};
+        let before_b=std::fs::read(b.0.join("config.yaml")).unwrap();
+        assert!(state.prepare_local_write(None).is_err());
+        state.enter_local_editor().unwrap();
+        let io=state.prepare_local_write(state.local_revision).unwrap();
+        io.mutate(Target::Config,"local-file-canary",|e|e.set_scalar("enabled","true")).unwrap();
+        state.reload();
+        assert_eq!(state.prov_enabled["local-file-canary"],true);
+        std::fs::write(a.0.join("keys.yaml.tmp"),b"canary").unwrap();
+        assert!(state.prepare_local_write(state.local_revision).is_err());
+        std::fs::remove_file(a.0.join("keys.yaml.tmp")).unwrap();
+        state.io=ConfigIo::new(b.0.clone());
+        assert!(state.prepare_local_write(state.local_revision).is_err());
+        assert_eq!(std::fs::read(b.0.join("config.yaml")).unwrap(),before_b);
+    }
+
+    #[test]
+    fn annotated_adjacent_provider_rejects_toggle_without_any_file_write() {
+        let fixture=FileFixture::new();
+        let config="providers:\n  local-file-canary:\n    base_url: https://a.invalid/v1\n  adjacent: # boundary\n    enabled: true\n";
+        std::fs::write(fixture.0.join("config.yaml"),config).unwrap();
+        let keys=std::fs::read(fixture.0.join("keys.yaml")).unwrap();
+        let mut state=KeysUi {io:ConfigIo::new(fixture.0.clone()),..Default::default()};
+        state.enter_local_editor().unwrap();
+        assert!(state.io_error.is_some());
+        assert!(state.set_local_provider_enabled(state.local_revision,"local-file-canary",false).is_err());
+        assert_eq!(std::fs::read(fixture.0.join("config.yaml")).unwrap(),config.as_bytes());
+        assert_eq!(std::fs::read(fixture.0.join("keys.yaml")).unwrap(),keys);
+        assert!(state.io.read_enabled().unwrap()["adjacent"]);
+        assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(),2);
+    }
+
+    #[test]
+    fn stale_rendered_provider_revision_and_periodic_reload_reject_same_name_edits() {
+        let fixture=FileFixture::new();
+        let mut state=KeysUi {io:ConfigIo::new(fixture.0.clone()),..Default::default()};
+        state.enter_local_editor().unwrap();
+        let rendered=state.local_revision;
+        std::fs::write(fixture.0.join("config.yaml"),"providers:\n  local-file-canary:\n    enabled: false\n    base_url: https://example.invalid/new\n").unwrap();
+        let changed=std::fs::read(fixture.0.join("config.yaml")).unwrap();
+        assert!(state.prepare_local_write(rendered).is_err());
+        assert_eq!(std::fs::read(fixture.0.join("config.yaml")).unwrap(),changed);
+        assert!(state.begin_local_draft(state.local_revision));
+        state.adding=Some(AddKey {provider:"local-file-canary".into(),key:"SYNTHETIC_PENDING".into(),tier_paid:false});
+        std::fs::write(fixture.0.join("keys.yaml"),"providers:\n  local-file-canary:\n    api_keys: [SYNTHETIC_4321]\n").unwrap();
+        state.reload();
+        assert!(state.adding.is_none() && !state.has_local_draft());
+        assert!(state.take_local_notice().unwrap().is_err());
+    }
+
+    #[test]
+    fn runtime_render_never_reads_or_merges_local_file_and_editor_has_no_runtime_rows() {
+        let fixture=FileFixture::new();
+        let mut state=KeysUi {io:ConfigIo::new(fixture.0.clone()),..Default::default()};
+        let snap=Snapshot {providers:vec![ProviderView {name:"remote-runtime-canary".into(),..Default::default()}],..Default::default()};
+        let (cmd,cmd_rx)=std::sync::mpsc::channel();
+        let (act,act_rx)=std::sync::mpsc::channel();
+        let (ex,_ex_rx)=std::sync::mpsc::channel();
+        let (copy,_copy_rx)=std::sync::mpsc::channel();
+        let (detail,_detail_rx)=std::sync::mpsc::channel();
+        let (picker,picker_rx)=std::sync::mpsc::channel();
+        let ctx=egui::Context::default();
+        let input=|| egui::RawInput {screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1200.0,900.0))),..Default::default()};
+        fn has(s:&egui::Shape,n:&str)->bool {match s {egui::Shape::Text(t)=>t.galley.text().contains(n),egui::Shape::Vec(xs)=>xs.iter().any(|x|has(x,n)),_=>false}}
+        let before=ctx.run_ui(input(),|ui|show(ui,&snap,"",true,&cmd,&act,&ex,&copy,&detail,&picker,&mut state));
+        assert!(before.shapes.iter().any(|s|has(&s.shape,"remote-runtime-canary")));
+        assert!(!before.shapes.iter().any(|s|has(&s.shape,"local-file-canary")));
+        assert!(state.loaded_at.is_none() && state.configured_keys.is_empty());
+        state.enter_local_editor().unwrap();
+        let after=ctx.run_ui(input(),|ui|show(ui,&snap,"",true,&cmd,&act,&ex,&copy,&detail,&picker,&mut state));
+        assert!(after.shapes.iter().any(|s|has(&s.shape,"local-file-canary")));
+        assert!(!after.shapes.iter().any(|s|has(&s.shape,"remote-runtime-canary")));
+        assert!(!state.key_runtime_accessible);
+        open_picker(&mut state,"","remote-runtime-canary",&picker);
+        assert!(state.picker.is_none());
+        assert!(cmd_rx.try_recv().is_err() && act_rx.try_recv().is_err() && picker_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn leaving_explicit_scope_discards_sensitive_drafts_and_local_rows() {
+        let mut kui=KeysUi::default();
+        kui.local_dir=Some(PathBuf::from("fixture"));
+        kui.adding=Some(AddKey {provider:"p".into(),key:"SYNTHETIC".into(),tier_paid:false});
+        kui.prov_enabled.insert("p".into(),true);
+        kui.leave_local_editor();
+        assert!(!kui.local_editor_active() && kui.adding.is_none() && kui.prov_enabled.is_empty());
+        assert!(kui.prepare_local_write(None).is_err());
     }
 }
 
@@ -457,30 +872,15 @@ pub fn show(
     picker_tx: &Sender<PickerMsg>,
     kui: &mut KeysUi,
 ) {
-    let palette = theme::graphite::palette(ui.ctx());
-    // 本地配置用于渠道开关及旧网关提示。
-    kui.key_runtime_accessible = runtime_accessible;
-    kui.maybe_reload();
-
-    // 网关对 `enabled: false` 的渠道整体跳过，`/admin/status` 里根本没有它们。
-    // 控制台既然能直读 config.yaml，就把这些渠道补出来——否则关掉就再也点不开了。
-    // 刚新建的渠道在网关热加载（10s）之前也不在 `/admin/status` 里，同样补出来。
-    let mut all: Vec<ProviderView> = snap.providers.clone();
-    for (name, enabled) in &kui.prov_enabled {
-        if all.iter().any(|p| &p.name == name) {
-            continue;
-        }
-        let st = if *enabled { "unknown" } else { "disabled" };
-        all.push(ProviderView {
-            name: name.clone(),
-            status: st.to_string(),
-            computed_status: st.to_string(),
-            ..Default::default()
-        });
+    if kui.local_editor_active() {
+        kui.key_runtime_accessible=false;
+        local_editor(ui,kui);
+        return;
     }
-
-    // Merge configured keys without replacing live statistics or inventing health.
-    merge_configured_keys(&mut all, &kui.configured_keys);
+    let palette = theme::graphite::palette(ui.ctx());
+    kui.key_runtime_accessible = runtime_accessible;
+    // Selected gateway only; never read or merge local files into runtime rows.
+    let mut all: Vec<ProviderView> = snap.providers.clone();
     all.sort_by(|a, b| a.name.cmp(&b.name));
 
     // 过滤：状态 + 搜索（provider 名或 key 掩码）
@@ -513,15 +913,15 @@ pub fn show(
                 .scroll_bar_visibility(ScrollBarVisibility::AlwaysVisible)
                 .show(ui, |ui| {
                 control_heading(ui, ctl_text("Key 管理", "Key management"),
-                    ctl_text("上游 Key 池", "Upstream Key pools"), |ui| {
-                        if primary_button(ui, i18n::t("＋ 添加密钥")).clicked() {
-                            let first = visible.first().map(|(p, _)| p.name.clone()).unwrap_or_default();
-                            kui.adding = Some(AddKey { provider: first, key: String::new(), tier_paid: false });
-                        }
-                        if outline_button(ui, i18n::t("＋ 添加渠道")).clicked() {
-                            kui.add_provider = Some(AddProvider::new());
+                    ctl_text("所选网关运行态 · 本地配置另行编辑", "Selected gateway runtime · edit local files separately"), |ui| {
+                        if outline_button(ui,ctl_text("编辑本地配置文件","Edit local configuration files")).clicked() {
+                            match kui.enter_local_editor() {
+                                Ok(()) => (),
+                                Err(e) => { kui.note_local(Err(e)); }
+                            }
                         }
                     });
+                if kui.local_editor_active() { return; }
                 ui.horizontal_wrapped(|ui| {
                     ui.menu_button(ctl_text("批量与导出", "Batch and export"), |ui| {
                     let busy = kui.batch_check.as_ref().is_some_and(|flag|
@@ -574,9 +974,9 @@ pub fn show(
                             keys.iter().map(move |k| crate::dialogs::KeyExportRow::from_snapshot(p, k))).collect();
                         kui.exporting = Some(ExportState::new(items));
                     }
-                    ui.label(RichText::new(i18n::tf("配置文件目录 {}", &[&kui.io.dir().display()]))
-                        .monospace().size(10.5).color(palette.text_muted));
                     });
+                    ui.label(RichText::new(format!("{}: {}",ctl_text("另行编辑本地文件目录","Separate local file directory"),kui.io.dir().display()))
+                        .monospace().size(10.5).color(palette.text_muted));
                     if !runtime_accessible {
                         ui.label(RichText::new(ctl_text("运行态未连接，当前值仅供参考", "Runtime not connected; shown values are for reference.")).small().color(palette.amber));
                     }
@@ -664,7 +1064,7 @@ pub fn show(
 
 /// 打开「刷新模型」弹窗：后台跑渠道刷新 + 拉取该渠道模型清单，结果经 picker_tx 回传。
 pub fn open_picker(kui: &mut KeysUi, base: &str, name: &str, picker_tx: &Sender<PickerMsg>) {
-    if kui.picker.is_some() || kui.picker_applying { return; }
+    if kui.local_editor_active() || kui.picker.is_some() || kui.picker_applying { return; }
     static NEXT_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let request_id = NEXT_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     kui.picker = Some(ModelPicker {
@@ -708,27 +1108,6 @@ fn provider_section(
 
     // Provider grouping is authoritative; the status contract carries no pool ID.
     ui.horizontal_wrapped(|ui| {
-        // 开关：provider 级（大号）。直写 `config.yaml` 的 `enabled:`。
-        // 网关遇到 `enabled: false` 会整体跳过该渠道，其下所有 key 自然不可用——
-        // 所以级联不需要往 disabled_keys 里写一堆指纹，视觉上跟着关即可。
-        let mut on = kui.provider_on(&p.name);
-        let resp = switch(ui, &mut on)
-            .on_hover_text(i18n::t("渠道启用/停用（写 config.yaml 的 enabled，网关 10s 内热重载）"));
-        if resp.changed() {
-            match kui.io.mutate(Target::Config, &p.name, |e| {
-                e.set_scalar("enabled", if on { "true" } else { "false" })
-            }) {
-                Ok(()) => {
-                    kui.prov_enabled.insert(p.name.clone(), on);
-                    kui.io_error = None;
-                    let _ = act_tx.send(Ok(i18n::tf("{}：本地启停配置已写入，待热加载（{}）", &[&p.name, &if on { i18n::t("已启用") } else { i18n::t("已停用") }])));
-                }
-                Err(e) => {
-                    kui.io_error = Some(e.clone());
-                    let _ = act_tx.send(Err(e));
-                }
-            }
-        }
         ui.add_space(2.0);
         ui.label(RichText::new(&p.name).size(17.0).strong().color(palette.text));
         badge(ui, &p.total_keys.to_string());
@@ -777,7 +1156,7 @@ fn provider_section(
                     let cmd = cmd_tx.clone();
                     std::thread::spawn(move || {
                         let r =
-                            crate::gateway::post_url(&b, &format!("/admin/providers/{name}/test"))
+                            crate::gateway::post_url(&b, &format!("/admin/providers/{}/test",crate::gateway::enc_segment(&name)))
                                 .map(|body| i18n::tf("测试 {}：{}", &[&name, &brief(&body)]));
                         let _ = act.send(r);
                         let _ = cmd.send(Cmd::Refresh);
@@ -1027,12 +1406,16 @@ fn draw_key_controls(
     let palette = theme::graphite::palette(ui.ctx());
     ui.push_id((&p.name, &k.key_id), |ui| {
         ui.horizontal(|ui| {
-            let (response, displayed_on) = kui.key_switch_widget(ui, p, k);
-            if response.changed() {
-                let masked = key_mask_for_display(&k.masked);
-                if let Err(err) = kui.send_key_switch(ui.ctx(), base, &p.name, &masked, &k.key_id, displayed_on) {
-                    let _ = act_tx.send(Err(err));
+            if kui.key_display(&p.name,k).0.is_some() {
+                let (response, displayed_on) = kui.key_switch_widget(ui, p, k);
+                if response.changed() {
+                    let masked = key_mask_for_display(&k.masked);
+                    if let Err(err) = kui.send_key_switch(ui.ctx(), base, &p.name, &masked, &k.key_id, displayed_on) {
+                        let _ = act_tx.send(Err(err));
+                    }
                 }
+            } else {
+                ui.label("—").on_hover_text(ctl_text("运行态启停未知","Runtime admission state unknown"));
             }
             if kui.key_switch.as_ref().is_some_and(|pending| pending.provider == p.name && pending.fingerprint == k.key_id) {
                 ui.spinner().on_hover_text(i18n::t("密钥启停状态正在确认…"));
@@ -1041,16 +1424,6 @@ fn draw_key_controls(
                 if ui.button(i18n::t("详情")).clicked() {
                     ui.close();
                     show_key_detail(kui, p, k, word);
-                }
-                if ui.button(ctl_text("更换凭据", "Replace credential")).clicked() {
-                    ui.close();
-                    kui.editing = Some(EditKey {
-                        provider: p.name.clone(),
-                        key_id: k.key_id.clone(),
-                        masked: key_mask_for_display(&k.masked),
-                        draft: String::new(),
-                        keep_disabled: kui.key_display(&p.name, k).0 == Some(true),
-                    });
                 }
                 let can_probe = kui.key_runtime_accessible && !k.key_id.is_empty()
                     && k.status != "pending_config" && kui.key_switch.is_none();
@@ -1095,14 +1468,7 @@ fn draw_key_controls(
                     open_picker(kui, base, &p.name, picker_tx);
                 }
                 ui.separator();
-                if ui.button(RichText::new(i18n::t("删除")).color(palette.red)).clicked() {
-                    ui.close();
-                    kui.delete_confirm = Some(DeleteKey {
-                        provider: p.name.clone(),
-                        key_id: k.key_id.clone(),
-                        masked: key_mask_for_display(&k.masked),
-                    });
-                }
+                ui.label(ctl_text("更换/删除请进入本地配置文件编辑器","Replace/delete in the separate local file editor"));
             });
         });
     });

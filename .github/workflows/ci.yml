@@ -30,36 +30,34 @@ jobs:
               $head -cnotmatch '^[0-9a-f]{40}$' -or $head -cne $env:EXPECTED_HEAD -or
               $env:EXPECTED_PR -cne '36' -or $env:EXPECTED_BASE_REF -cne 'stage/daily-usage-console-test-011-1' -or
               $env:EXPECTED_BASE_SHA -cne '0e2d681c3e6776332e45ff17ffed5d4c646c2383') {
-            throw 'Unexpected Test.14 repository or exact PR identity'
+            throw 'Unexpected Test.15 repository or exact PR identity'
           }
-          $actualParent = 'b1fd319e8c17da3d129953ae1bea3220e41c2efd'
+          $actualParent = 'f26ee3027ecc7d5f8211dfdc1c1171e9dd7c7f15'
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
           if ($parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $actualParent -or
-              (git rev-parse "$actualParent^{tree}").Trim() -cne '3a06fed270dc00ba7ace1f3a10b7244e78ab3729') {
-            throw 'Unexpected Test.14 parent or published Test.13 tree'
+              (git rev-parse "$actualParent^{tree}").Trim() -cne '51fae4023d9e6f493127df29e1346f5be5937342') {
+            throw 'Unexpected Test.15 parent or published Test.14 tree'
           }
-          $previousMerge = @((git rev-list --parents -n 1 $actualParent).Trim() -split '\s+')
-          if ($previousMerge.Count -ne 3 -or $previousMerge[0] -cne $actualParent -or
-              $previousMerge[1] -cne 'fe89eff91a60a879eba5f406746b52d895b21d54' -or
-              $previousMerge[2] -cne '404b98c21d4cbb0153639c7db6e07822427ab431') {
-            throw 'Unexpected tested Test.13 source ancestry'
+          $previous = @((git rev-list --parents -n 1 $actualParent).Trim() -split '\s+')
+          if ($previous.Count -ne 2 -or $previous[0] -cne $actualParent -or
+              $previous[1] -cne 'b1fd319e8c17da3d129953ae1bea3220e41c2efd') {
+            throw 'Unexpected tested Test.14 source ancestry'
           }
           $expectedBlobs = @{
-            'src/kernel/gateway/dto.rs' = '812c9c47a22bbe9fe91b9bbf9aed845b7332a920'
-            'src/kernel/gateway/api.rs' = '2b5947046b24b5a077d9aca6d4e059565c3a6da8'
-            'src/kernel/i18n.rs' = '61a65a898a9e07e044bba7a27b4cebca127ae688'
-            'src/ui/dashboard_page.rs' = '0a441147d4a3084c722a8473a2fc8ea78bf9128c'
-            'src/ui/context_inspector.rs' = 'ea5405969681eb0448c4f2a894657d75fdba2fd0'
+            'src/ui/keys_page.rs' = '552bc60f39a28a09c1dc8010ec6b4de08b49be0e'
+            'src/ui/dialogs.rs' = '46e8c32fad8754becd5318c4a2f8bad730afdfdf'
+            'src/main.rs' = 'eac053df5d3dc9f205ab99b6bda846c2c1ea2abb'
+            'src/kernel/config_io/edits.rs' = 'c53e3b99f25a879b6b838ec28993b9bdfef277ed'
           }
           $changed = @(git diff --name-only --no-renames $actualParent $head)
           $expectedPaths = @('.github/workflows/ci.yml') + @($expectedBlobs.Keys)
           if ($changed.Count -ne $expectedPaths.Count -or (Compare-Object $changed $expectedPaths -CaseSensitive)) {
-            throw 'Unexpected Test.14 candidate paths'
+            throw 'Unexpected Test.15 candidate paths'
           }
           foreach ($item in $expectedBlobs.GetEnumerator()) {
             $entry = (git ls-tree HEAD -- $item.Key).Trim()
             if ($entry -cne "100644 blob $($item.Value)`t$($item.Key)") {
-              throw "Unexpected independently reviewed Test.14 source: $($item.Key)"
+              throw "Unexpected independently reviewed Test.15 source: $($item.Key)"
             }
           }
           if ((git ls-tree HEAD -- '.github/workflows/ci.yml').Trim() -cnotmatch '^100644 blob [0-9a-f]{40}\t\.github/workflows/ci\.yml$' -or
@@ -68,14 +66,45 @@ jobs:
               (git rev-parse 'HEAD:build.rs').Trim() -cne 'e490745c5231b0b1c4fe29ade9b78c40e78bf013' -or
               (git rev-parse 'HEAD:src/build_identity.rs').Trim() -cne 'f2301ee1a08b1c5ae26405ac65707a36cf5a9089' -or
               (git rev-parse 'HEAD:tests/fixtures/owned_core_fixture.rs.txt').Trim() -cne '3d2ec421cf1a9cda894f32c18ade04f9beede645') {
-            throw 'Test.14 changed audited package, dependency lock, identity or HTTP fixture'
+            throw 'Test.15 changed audited package, dependency lock, identity or HTTP fixture'
           }
-          "HARBOR_BUILD_TAG=v0.1.2-test.14" | Add-Content -LiteralPath $env:GITHUB_ENV
+          "HARBOR_BUILD_TAG=v0.1.2-test.15" | Add-Content -LiteralPath $env:GITHUB_ENV
           "HARBOR_PACKAGE_SOURCE=$head" | Add-Content -LiteralPath $env:GITHUB_ENV
-          'Full Windows locked checks/tests and exact unpublished Test.14 build; measured hourly ledger input/output, ambiguous local-hour suppression, correct RTK effective-attempt ratio and context diagnostic launch guidance; no Core, settings, launch or credential changes.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          'Full Windows locked checks/tests and exact unpublished Test.15 build; reviewed explicit Key local-file scope and runtime isolation, same-file revision and supported-layout guards, disabled marker safety, and typed provider name validation. No Core, settings, live service or real credential changes.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
       - run: rustup update stable
       - run: cargo +stable check --locked --all-targets
-      - run: cargo +stable test --locked --all-targets
+      - name: Run all Windows locked tests once and verify exact reviewed regression cases
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:CARGO_TERM_COLOR = 'never'
+          $testLog = Join-Path $env:RUNNER_TEMP 'harbor-console-windows-tests.log'
+          & cargo +stable test --locked --all-targets 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -FilePath $testLog
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:HARBOR_BUILD_TAG -ceq 'v0.1.2-test.15') {
+            $reviewed = @(
+              'ui::keys_page::configured_key_tests::local_rows_are_file_only_masked_and_malformed_enabled_rejected',
+              'ui::keys_page::configured_key_tests::explicit_file_scope_rejects_changed_dir_and_unsafe_temp_without_writing_other_fixture',
+              'ui::keys_page::configured_key_tests::runtime_render_never_reads_or_merges_local_file_and_editor_has_no_runtime_rows',
+              'ui::keys_page::configured_key_tests::leaving_explicit_scope_discards_sensitive_drafts_and_local_rows',
+              'ui::keys_page::configured_key_tests::stale_rendered_provider_revision_and_periodic_reload_reject_same_name_edits',
+              'ui::dialogs::local_file_revision_tests::all_local_mutation_handlers_reject_stale_same_name_endpoint_or_key_revision',
+              'local_file_notice_never_schedules_runtime_refresh_but_runtime_receipt_does',
+              'ui::dialogs::local_file_revision_tests::inline_disabled_key_delete_fails_closed_without_writes',
+              'ui::dialogs::local_file_revision_tests::final_block_key_remove_keeps_typed_empty_lists_then_adds',
+              'ui::keys_page::configured_key_tests::annotated_adjacent_provider_rejects_toggle_without_any_file_write',
+              'ui::dialogs::local_file_revision_tests::add_channel_rejects_nonstring_plain_yaml_names_before_writes',
+              'ui::dialogs::local_file_revision_tests::add_channel_accepts_normal_plain_yaml_string_name'
+            )
+            $lines = Get-Content -LiteralPath $testLog
+            foreach ($test in $reviewed) {
+              $pattern = '^test ' + [regex]::Escape($test) + ' \.\.\. ok$'
+              if (@($lines | Where-Object { $_ -cmatch $pattern }).Count -ne 1) {
+                throw "Exact reviewed Test.15 regression missing, duplicate or not passing: $test"
+              }
+            }
+            "All $($reviewed.Count) exact reviewed Test.15 regressions passed in the single locked test invocation." | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          }
       - name: Build Windows portable executable
         shell: pwsh
         run: |
@@ -83,7 +112,7 @@ jobs:
           cargo +stable build --locked --release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke exact Windows Console release executable without opening a GUI
-        if: ${{ env.HARBOR_BUILD_TAG == 'v0.1.2-test.14' }}
+        if: ${{ env.HARBOR_BUILD_TAG == 'v0.1.2-test.15' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -122,7 +151,7 @@ jobs:
             ForEach-Object { "$($_.Hash.ToLowerInvariant())  fag-console.exe" } |
             Set-Content -Encoding ascii dist/SHA256SUMS.txt
           if ($env:HARBOR_PACKAGE_SOURCE) {
-            if ($env:HARBOR_BUILD_TAG -cne 'v0.1.2-test.14') { throw 'Unexpected Test channel version' }
+            if ($env:HARBOR_BUILD_TAG -cne 'v0.1.2-test.15') { throw 'Unexpected Test channel version' }
             $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath 'dist/fag-console.exe').Path)
             if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4d -or $bytes[1] -ne 0x5a) { throw 'Console is not a PE executable' }
             $pe = [BitConverter]::ToInt32($bytes, 60)

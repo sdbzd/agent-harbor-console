@@ -189,6 +189,37 @@ mod pending_model_save_frame_tests {
     }
 }
 
+#[derive(Clone, Copy)]
+enum NoticeScope { Runtime, LocalFile }
+
+fn apply_operation_notice(toast: &mut Option<(String,Color32,Instant)>, en_dirty: &mut bool,
+    scope: NoticeScope, result: Result<String,String>) {
+    match result {
+        Ok(msg) => {
+            // Only an actual runtime operation receipt triggers the existing
+            // enabled-model/catalog refresh. Local file effects are unconfirmed.
+            if matches!(scope,NoticeScope::Runtime) { *en_dirty=true; }
+            *toast=Some((msg,if matches!(scope,NoticeScope::Runtime) {theme::GREEN} else {theme::AMBER},Instant::now()));
+        }
+        Err(error)=>*toast=Some((error,theme::RED,Instant::now())),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn local_file_notice_never_schedules_runtime_refresh_but_runtime_receipt_does() {
+    let mut toast=None;
+    let mut dirty=false;
+    apply_operation_notice(&mut toast,&mut dirty,NoticeScope::LocalFile,Ok("local".into()));
+    assert!(!dirty && toast.as_ref().unwrap().1==theme::AMBER);
+    apply_operation_notice(&mut toast,&mut dirty,NoticeScope::LocalFile,Err("local error".into()));
+    assert!(!dirty && toast.as_ref().unwrap().1==theme::RED);
+    apply_operation_notice(&mut toast,&mut dirty,NoticeScope::Runtime,Ok("remote receipt".into()));
+    assert!(dirty && toast.as_ref().unwrap().1==theme::GREEN);
+    apply_operation_notice(&mut toast,&mut dirty,NoticeScope::LocalFile,Ok("later local".into()));
+    assert!(dirty && toast.as_ref().unwrap().1==theme::AMBER);
+}
+
 const UNSAVED_MODEL_GATE: &str =
     "已生效但未保存。检查写入权限后，在设置中重试保存，不要再次切换。";
 
@@ -951,6 +982,7 @@ impl App {
 
     fn sync_auto_catalog_owner(&mut self) {
         if self.auto_catalog_gate.sync_owner(self.svc.auto_file_owner_generation()) {
+            self.kui.leave_local_editor();
             self.reset_auto_catalog();
         }
     }
@@ -1136,6 +1168,7 @@ impl App {
     /// Revalidate visible data after an interruption, without losing cached
     /// values, pending mutations, or the user's paused log/trace selections.
     fn refresh_after_reconnect(&mut self) {
+        self.kui.leave_local_editor();
         self.aui.reset_context_inspector();
         self.fetch_attempts.clear();
         self.usage_receipt_gate.on_reconnect(self.usage_loading);
@@ -1420,14 +1453,7 @@ impl eframe::App for App {
             self.spawn_models();
         }
         while let Ok(r) = self.act_rx.try_recv() {
-            match r {
-                Ok(msg) => {
-                    self.toast = Some((msg, theme::GREEN, Instant::now()));
-                    // 写操作已落地：重拉模型清单与启用集，开关与网关真实状态一致
-                    self.en_dirty = true;
-                }
-                Err(e) => self.toast = Some((e, theme::RED, Instant::now())),
-            }
+            apply_operation_notice(&mut self.toast,&mut self.en_dirty,NoticeScope::Runtime,r);
         }
         while let Ok(receipt) = self.manual_save_rx.try_recv() {
             self.pending_model_save.apply(&receipt);
@@ -1830,6 +1856,8 @@ impl eframe::App for App {
             let (label, _) = self.connection.label();
             keys_page::offline_banner(ui, label, self.conn_err.as_deref().unwrap_or(i18n::t("等待首次响应")), age);
         }
+        // File-only drafts never survive leaving the explicit Keys editor.
+        if self.page != Page::Keys { self.kui.leave_local_editor(); }
         // Without any validated snapshot, do not render invented zero counts
         // or enable runtime operations. Offline configuration remains accessible.
         if self.snapshot.is_none() && !self.page.file_backed() && self.page != Page::Radar {
@@ -1851,19 +1879,16 @@ impl eframe::App for App {
                 match ui::radar_page::show(ui, &mut self.radar, self.conn_ok, busy) {
                     R::None => {}
                     R::Refresh => self.radar.refresh(&self.base_url),
-                    R::Draft { id, adapter } => {
-                        self.kui.reload();
-                        self.kui.add_provider = Some(keys_page::AddProvider::radar_draft(&id, &adapter));
-                    }
-                    R::AddKey(name) => {
-                        self.kui.reload();
-                        if self.kui.prov_enabled.contains_key(&name) {
-                            self.kui.focus_provider(&name);
-                            self.kui.adding = Some(keys_page::AddKey { provider: name, key: String::new(), tier_paid: false });
-                            self.page = Page::Keys;
+                    R::Draft { .. } | R::AddKey(_) => {
+                        // A selected gateway Radar row cannot select a local
+                        // provider or credential file by coincidence of name.
+                        self.kui.leave_local_editor();
+                        self.page = Page::Keys;
+                        self.toast = Some((if i18n::is_zh() {
+                            "请点击“编辑本地配置文件”，核对目录后重新选择渠道。".into()
                         } else {
-                            self.toast = Some((i18n::t("渠道尚未出现在本地配置，请核对部署目录").into(), theme::RED, Instant::now()));
-                        }
+                            "Open Edit local configuration files, verify the directory and reselect the provider.".into()
+                        }, theme::AMBER, Instant::now()));
                     }
                     R::ManageKeys(name) => {
                         self.kui.focus_provider(&name);
@@ -2360,6 +2385,10 @@ impl eframe::App for App {
             &mut self.kui,
         );
 
+        if let Some(notice)=self.kui.take_local_notice() {
+            apply_operation_notice(&mut self.toast,&mut self.en_dirty,NoticeScope::LocalFile,notice);
+        }
+
         if let Some(name) = self.kui.navigate_to_provider.take() {
             self.kui.focus_provider(&name);
             self.page = Page::Keys;
@@ -2741,6 +2770,7 @@ impl App {
                 }
             }
             A::Start | A::Stop | A::Restart => {
+                self.kui.leave_local_editor();
                 match self.svc.begin(a) {
                     Ok(()) => Some((i18n::t("正在执行本机服务操作…").into(), theme::AMBER)),
                     Err(e) => Some((e, theme::RED)),

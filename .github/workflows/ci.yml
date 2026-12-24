@@ -17,12 +17,12 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $clean = 'b6b97c58e4f4b3008476e26cf90c2d09a2a72ad5'
+          $clean = '3aed41eb1262c0ad275b5fd46dd4e3add5612b92'
           $base = 'b33a7e2e2d8d90e683cc1f85c3caa01fe6266ea8'
           $head = (git rev-parse HEAD).Trim()
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
-          if ($parents.Count -ne 3 -or $parents[1] -cne '8622dbc679deba18561a21913a2467ffe3e5519d' -or $parents[2] -cne $clean -or $head -cne '${{ github.event.pull_request.head.sha }}') { throw 'Wrapper lineage mismatch' }
-          if ((git rev-parse "$clean^").Trim() -cne $base -or (git rev-parse "$clean^{tree}").Trim() -cne '273d32dba505d502e3ac008a09a570cf6666440d') { throw 'Clean lineage mismatch' }
+          if ($parents.Count -ne 3 -or $parents[1] -cne '3a0e5a7e70d5b072e63ca3e9ae2eec4487845971' -or $parents[2] -cne $clean -or $head -cne '${{ github.event.pull_request.head.sha }}') { throw 'Wrapper lineage mismatch' }
+          if ((git rev-parse "$clean^").Trim() -cne 'b6b97c58e4f4b3008476e26cf90c2d09a2a72ad5' -or (git rev-parse "$clean^{tree}").Trim() -cne '27f184774734f868884756a59ea7e65341434d3a') { throw 'Clean lineage mismatch' }
           $only = @(git diff --name-only $clean $head)
           if ($only.Count -ne 1 -or $only[0] -cne '.github/workflows/ci.yml') { throw 'Wrapper contains unrelated changes' }
           $changed = @(git diff --name-only $base $clean)
@@ -31,11 +31,11 @@ jobs:
           if ((git rev-parse "$clean`:src/kernel/routes/model.rs").Trim() -cne '4f85ea55310826c765f8a349f79f9ac4b4b54f0f') { throw 'Unexpected blob src/kernel/routes/model.rs' }
           if ((git rev-parse "$clean`:src/kernel/routes/group.rs").Trim() -cne '9ddaef3a2cee4024248635a5c60570b90e90890c') { throw 'Unexpected blob src/kernel/routes/group.rs' }
           if ((git rev-parse "$clean`:src/ui/routes_page/local_scope.rs").Trim() -cne 'ce79a77e9b20aa9c0f994ab528faf6bf3e12755e') { throw 'Unexpected blob src/ui/routes_page/local_scope.rs' }
-          if ((git rev-parse "$clean`:src/ui/routes_page/mod.rs").Trim() -cne '6a0332f4b07a7d36dd5f9ee5ce3f9ef63e7f78f2') { throw 'Unexpected blob src/ui/routes_page/mod.rs' }
+          if ((git rev-parse "$clean`:src/ui/routes_page/mod.rs").Trim() -cne '518ce5b9079ab3ebc2dcc286c5a3f6ae830df6b7') { throw 'Unexpected blob src/ui/routes_page/mod.rs' }
           if ((git rev-parse "$clean`:src/ui/routes_page/tab_routes.rs").Trim() -cne 'd4baae28fc518d2d3a86a751a87fc97130e5f13a') { throw 'Unexpected blob src/ui/routes_page/tab_routes.rs' }
           if ((git rev-parse "$clean`:src/ui/routes_page/tab_groups.rs").Trim() -cne '1e26ade1bdfe8bea6f0548a545feeee199b0224e') { throw 'Unexpected blob src/ui/routes_page/tab_groups.rs' }
-          if ((git rev-parse "$clean`:src/ui/routes_page/dlg_cfg.rs").Trim() -cne '5be8a0ff4e9ec38175fa61d41cf2411a5dd187bc') { throw 'Unexpected blob src/ui/routes_page/dlg_cfg.rs' }
-          if ((git rev-parse "$clean`:src/ui/routes_page/dlg_groups.rs").Trim() -cne 'a191d21dbc37a0f5987952b01456b6f4ad9f6d46') { throw 'Unexpected blob src/ui/routes_page/dlg_groups.rs' }
+          if ((git rev-parse "$clean`:src/ui/routes_page/dlg_cfg.rs").Trim() -cne 'cc584ff8cd9c2279f1cd416258f39d586a086cac') { throw 'Unexpected blob src/ui/routes_page/dlg_cfg.rs' }
+          if ((git rev-parse "$clean`:src/ui/routes_page/dlg_groups.rs").Trim() -cne '051adf00c51101b8ebce2ae2f155c82a31ce73cf') { throw 'Unexpected blob src/ui/routes_page/dlg_groups.rs' }
           if ((git rev-parse "$clean`:src/kernel/i18n.rs").Trim() -cne '06aecb3d2fb087a653166aa31cc372c3024323ab') { throw 'Unexpected blob src/kernel/i18n.rs' }
           if ((git rev-parse "$clean`:src/main.rs").Trim() -cne 'a6e5e48987baeae6e24ed47c73345716ebe8939d') { throw 'Unexpected blob src/main.rs' }
           if ((git rev-parse "$clean`:src/kernel/gateway/dto.rs").Trim() -cne 'ebcb6162d7396de03aad3e6fda43169df15907d0') { throw 'Unexpected blob src/kernel/gateway/dto.rs' }

@@ -287,16 +287,36 @@ fn route_switch(
 // modal is a separate Context-owned area; derive its frame from the actual
 // initiating scope and apply the same local graphite scope inside the body.
 fn route_modal_frame(ui: &Ui) -> Frame {
-    let frame = crate::dialogs::MODAL_FRAME();
+    let mut frame = crate::dialogs::MODAL_FRAME();
+    if ui.ctx().viewport_rect().height() < 700.0 {
+        frame = frame.inner_margin(Margin::same(12));
+    }
     if !graphite::is_graphite_ui(ui) { return frame; }
     let p = palette_for_ui(ui);
     frame.fill(p.card).stroke(egui::Stroke::new(1.0, p.border))
 }
 
-// Keep the modal surface inside the logical viewport. The frame consumes
-// 36pt of padding; a further 20pt is reserved for viewport edges.
-fn route_modal_width(ui: &Ui, preferred: f32) -> f32 {
-    (ui.ctx().viewport_rect().width() - 56.0).max(1.0).min(preferred)
+// Area's first layout otherwise uses egui's default area size, and its
+// subsequent max rect is the previous measured content size. Seed a bounded
+// viewport-sized area, then give each body a fresh max height on every frame.
+fn route_modal(ui: &Ui, id: egui::Id, preferred: f32) -> egui::Modal {
+    let viewport = ui.ctx().viewport_rect();
+    let width = (viewport.width() - 56.0).max(1.0).min(preferred);
+    egui::Modal::new(id)
+        .area(egui::Modal::default_area(id)
+            .default_size(egui::vec2(width + 38.0, (viewport.height() - 20.0).max(1.0))))
+        .frame(route_modal_frame(ui))
+}
+
+fn route_modal_setup(ui: &mut Ui, preferred: f32) -> f32 {
+    let viewport = ui.ctx().viewport_rect();
+    let width = (viewport.width() - 56.0).max(1.0).min(preferred);
+    ui.set_width(width);
+    ui.set_max_height((viewport.height() - 56.0).max(24.0));
+    if viewport.height() < 700.0 {
+        ui.spacing_mut().item_spacing.y = 3.0;
+    }
+    ui.cursor().top()
 }
 
 // A long local path or error must not size the window or push its actions
@@ -316,9 +336,16 @@ fn route_modal_error(ui: &mut Ui, error: &str) {
 // Measure the actual header after wrapping; reserve space for the fixed
 // footer, rather than imposing a minimum body taller than a short screen.
 fn route_modal_body_height(ui: &Ui, start_y: f32, preferred: f32) -> f32 {
+    let viewport_height = ui.ctx().viewport_rect().height();
     let header = (ui.cursor().top() - start_y).max(0.0);
-    (ui.ctx().viewport_rect().height() - 56.0 - header - 60.0)
-        .max(24.0).min(preferred.max(24.0))
+    // As in the existing short Provider modal, leave a conservative fixed
+    // header/footer budget at small heights; the measured header can tighten
+    // that cap further for long errors or translated text.
+    let short_cap = if viewport_height < 700.0 {
+        (viewport_height - 240.0).max(24.0)
+    } else { viewport_height };
+    (viewport_height - 56.0 - header - 60.0)
+        .max(24.0).min(preferred.max(24.0)).min(short_cap)
 }
 
 fn route_switch_control(ui: &mut Ui, on: &mut bool) -> egui::Response {
@@ -624,10 +651,12 @@ mod responsive_route_layout_tests {
             assert!(rui.local_editor_active());
             let frame=click(&mut render,&mut rui,action(&frame,"配置").center());
             assert!(rui.cfg.is_some());
+            eprintln!("short route modal: dark={dark}, config initial");
             let saved=action(&frame,"保存");
             action(&frame,"取消");
             let pos=action(&frame,"路由策略").center();
             let frame=scroll(&mut render,&mut rui,pos);
+            eprintln!("short route modal: dark={dark}, config scrolled");
             action(&frame,"添加");
             let now=action(&frame,"保存");
             assert!((saved.center().y-now.center().y).abs()<3.0,"configuration footer scrolled");
@@ -638,10 +667,12 @@ mod responsive_route_layout_tests {
             action(&frame,"关闭");
             let frame=click(&mut render,&mut rui,action(&frame,"＋ 新增路由组").center());
             assert!(rui.gm.as_ref().unwrap().edit.is_some());
+            eprintln!("short route modal: dark={dark}, group initial");
             let saved=action(&frame,"保存");
             action(&frame,"取消");
             let pos=action(&frame,"组名").center();
             let frame=scroll(&mut render,&mut rui,pos);
+            eprintln!("short route modal: dark={dark}, group scrolled");
             action(&frame,"模型规则");
             let now=action(&frame,"保存");
             assert!((saved.center().y-now.center().y).abs()<3.0,"group footer scrolled");

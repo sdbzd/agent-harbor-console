@@ -913,22 +913,34 @@ pub fn show(
     let n_keys: usize = visible.iter().map(|(_, ks)| ks.len()).sum();
 
     graphite_page(ui, |ui| {
+    let compact=ui.ctx().viewport_rect().height()<700.0 && !kui.list_mode;
     Frame::new()
-        .inner_margin(Margin { left: crate::widgets::page_margin_x(ui), right: crate::widgets::page_margin_x(ui), top: 14, bottom: 20, ..Default::default() })
+        .inner_margin(Margin { left: crate::widgets::page_margin_x(ui), right: crate::widgets::page_margin_x(ui), top: if compact {8}else{14}, bottom: if compact {10}else{20}, ..Default::default() })
         .show(ui, |ui| {
-            // 页面级滚动条不绘制、不占宽度；滚动条交给表格自己
+            if compact {
+                let spacing=ui.spacing_mut();
+                spacing.item_spacing.y=3.0;
+                spacing.interact_size.y=22.0;
+                spacing.button_padding.y=2.0;
+            }
+            // Outer page scroll remains available; dense rows have their own native scrollbar.
             egui::ScrollArea::vertical()
                 .scroll_bar_visibility(ScrollBarVisibility::AlwaysVisible)
                 .show(ui, |ui| {
-                control_heading(ui, ctl_text("Key 管理", "Key management"),
-                    ctl_text("所选网关运行态 · 本地配置另行编辑", "Selected gateway runtime · edit local files separately"), |ui| {
-                        if outline_button(ui,ctl_text("编辑本地配置文件","Edit local configuration files")).clicked() {
-                            match kui.enter_local_editor() {
-                                Ok(()) => (),
-                                Err(e) => { kui.note_local(Err(e)); }
-                            }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(ctl_text("Key 管理","Key management"))
+                        .size(if compact {20.0}else{22.0}).strong().color(palette.text));
+                    let scope=ctl_text("所选网关运行态 · 本地配置另行编辑", "Selected gateway runtime · edit local files separately");
+                    ui.label(RichText::new(if compact {ctl_text("网关运行态 · 本地另行编辑","Runtime · separate local editor")}else{scope})
+                        .small().color(palette.text_muted)).on_hover_text(scope);
+                    if outline_button(ui,ctl_text("编辑本地配置文件","Edit local configuration files")).clicked() {
+                        match kui.enter_local_editor() {
+                            Ok(()) => (),
+                            Err(e) => { kui.note_local(Err(e)); }
                         }
-                    });
+                    }
+                });
+                ui.add_space(if compact {2.0}else{8.0});
                 if kui.local_editor_active() { return; }
                 ui.horizontal_wrapped(|ui| {
                     ui.menu_button(ctl_text("批量与导出", "Batch and export"), |ui| {
@@ -983,13 +995,20 @@ pub fn show(
                         kui.exporting = Some(ExportState::new(items));
                     }
                     });
-                    ui.label(RichText::new(format!("{}: {}",ctl_text("另行编辑本地文件目录","Separate local file directory"),kui.io.dir().display()))
-                        .monospace().size(10.5).color(palette.text_muted));
+                    let local_dir=format!("{}: {}",ctl_text("另行编辑本地文件目录","Separate local file directory"),kui.io.dir().display());
+                    if compact {
+                        ui.label(RichText::new(ctl_text("本地文件目录","Local file directory")).small().color(palette.text_muted))
+                            .on_hover_text(&local_dir);
+                    } else {
+                        ui.label(RichText::new(&local_dir).monospace().size(10.5).color(palette.text_muted));
+                    }
                     if !runtime_accessible {
-                        ui.label(RichText::new(ctl_text("运行态未连接，当前值仅供参考", "Runtime not connected; shown values are for reference.")).small().color(palette.amber));
+                        let full=ctl_text("运行态未连接，当前值仅供参考", "Runtime not connected; shown values are for reference.");
+                        ui.label(RichText::new(if compact{ctl_text("离线快照，仅供参考","Offline snapshot · reference only")}else{full})
+                            .small().color(palette.amber)).on_hover_text(full);
                     }
                 });
-                ui.add_space(10.0);
+                ui.add_space(if compact {3.0}else{10.0});
 
                 // ── 读写出错：不吞，摆在页顶 ──
                 if let Some(err) = kui.io_error.clone() {
@@ -1022,17 +1041,17 @@ pub fn show(
                 }
 
                 // ── 筛选行 ──
-                control_card(ui, |ui| {
+                workbench_card(ui, compact, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.add_sized([ui.available_width().min(240.0), 30.0], egui::TextEdit::singleline(&mut kui.search).hint_text(i18n::t("筛选提供方或密钥…")));
-                    ui.add_space(6.0);
+                    ui.add_sized([ui.available_width().min(if compact {155.0}else{240.0}), if compact{22.0}else{30.0}], egui::TextEdit::singleline(&mut kui.search).hint_text(i18n::t("筛选提供方或密钥…")));
+                    ui.add_space(if compact{2.0}else{6.0});
                     kui.filter = segmented_flat(ui, &[i18n::t("全部"), i18n::t("健康"), i18n::t("有问题"), i18n::t("已禁用")], kui.filter);
                     // 视图模式切换：分组（渠道分区卡）/ 列表（平铺表格）。切换即落盘偏好。
-                    ui.add_space(6.0);
+                    ui.add_space(if compact{2.0}else{6.0});
                     Frame::new()
                         .stroke(Stroke::new(1.0_f32, palette.border))
                         .corner_radius(CornerRadius::same(12))
-                        .inner_margin(Margin::symmetric(3, 3))
+                        .inner_margin(Margin::symmetric(3, if compact{1}else{3}))
                         .show(ui, |ui| {
                             let idx = if kui.list_mode { 1 } else { 0 };
                             let picked = segmented_flat(ui, &[i18n::t("分组"), i18n::t("列表")], idx);
@@ -1051,7 +1070,7 @@ pub fn show(
                     );
                 });
                 });
-                ui.add_space(10.0);
+                ui.add_space(if compact{4.0}else{10.0});
 
                 // ── 视图：分组（渠道分区）或列表（全渠道平铺表格）──
                 if kui.list_mode && ui.available_width() >= 670.0 {
@@ -1060,7 +1079,7 @@ pub fn show(
                     ui.add_space(30.0);
                     ui.label(RichText::new(i18n::t("没有匹配的提供方")).color(palette.text_muted));
                 } else if !kui.list_mode {
-                    runtime_workspace(ui,&visible,base,cmd_tx,act_tx,picker_tx,kui);
+                    runtime_workspace(ui,&visible,base,cmd_tx,act_tx,picker_tx,kui,compact);
                 } else {
                     // Preserve the legacy compact grouped fallback for flat
                     // list preference in an exceptionally narrow window.
@@ -1188,11 +1207,22 @@ fn workspace_current_key<'a>(kui:&mut KeysUi,keys:&[&'a KeyView])->Option<&'a Ke
     current
 }
 
+// Tighten only the short-window runtime cards; local file mode and shared
+// control_card users retain their own spacing.
+fn workbench_card(ui:&mut egui::Ui,compact:bool,add:impl FnOnce(&mut egui::Ui)) {
+    if !compact { control_card(ui,add); return; }
+    let p=theme::graphite::palette(ui.ctx());
+    Frame::new().fill(p.card).stroke(Stroke::new(1.0,p.border))
+        .corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(8,4))
+        .show(ui,|ui| {ui.set_width(ui.available_width());add(ui);});
+}
+
 fn workbench_scroll(ui:&mut egui::Ui,id:egui::Id,max_height:f32,add:impl FnOnce(&mut egui::Ui)) {
     ui.scope_builder(egui::UiBuilder::new().id(id),|ui| {
         let mut scroll=egui::style::ScrollStyle::solid();
-        scroll.dormant_handle_opacity=0.75;
-        scroll.dormant_background_opacity=0.25;
+        scroll.bar_width=10.0;
+        scroll.dormant_handle_opacity=1.0;
+        scroll.dormant_background_opacity=0.40;
         ui.style_mut().spacing.scroll=scroll;
         egui::ScrollArea::vertical().id_salt("workbench-rows")
             .max_height(max_height).min_scrolled_height(0.0).auto_shrink([false,true])
@@ -1201,11 +1231,18 @@ fn workbench_scroll(ui:&mut egui::Ui,id:egui::Id,max_height:f32,add:impl FnOnce(
 }
 
 fn workbench_provider_rail(ui:&mut egui::Ui,visible:&[(&ProviderView,Vec<&KeyView>)],
-    kui:&mut KeysUi,max_height:f32,stacked:bool) {
+    kui:&mut KeysUi,max_height:f32,stacked:bool,compact:bool) {
     let palette=theme::graphite::palette(ui.ctx());
-    control_card(ui,|ui| {
-        ui.strong(ctl_text("渠道","Providers"));
-        ui.label(RichText::new(i18n::tf("{} 个提供方", &[&visible.len()])).small().color(palette.text_muted));
+    workbench_card(ui,compact,|ui| {
+        if compact {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(ctl_text("渠道","Providers"));
+                ui.label(RichText::new(i18n::tf("{} 个提供方", &[&visible.len()])).small().color(palette.text_muted));
+            });
+        } else {
+            ui.strong(ctl_text("渠道","Providers"));
+            ui.label(RichText::new(i18n::tf("{} 个提供方", &[&visible.len()])).small().color(palette.text_muted));
+        }
         let select=|kui:&mut KeysUi,p:&ProviderView|{
             if kui.workspace_provider.as_deref()!=Some(p.name.as_str()) {
                 kui.workspace_provider=Some(p.name.clone()); kui.workspace_key=None;
@@ -1232,7 +1269,7 @@ fn workbench_provider_rail(ui:&mut egui::Ui,visible:&[(&ProviderView,Vec<&KeyVie
                     let selected=kui.workspace_provider.as_deref()==Some(p.name.as_str());
                     let (status,_)=theme::provider_status_meta(&p.computed_status);
                     Frame::new().fill(if selected {palette.selected}else{Color32::TRANSPARENT})
-                        .corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(6,4))
+                        .corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(6,if compact{1}else{4}))
                         .show(ui,|ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
@@ -1254,19 +1291,23 @@ fn workbench_provider_rail(ui:&mut egui::Ui,visible:&[(&ProviderView,Vec<&KeyVie
 #[allow(clippy::too_many_arguments)]
 fn workbench_keys(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&str,
     cmd_tx:&Sender<Cmd>,act_tx:&Sender<Result<String,String>>,picker_tx:&Sender<PickerMsg>,
-    kui:&mut KeysUi,max_height:f32,compact_detail:bool) {
+    kui:&mut KeysUi,max_height:f32,compact_detail:bool,compact:bool) {
     let palette=theme::graphite::palette(ui.ctx());
-    control_card(ui,|ui| {
+    workbench_card(ui,compact,|ui| {
+        let scope_label=|ui:&mut egui::Ui| {
+            ui.label(RichText::new(ctl_text("配额范围未知","Quota scope unknown")).small().color(palette.text_muted))
+                .on_hover_text(ctl_text("网关未提供共享池归属；不合计、也不推断独占额度",
+                    "The gateway does not report pool membership; no aggregate or exclusive quota is inferred."));
+        };
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(&p.name).size(17.0).strong().color(palette.text));
             badge(ui,&p.total_keys.to_string());
             let (status,_)=theme::provider_status_meta(&p.computed_status);
             theme::dot(ui,provider_tone(p,palette),3.5);
             ui.label(RichText::new(status).small().color(provider_tone(p,palette)));
+            if compact {scope_label(ui);}
         });
-        ui.label(RichText::new(ctl_text("配额范围未知","Quota scope unknown")).small().color(palette.text_muted))
-            .on_hover_text(ctl_text("网关未提供共享池归属；不合计、也不推断独占额度",
-                "The gateway does not report pool membership; no aggregate or exclusive quota is inferred."));
+        if !compact {scope_label(ui);}
         let selected=workspace_current_key(kui,keys);
         ui.horizontal_wrapped(|ui| {
             provider_actions(ui,p,base,cmd_tx,act_tx,picker_tx,kui);
@@ -1287,6 +1328,13 @@ fn workbench_keys(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&str,
             return;
         }
         workbench_scroll(ui,egui::Id::new(("keys-workbench-keys",p.name.as_str())),max_height,|ui| {
+            if compact {
+                let spacing=ui.spacing_mut();
+                spacing.item_spacing.y=2.0;
+                spacing.item_spacing.x=5.0;
+                spacing.interact_size.y=20.0;
+                spacing.button_padding=egui::vec2(6.0,1.0);
+            }
             for (idx,k) in keys.iter().enumerate() {
                 let k=*k;
                 ui.push_id((idx,&k.key_id),|ui| {
@@ -1294,7 +1342,7 @@ fn workbench_keys(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&str,
                     let selected=kui.workspace_key.as_deref()==Some(k.key_id.as_str()) &&
                         workspace_unique_key(keys,&k.key_id);
                     Frame::new().fill(if selected {palette.selected}else{Color32::TRANSPARENT})
-                        .corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(6,4))
+                        .corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(6,if compact{1}else{4}))
                         .show(ui,|ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
@@ -1305,16 +1353,26 @@ fn workbench_keys(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&str,
                                         if compact_detail {show_key_detail(kui,p,k,&state.0);}
                                     } else {show_key_detail(kui,p,k,&state.0);}
                                 }
-                                draw_key_state(ui,&state); key_error(ui,k); show_cooldown(ui,kui,p,k);
+                                draw_key_state(ui,&state); key_error(ui,k);
+                                if compact {
+                                    ui.label(RichText::new(i18n::t("冷却")).small().color(palette.text_muted));
+                                }
+                                show_cooldown(ui,kui,p,k);
+                                // Keep actual admission controls beside status in the short
+                                // row. Long provider/state strings may wrap rather than clip.
+                                if compact {
+                                    draw_key_controls(ui,p,k,&state.0,base,cmd_tx,act_tx,picker_tx,kui,false);
+                                }
                             });
                             ui.horizontal_wrapped(|ui| {
                                 for (label,n) in [("RPM",k.rpm_used),("TPM",k.tpm_used),("RPD",k.rpd_used),("TPD",k.tpd_used)] {
                                     let text=format!("{label} {}",n.map(fmt_num).unwrap_or_else(||"—".into()));
                                     ui.label(RichText::new(text).monospace().small().color(palette.text_muted));
                                 }
-                                // Exact existing admission control and menu. No inferred toggle,
-                                // pool totals, plaintext endpoint or local file mutation.
-                                draw_key_controls(ui,p,k,&state.0,base,cmd_tx,act_tx,picker_tx,kui,false);
+                                // Exact controls in the non-compact row; no duplicate toggles.
+                                if !compact {
+                                    draw_key_controls(ui,p,k,&state.0,base,cmd_tx,act_tx,picker_tx,kui,false);
+                                }
                             });
                         });
                 });
@@ -1364,18 +1422,21 @@ fn workbench_detail(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],kui:&mut K
 
 #[allow(clippy::too_many_arguments)]
 fn runtime_workspace(ui:&mut egui::Ui,visible:&[(&ProviderView,Vec<&KeyView>)],base:&str,
-    cmd_tx:&Sender<Cmd>,act_tx:&Sender<Result<String,String>>,picker_tx:&Sender<PickerMsg>,kui:&mut KeysUi) {
+    cmd_tx:&Sender<Cmd>,act_tx:&Sender<Result<String,String>>,picker_tx:&Sender<PickerMsg>,kui:&mut KeysUi,compact:bool) {
     if visible.is_empty(){return;}
     workspace_provider_index(kui,visible);
     let width=ui.available_width();
     let gap=ui.spacing().item_spacing.x;
     // Outer page may have unbounded available_height; use its visible clip.
-    let rows_h=(ui.clip_rect().height()-250.0).clamp(180.0,500.0);
-    let hint=rows_h+180.0;
+    // Short headers/rows reclaim 40 logical points of list viewport. This
+    // bound depends on clip height, not scroll position, avoiding resize
+    // feedback when the outer page scrolls.
+    let rows_h=(ui.clip_rect().height()-if compact{210.0}else{250.0}).clamp(180.0,500.0);
+    let hint=rows_h+if compact{110.0}else{180.0};
     let middle=|ui:&mut egui::Ui,kui:&mut KeysUi| {
         let idx=workspace_provider_index(kui,visible);
         let (p,keys)=&visible[idx];
-        workbench_keys(ui,p,keys,base,cmd_tx,act_tx,picker_tx,kui,rows_h,width<1160.0);
+        workbench_keys(ui,p,keys,base,cmd_tx,act_tx,picker_tx,kui,rows_h,width<1160.0,compact);
     };
     let detail=|ui:&mut egui::Ui,kui:&mut KeysUi| {
         let idx=workspace_provider_index(kui,visible);
@@ -1389,7 +1450,7 @@ fn runtime_workspace(ui:&mut egui::Ui,visible:&[(&ProviderView,Vec<&KeyView>)],b
         let center=content-left-right;
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(egui::vec2(left,hint),egui::Layout::top_down(egui::Align::Min),|ui|{
-                ui.set_width(left); workbench_provider_rail(ui,visible,kui,rows_h,false);
+                ui.set_width(left); workbench_provider_rail(ui,visible,kui,rows_h,false,compact);
             });
             ui.allocate_ui_with_layout(egui::vec2(center,hint),egui::Layout::top_down(egui::Align::Min),|ui|{
                 ui.set_width(center); middle(ui,kui);
@@ -1400,18 +1461,18 @@ fn runtime_workspace(ui:&mut egui::Ui,visible:&[(&ProviderView,Vec<&KeyView>)],b
         });
     } else if width>=740.0 {
         let content=(width-gap).max(1.0);
-        let left=(content*0.23).clamp(165.0,220.0);
+        let left=if compact{(content*0.20).clamp(150.0,190.0)}else{(content*0.23).clamp(165.0,220.0)};
         let center=content-left;
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(egui::vec2(left,hint),egui::Layout::top_down(egui::Align::Min),|ui|{
-                ui.set_width(left);workbench_provider_rail(ui,visible,kui,rows_h,false);
+                ui.set_width(left);workbench_provider_rail(ui,visible,kui,rows_h,false,compact);
             });
             ui.allocate_ui_with_layout(egui::vec2(center,hint),egui::Layout::top_down(egui::Align::Min),|ui|{
                 ui.set_width(center);middle(ui,kui);
             });
         });
     } else {
-        workbench_provider_rail(ui,visible,kui,rows_h,true);
+        workbench_provider_rail(ui,visible,kui,rows_h,true,compact);
         ui.add_space(8.0); middle(ui,kui);
     }
 }
@@ -2367,6 +2428,93 @@ mod runtime_workbench_tests {
             assert!(state.picker.is_none());
             assert!(state.detail.is_none() && state.loaded_at.is_none() && state.configured_keys.is_empty());
             assert!(cmd_rx.try_recv().is_err()&&act_rx.try_recv().is_err()&&picker_rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn short_runtime_workbench_shows_four_complete_rows_and_scrolls_to_exact_detail() {
+        for dark in [false,true] {
+            let ctx=egui::Context::default();
+            crate::theme::apply_light(&ctx);
+            crate::theme::set_graphite(&ctx,dark);
+            let mut dense:Vec<KeyView>=(1..=14).map(|n| {
+                let mut k=key(&format!("fp-dense-{n}"),&format!("••••K{n:03}"),Some(n));
+                k.tpm_used=(n!=1).then_some(n*100);
+                k.rpd_used=Some(n*10);
+                k.tpd_used=Some(n*1000);
+                k
+            }).collect();
+            dense[1].status="cooldown".into();
+            dense[1].last_error_status=Some(429);
+            dense[1].cooldown_until=Some(chrono::Utc::now().timestamp().max(0) as u64+120);
+            let snap=Snapshot{ok:true,providers:vec![
+                ProviderView{name:"fixture-a".into(),computed_status:"degraded".into(),
+                    total_keys:14,keys:dense,..Default::default()},
+                ProviderView{name:"fixture-z".into(),computed_status:"healthy".into(),total_keys:1,
+                    keys:vec![key("fp-other","••••OTHR",Some(9))],..Default::default()}
+            ],..Default::default()};
+            let mut state=KeysUi{io:ConfigIo::new("fixture-only-local-config"),..Default::default()};
+            let (cmd,cmd_rx)=std::sync::mpsc::channel();
+            let (act,act_rx)=std::sync::mpsc::channel();
+            let (ex,_ex_rx)=std::sync::mpsc::channel();
+            let (copy,_copy_rx)=std::sync::mpsc::channel();
+            let (legacy,_legacy_rx)=std::sync::mpsc::channel();
+            let (picker,picker_rx)=std::sync::mpsc::channel();
+            let render=|state:&mut KeysUi,events|ctx.run_ui(egui::RawInput{
+                screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(900.0,560.0))),
+                events,..Default::default()
+            },|ui|show(ui,&snap,"fixture-only",false,&cmd,&act,&ex,&copy,&legacy,&picker,state));
+            render(&mut state,Vec::new());
+            let first=render(&mut state,Vec::new());
+            let first_mask=layout::text(&first.shapes,"••••K001");
+            for n in 1..=4 {
+                let mask=layout::text(&first.shapes,&format!("••••K{n:03}"));
+                let rpm=layout::text(&first.shapes,&format!("RPM {n}"));
+                let rpd=layout::text(&first.shapes,&format!("RPD {}",n*10));
+                let tpd=layout::text(&first.shapes,&format!("TPD {}",crate::widgets::fmt_num(n*1000)));
+                assert!(rpm.top()>=mask.top()-1.0 && rpd.top()>=mask.top()-1.0 && tpd.bottom()<=559.0,
+                    "incomplete short-window row {n}");
+                let tpm=if n==1 {"TPM —".into()}else{format!("TPM {}",n*100)};
+                layout::text(&first.shapes,&tpm);
+            }
+            layout::text(&first.shapes,"HTTP 429");
+            layout::text(&first.shapes,ctl_text("上次：启用","Last: enabled"));
+            let fixed=layout::text(&first.shapes,ctl_text("所选密钥详情","Selected key details"));
+            fn visible_text(shape:&egui::Shape,clip:Rect,label:&str)->bool {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text()==label =>
+                        clip.expand(1.0).contains_rect(t.galley.rect.translate(t.pos.to_vec2())),
+                    egui::Shape::Vec(shapes)=>shapes.iter().any(|s|visible_text(s,clip,label)),
+                    _=>false,
+                }
+            }
+            assert!(!first.shapes.iter().any(|s|visible_text(&s.shape,s.clip_rect,"••••K014")),
+                "dense list should require scrolling");
+            let wheel=|phase,delta|egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,
+                delta,phase,modifiers:egui::Modifiers::NONE};
+            render(&mut state,vec![egui::Event::PointerMoved(first_mask.center()),
+                wheel(egui::TouchPhase::Start,Vec2::ZERO),wheel(egui::TouchPhase::Move,Vec2::new(0.0,-2000.0))]);
+            render(&mut state,vec![wheel(egui::TouchPhase::End,Vec2::ZERO)]);
+            let last=render(&mut state,Vec::new());
+            let mask=layout::text(&last.shapes,"••••K014");
+            layout::text(&last.shapes,"RPM 14");
+            layout::text(&last.shapes,"TPM 1,400");
+            layout::text(&last.shapes,"RPD 140");
+            layout::text(&last.shapes,"TPD 14,000");
+            let after=layout::text(&last.shapes,ctl_text("所选密钥详情","Selected key details"));
+            assert!((fixed.top()-after.top()).abs()<=2.0,"inner scrolling moved the workbench header");
+            let pos=mask.center();
+            let pointer=|pressed|egui::Event::PointerButton{pos,pressed,
+                button:egui::PointerButton::Primary,modifiers:egui::Modifiers::NONE};
+            render(&mut state,vec![egui::Event::PointerMoved(pos),pointer(true)]);
+            render(&mut state,vec![pointer(false)]);
+            assert_eq!(state.workspace_key.as_deref(),Some("fp-dense-14"));
+            let detail=state.detail.as_ref().expect("masked snapshot detail");
+            assert_eq!(detail.masked,"••••K014");
+            assert_eq!(detail.tpm_used,Some(1400));
+            assert_eq!(detail.tpd_used,Some(14000));
+            assert!(detail.data.is_none() && !detail.loading);
+            assert!(cmd_rx.try_recv().is_err() && act_rx.try_recv().is_err() && picker_rx.try_recv().is_err());
         }
     }
 }

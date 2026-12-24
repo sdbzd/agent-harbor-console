@@ -311,6 +311,18 @@ fn tab_analysis(ui: &mut Ui, snap: &Snapshot, a: Option<&AnalysisView>) {
 
 // ── 熔断器 ───────────────────────────────────────────────────────────
 
+// Reserve the two actual controls before assigning the remaining width to
+// descriptive text. A long circuit key or description must not consume the
+// action column, and a very narrow window gets a local horizontal scrollbar.
+fn circuit_action_width(ui: &Ui) -> f32 {
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let measure = |label: &str| ui.painter().layout_no_wrap(label.to_owned(), font.clone(),
+        Color32::WHITE).size().x.ceil();
+    // Two buttons, each with padding on both sides, plus the row gap.
+    (measure(i18n::t("重置")) + measure(i18n::t("强制打开"))
+        + 4.0 * ui.spacing().button_padding.x + 8.0 + 24.0).max(160.0)
+}
+
 fn tab_circuits(ui: &mut Ui, circuits: Option<&Vec<CircuitView>>, act: &mut Option<CbAction>) {
     let p = palette_for_ui(ui);
     let list = circuits.map(|v| v.as_slice()).unwrap_or(&[]);
@@ -342,7 +354,19 @@ fn tab_circuits(ui: &mut Ui, circuits: Option<&Vec<CircuitView>>, act: &mut Opti
             skin::muted(ui, i18n::t("当前没有熔断器（或全部处于关闭状态）"));
             return;
         }
-        compact_data_table(ui, "rel_cb", &[Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::remainder()], 30.0, list.len(), 420.0)
+        let key_width = (ui.available_width() * 0.20).clamp(96.0, 220.0);
+        let status_width: f32 = 150.0;
+        let largest_count = list.iter().map(|c| c.failure_count).max().unwrap_or(0);
+        let small = egui::TextStyle::Small.resolve(ui.style());
+        let count_width = (ui.painter().layout_no_wrap(fmt_num(largest_count),
+            small, Color32::WHITE).size().x.ceil() + 16.0).max(100.0);
+        let action_width = circuit_action_width(ui);
+        let cols = [Column::initial(key_width), Column::initial(status_width),
+            Column::initial(count_width), Column::remainder(), Column::exact(action_width)];
+        let required = key_width + status_width + count_width + 120.0 + action_width
+            + 4.0 * 8.0 + egui::style::ScrollStyle::solid().allocated_width() + 4.0;
+        let mut render = |ui: &mut Ui| {
+            compact_data_table(ui, "rel_cb_actions_v2", &cols, 30.0, list.len(), 420.0)
             .header(30.0, |mut h| {
                 for t in [i18n::t("键"), i18n::t("状态"), i18n::t("失败次数"), i18n::t("说明"), i18n::t("操作")] {
                     h.col(|ui| {
@@ -360,9 +384,12 @@ fn tab_circuits(ui: &mut Ui, circuits: Option<&Vec<CircuitView>>, act: &mut Opti
                         _ => (c.state.as_str(), Tone::Neutral),
                     };
                     row.col(|ui| {
-                        ui.add(Label::new(RichText::new(&c.key).size(11.5).monospace()).truncate());
+                        ui.add(Label::new(RichText::new(&c.key).size(11.5).monospace()).truncate())
+                            .on_hover_text(&c.key);
                     });
-                    row.col(|ui| surface::status(ui, st, tone));
+                    row.col(|ui| {
+                        ui.scope(|ui| surface::status(ui, st, tone)).response.on_hover_text(st);
+                    });
                     row.col(|ui| skin::muted(ui, &fmt_num(c.failure_count)));
                     row.col(|ui| {
                         skin::muted(
@@ -386,6 +413,23 @@ fn tab_circuits(ui: &mut Ui, circuits: Option<&Vec<CircuitView>>, act: &mut Opti
                     });
                 });
             });
+        };
+        if ui.available_width() < required {
+            ui.scope(|ui| {
+                let mut scroll = egui::style::ScrollStyle::solid();
+                scroll.dormant_handle_opacity = 0.75;
+                scroll.dormant_background_opacity = 0.25;
+                ui.style_mut().spacing.scroll = scroll;
+                egui::ScrollArea::horizontal().id_salt("rel_cb_horizontal_v2")
+                    .scroll_bar_visibility(egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                    .auto_shrink([false, true]).show(ui, |ui| {
+                        ui.set_width(required);
+                        render(ui);
+                    });
+            });
+        } else {
+            render(ui);
+        }
     });
 }
 
@@ -847,6 +891,81 @@ mod compact_reliability_tests {
             }
             shapes.iter().map(|s| count(&s.shape, text)).sum()
         }
+        // Virtualized table bodies may paint one vertically clipped overscan
+        // row. Do not treat that as a missing action, but never accept a
+        // horizontally clipped label on a fully visible row.
+        struct Painted {
+            bounds: Rect,
+            clip: Rect,
+            inks: Vec<Color32>,
+            elided: bool,
+        }
+        fn labels(shapes: &[egui::epaint::ClippedShape], label: &str) -> Vec<Painted> {
+            fn visit(shape: &egui::Shape, clip: Rect, label: &str, out: &mut Vec<Painted>) {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        let inks = t.galley.job.sections.iter().map(|section| {
+                            t.override_text_color.unwrap_or_else(|| {
+                                if section.format.color == Color32::PLACEHOLDER { t.fallback_color }
+                                else { section.format.color }
+                            })
+                        }).collect();
+                        out.push(Painted { bounds: t.galley.rect.translate(t.pos.to_vec2()),
+                            clip, inks, elided: t.galley.elided });
+                    }
+                    egui::Shape::Vec(children) => for child in children { visit(child, clip, label, out); },
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for shape in shapes { visit(&shape.shape, shape.clip_rect, label, &mut out); }
+            out
+        }
+        fn whole_y(p: &Painted) -> bool {
+            p.bounds.top() >= p.clip.top() - 1.0 && p.bounds.bottom() <= p.clip.bottom() + 1.0
+        }
+        fn assert_complete(p: &Painted, label: &str) {
+            assert!(!p.elided, "elided actionable or status label: {label}");
+            assert!(p.clip.expand(1.0).contains_rect(p.bounds),
+                "clipped visible row label {label}: {:?} vs {:?}", p.bounds, p.clip);
+        }
+        fn assert_ink(p: &Painted, ink: Color32, label: &str) {
+            assert!(!p.inks.is_empty(), "no glyph ink: {label}");
+            assert!(p.inks.iter().all(|c| *c == ink), "ink mismatch: {label}");
+        }
+        fn assert_virtualized_ink(shapes: &[egui::epaint::ClippedShape], label: &str, ink: Color32) {
+            let mut visible = 0;
+            for p in labels(shapes, label) {
+                assert_ink(&p, ink, label);
+                if whole_y(&p) {
+                    assert_complete(&p, label);
+                    visible += 1;
+                }
+            }
+            assert!(visible > 0, "no fully visible row label: {label}");
+        }
+        // Both controls have to be complete and hit-testable on the SAME
+        // visible target row, not merely somewhere else in the table.
+        fn circuit_buttons(shapes: &[egui::epaint::ClippedShape], key: &str, ink: Color32)
+            -> (Pos2, Pos2, Pos2) {
+            let key_labels = labels(shapes, key);
+            let row = key_labels.iter().find(|p| whole_y(p)).unwrap_or_else(|| panic!("target row not fully visible: {key}"));
+            assert_complete(row, key);
+            let y = row.bounds.center().y;
+            let button = |label: &str| {
+                let candidates = labels(shapes, label);
+                let mut matching = candidates.iter().filter(|p| (p.bounds.center().y - y).abs() <= 8.0);
+                let p = matching.next().unwrap_or_else(|| panic!("missing {key} action {label}"));
+                assert!(matching.next().is_none(), "duplicate {key} action {label}");
+                assert_complete(p, label);
+                assert_ink(p, ink, label);
+                p.bounds.center()
+            };
+            let reset = button(i18n::t("重置"));
+            let force = button(i18n::t("强制打开"));
+            assert!(force.x > reset.x, "circuit actions overlap or reorder");
+            (row.bounds.center(), reset, force)
+        }
         for dark in [false, true] {
             for width in [1600.0, 900.0] {
                 let ctx = paint::context(dark);
@@ -878,19 +997,24 @@ mod compact_reliability_tests {
                         provider:"p".into(),model_id:"m".into(),total:7}];
                     for tab in 0..4 {
                         let mut rui = ReliabilityUi {tab,..Default::default()};
-                        let render = |rui: &mut ReliabilityUi| ctx.run_ui(egui::RawInput {
-                            screen_rect:Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width,1400.0))),
-                            ..Default::default()
-                        }, |ui| {
-                            // The real public entry must install its own theme
-                            // and leave the host's local style untouched.
-                            let was_dark = graphite::is_graphite_ui(ui);
-                            assert!(matches!(show(ui,&snap,Some(&a),Some(&circuits),Some(&deployments),
-                                Some(&attempts),Some(&errors),false,rui), ReliabilityAction::None));
-                            assert_eq!(graphite::is_graphite_ui(ui),was_dark);
-                        });
-                        let _ = render(&mut rui);
-                        let frame = render(&mut rui);
+                        let render = |rui: &mut ReliabilityUi, events: Vec<egui::Event>| {
+                            let mut outcome = ReliabilityAction::None;
+                            let frame = ctx.run_ui(egui::RawInput {
+                                screen_rect:Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width,1400.0))),
+                                events, ..Default::default()
+                            }, |ui| {
+                                // Public entry installs its theme and restores host style.
+                                let was_dark = graphite::is_graphite_ui(ui);
+                                outcome = show(ui,&snap,Some(&a),Some(&circuits),Some(&deployments),
+                                    Some(&attempts),Some(&errors),false,rui);
+                                assert_eq!(graphite::is_graphite_ui(ui),was_dark);
+                            });
+                            (frame, outcome)
+                        };
+                        let (_, warm) = render(&mut rui, Vec::new());
+                        assert!(matches!(warm, ReliabilityAction::None));
+                        let (frame, outcome) = render(&mut rui, Vec::new());
+                        assert!(matches!(outcome, ReliabilityAction::None));
                         paint::assert_fill(&frame.shapes,p.bg);
                         paint::assert_fill(&frame.shapes,p.card);
                         paint::assert_ink(&frame.shapes,i18n::t("可靠性"),p.text);
@@ -905,57 +1029,80 @@ mod compact_reliability_tests {
                             1 => {
                                 paint::assert_ink(&frame.shapes,"fixture-unknown",p.text_muted);
                                 paint::assert_ink(&frame.shapes,i18n::t("全部重置"),p.text);
-                                paint::assert_ink(&frame.shapes,i18n::t("强制打开"),p.text);
+                                let (start, _, _) = circuit_buttons(&frame.shapes, "c-00", p.text);
+                                // Check every completely visible body row, not just
+                                // the first match. A fully visible key must never have
+                                // a horizontally hidden Reset or ForceOpen action.
+                                let mut complete_rows = 0;
+                                for c in &circuits {
+                                    if labels(&frame.shapes, &c.key).iter().any(|r|
+                                        r.bounds.center().y - 15.0 >= r.clip.top() - 1.0
+                                        && r.bounds.center().y + 15.0 <= r.clip.bottom() + 1.0) {
+                                        circuit_buttons(&frame.shapes, &c.key, p.text);
+                                        complete_rows += 1;
+                                    }
+                                }
+                                assert!(complete_rows >= if n == 1 { 1 } else { 3 });
+                                if n == 30 {
+                                    let wheel = |phase, delta| egui::Event::MouseWheel {
+                                        unit: egui::MouseWheelUnit::Point, delta, phase,
+                                        modifiers: egui::Modifiers::NONE,
+                                    };
+                                    let (_, a) = render(&mut rui, vec![egui::Event::PointerMoved(start),
+                                        wheel(egui::TouchPhase::Start, Vec2::ZERO),
+                                        wheel(egui::TouchPhase::Move, Vec2::new(0.0, -2000.0))]);
+                                    assert!(matches!(a, ReliabilityAction::None));
+                                    let (_, a) = render(&mut rui, vec![wheel(egui::TouchPhase::End, Vec2::ZERO)]);
+                                    assert!(matches!(a, ReliabilityAction::None));
+                                    let (tail, a) = render(&mut rui, Vec::new());
+                                    assert!(matches!(a, ReliabilityAction::None));
+                                    let (_, reset, force) = circuit_buttons(&tail.shapes, "c-29", p.text);
+                                    // No backend is invoked: verify only the actual UI
+                                    // output actions carry the last row's exact identity.
+                                    let pointer = |pos, pressed| egui::Event::PointerButton {
+                                        pos, button: egui::PointerButton::Primary,
+                                        pressed, modifiers: egui::Modifiers::NONE,
+                                    };
+                                    let (_, a) = render(&mut rui, vec![egui::Event::PointerMoved(force), pointer(force, true)]);
+                                    assert!(matches!(a, ReliabilityAction::None));
+                                    let (_, a) = render(&mut rui, vec![pointer(force, false)]);
+                                    assert!(matches!(a, ReliabilityAction::Cb(CbAction::ForceOpen(key)) if key == "c-29"));
+                                    let (_, a) = render(&mut rui, vec![egui::Event::PointerMoved(reset), pointer(reset, true)]);
+                                    assert!(matches!(a, ReliabilityAction::None));
+                                    let (_, a) = render(&mut rui, vec![pointer(reset, false)]);
+                                    assert!(matches!(a, ReliabilityAction::Cb(CbAction::Reset(key)) if key == "c-29"));
+                                }
                             }
-                            2 => paint::assert_ink(&frame.shapes,i18n::t("降级"),p.red),
+                            2 => assert_virtualized_ink(&frame.shapes,i18n::t("降级"),p.red),
                             _ => {
                                 paint::assert_ink(&frame.shapes,"fixture-aggregate-error",p.red);
                                 paint::assert_ink(&frame.shapes,"attempt-error-00",p.red);
-                                paint::assert_ink(&frame.shapes,i18n::t("失败"),p.red);
+                                assert_virtualized_ink(&frame.shapes,i18n::t("失败"),p.red);
                                 // The same label has two distinct semantic primitives.
                                 // Locate the column header by its unique neighboring
                                 // HTTP-status header, then assert the visible row badges.
                                 let status_header = layout::text(&frame.shapes, i18n::t("状态码"));
-                                let mut matches = Vec::new();
-                                fn collect_fallback_ink(shape: &egui::Shape, clip: Rect,
-                                    label: &str, out: &mut Vec<(Rect, Color32)>) {
-                                    match shape {
-                                        egui::Shape::Text(t) if t.galley.text() == label => {
-                                            let rect = t.galley.rect.translate(t.pos.to_vec2());
-                                            assert!(clip.intersects(rect), "fallback text not visible");
-                                            for section in &t.galley.job.sections {
-                                                let color = t.override_text_color.unwrap_or_else(|| {
-                                                    if section.format.color == Color32::PLACEHOLDER { t.fallback_color }
-                                                    else { section.format.color }
-                                                });
-                                                out.push((rect, color));
-                                            }
-                                        }
-                                        egui::Shape::Vec(children) => for child in children {
-                                            collect_fallback_ink(child, clip, label, out);
-                                        },
-                                        _ => {}
-                                    }
-                                }
-                                for shape in &frame.shapes {
-                                    collect_fallback_ink(&shape.shape, shape.clip_rect, i18n::t("回退"), &mut matches);
-                                }
                                 let mut headers = 0;
                                 let mut badges = 0;
-                                for (rect, color) in matches {
+                                for item in labels(&frame.shapes, i18n::t("回退")) {
+                                    let rect = item.bounds;
                                     if (rect.center().y - status_header.center().y).abs() <= 2.0 {
-                                        assert_eq!(color, p.text, "fallback column header ink");
+                                        assert_complete(&item, i18n::t("回退"));
+                                        assert_ink(&item, p.text, i18n::t("回退"));
                                         headers += 1;
                                     } else {
                                         assert!(rect.top() >= status_header.bottom(), "fallback badge above its header");
-                                        assert_eq!(color, p.text_muted, "actual neutral fallback badge ink");
-                                        badges += 1;
+                                        assert_ink(&item, p.text_muted, i18n::t("回退"));
+                                        if whole_y(&item) {
+                                            assert_complete(&item, i18n::t("回退"));
+                                            badges += 1;
+                                        }
                                     }
                                 }
                                 assert_eq!(headers, 1, "missing or duplicate fallback column header");
-                                assert!(badges > 0, "no visible actual fallback badge");
+                                assert!(badges > 0, "no fully visible actual fallback badge");
                                 // A missing HTTP status is an em dash, never zero.
-                                paint::assert_ink(&frame.shapes,"—",p.text_muted);
+                                assert_virtualized_ink(&frame.shapes,"—",p.text_muted);
                             }
                         }
                     }

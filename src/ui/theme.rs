@@ -209,7 +209,21 @@ pub mod graphite {
     }
 
     pub fn palette(ctx: &egui::Context) -> Palette {
-        if super::prefers_graphite(ctx) { Palette {
+        palette_for_graphite(super::prefers_graphite(ctx))
+    }
+
+    /// Resolve the actual local page scope, not the persisted preference.
+    /// Legacy surfaces remain light while the navigation may already be dark.
+    pub(crate) fn palette_for_ui(ui: &egui::Ui) -> Palette {
+        palette_for_graphite(is_graphite_ui(ui))
+    }
+
+    pub(crate) fn is_graphite_ui(ui: &egui::Ui) -> bool {
+        ui.visuals().dark_mode && ui.visuals().panel_fill == BG
+    }
+
+    fn palette_for_graphite(dark: bool) -> Palette {
+        if dark { Palette {
             bg: BG,
             card: CARD,
             secondary: SECONDARY,
@@ -322,6 +336,33 @@ pub mod graphite {
             assert_eq!(palette(&other).card, crate::theme::CARD);
             crate::theme::set_graphite(&ctx, false);
             assert_eq!(palette(&ctx).card, crate::theme::CARD);
+        }
+
+        #[test]
+        fn local_palette_follows_actual_scope_without_leaking_preference() {
+            let ctx = egui::Context::default();
+            crate::theme::apply_light(&ctx);
+            crate::theme::set_graphite(&ctx, true);
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert_eq!(palette(&ctx).card, CARD);
+                assert_eq!(palette_for_ui(ui).card, crate::theme::CARD);
+                scope(ui, |ui| {
+                    assert_eq!(palette_for_ui(ui).card, CARD);
+                    assert_eq!(palette_for_ui(ui).on_accent, ON_ACCENT);
+                });
+                assert_eq!(palette_for_ui(ui).card, crate::theme::CARD);
+            });
+            crate::theme::set_graphite(&ctx, false);
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert_eq!(palette_for_ui(ui).card, crate::theme::CARD);
+                // Local visuals can be graphite independent of a stale pref.
+                ui.scope(|ui| {
+                    *ui.visuals_mut() = egui::Visuals::dark();
+                    ui.visuals_mut().panel_fill = BG;
+                    assert_eq!(palette_for_ui(ui).card, CARD);
+                });
+                assert_eq!(palette_for_ui(ui).card, crate::theme::CARD);
+            });
         }
 
         fn luminance(color: Color32) -> f64 {

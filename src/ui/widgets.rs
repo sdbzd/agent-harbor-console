@@ -224,6 +224,104 @@ pub fn status_dot(ui: &mut Ui, color: Color32) {
     dot(ui, color, 3.5);
 }
 
+// Opt-in primitives for a migrated whole surface. Do not use preference-based
+// colors here: an unscoped legacy page may still be light in Graphite mode.
+pub(crate) mod surface {
+    use super::*;
+    use crate::theme::graphite::{is_graphite_ui, palette_for_ui};
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum Tone { Neutral, Info, Success, Warning, Error }
+
+    fn ink(ui: &Ui, tone: Tone) -> Color32 {
+        let p = palette_for_ui(ui);
+        match tone {
+            Tone::Neutral => p.text_muted,
+            Tone::Info => p.blue,
+            Tone::Success => p.green,
+            Tone::Warning => p.amber,
+            Tone::Error => p.red,
+        }
+    }
+
+    pub(crate) fn badge(ui: &mut Ui, label: &str, tone: Tone) {
+        let p = palette_for_ui(ui);
+        let color = ink(ui, tone);
+        super::badge_color(ui, label, p.secondary, color);
+    }
+
+    pub(crate) fn status(ui: &mut Ui, label: &str, tone: Tone) {
+        let color = ink(ui, tone);
+        super::status_text(ui, label, color);
+    }
+
+    pub(crate) fn chip(ui: &mut Ui, label: &str, selected: bool) -> Response {
+        let p = palette_for_ui(ui);
+        ui.add(Button::new(RichText::new(label).small().color(if selected { p.on_accent } else { p.text }))
+            .fill(if selected { p.primary } else { p.secondary })
+            .stroke(Stroke::NONE).corner_radius(CornerRadius::same(12)))
+    }
+
+    pub(crate) fn small_button(ui: &mut Ui, label: &str) -> Response {
+        let p = palette_for_ui(ui);
+        ui.add(Button::new(RichText::new(label).small().color(p.text))
+            .fill(p.secondary).stroke(Stroke::NONE).corner_radius(CornerRadius::same(6)))
+    }
+
+    pub(crate) fn stat_card(ui: &mut Ui, width: f32, label: &str, value: &str, sub: &str, color: Color32) {
+        let p = palette_for_ui(ui);
+        if !is_graphite_ui(ui) { super::stat_card(ui, width, label, value, sub, color); return; }
+        Frame::new().fill(p.card).stroke(Stroke::new(1.0, p.border))
+            .corner_radius(12.0).inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width((width - 30.0).max(40.0));
+                ui.label(RichText::new(label).size(12.5).color(p.text_muted));
+                ui.add_space(3.0);
+                ui.label(RichText::new(value).size(24.0).strong().color(color));
+                ui.add_space(1.0);
+                if sub.is_empty() { ui.add_space(14.0); }
+                else { ui.label(RichText::new(sub).size(11.0).color(p.text_muted)); }
+            });
+    }
+
+    pub(crate) fn empty_state(ui: &mut Ui, title: &str, hint: &str) {
+        let p = palette_for_ui(ui);
+        Frame::new().fill(p.card).stroke(Stroke::new(1.0, p.border))
+            .corner_radius(if is_graphite_ui(ui) { 12.0 } else { 10.0 })
+            .inner_margin(Margin::symmetric(16, 28)).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(title).size(14.0).color(p.text_muted));
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(hint).small().color(p.text_muted));
+                });
+            });
+    }
+
+    pub(crate) fn select_opt(ui: &mut Ui, id_salt: &str, width: f32, selected: &mut Option<String>,
+        options: &[String], all_label: &str) -> bool {
+        let p = palette_for_ui(ui);
+        let before = selected.clone();
+        let cur = selected.clone().unwrap_or_else(|| all_label.to_owned());
+        egui::ComboBox::from_id_salt(id_salt).width(width)
+            .selected_text(RichText::new(cur).size(12.5).color(p.text))
+            .show_ui(ui, |ui| {
+                if choice(ui, selected.is_none(), all_label).clicked() { *selected = None; }
+                for o in options {
+                    if choice(ui, selected.as_deref() == Some(o.as_str()), o).clicked() {
+                        *selected = Some(o.clone());
+                    }
+                }
+            });
+        *selected != before
+    }
+
+    pub(crate) fn choice(ui: &mut Ui, selected: bool, label: &str) -> Response {
+        let p = palette_for_ui(ui);
+        let ink = if selected && !is_graphite_ui(ui) { p.on_accent } else { p.text };
+        ui.selectable_label(selected, RichText::new(label).color(ink))
+    }
+}
+
 // ── 容器 ─────────────────────────────────────────────────────────────
 
 /// 白卡片
@@ -1114,4 +1212,101 @@ mod shared_layout_tests {
         }
     }
 
+}
+
+
+#[cfg(test)]
+pub(crate) mod surface_paint_test_support {
+    use super::*;
+
+    pub(crate) fn assert_ink(shapes: &[egui::epaint::ClippedShape], text: &str, wanted: Color32) {
+        fn visit(shape: &egui::Shape, clip: Rect, text: &str, wanted: Color32, hits: &mut usize) {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    assert!(clip.intersects(t.galley.rect.translate(t.pos.to_vec2())), "{text} not visible");
+                    for section in &t.galley.job.sections {
+                        let color = t.override_text_color.unwrap_or_else(|| {
+                            if section.format.color == Color32::PLACEHOLDER { t.fallback_color }
+                            else { section.format.color }
+                        });
+                        assert_eq!(color, wanted, "ink for {text}");
+                    }
+                    *hits += 1;
+                }
+                egui::Shape::Vec(children) => for child in children { visit(child, clip, text, wanted, hits); },
+                _ => {}
+            }
+        }
+        let mut hits = 0;
+        for shape in shapes { visit(&shape.shape, shape.clip_rect, text, wanted, &mut hits); }
+        assert!(hits > 0, "no painted text: {text}");
+    }
+
+    pub(crate) fn assert_fill(shapes: &[egui::epaint::ClippedShape], wanted: Color32) {
+        fn has(shape: &egui::Shape, color: Color32) -> bool {
+            match shape {
+                egui::Shape::Rect(rect) => rect.fill == color,
+                egui::Shape::Vec(children) => children.iter().any(|s| has(s, color)),
+                _ => false,
+            }
+        }
+        assert!(shapes.iter().any(|s| has(&s.shape, wanted)), "missing painted fill {wanted:?}");
+    }
+
+    pub(crate) fn context(dark: bool) -> egui::Context {
+        let ctx = egui::Context::default();
+        crate::theme::apply_light(&ctx);
+        crate::theme::set_graphite(&ctx, dark);
+        ctx
+    }
+
+    pub(crate) fn input(width: f32) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1200.0))),
+            ..Default::default()
+        }
+    }
+
+    fn contrast(a: Color32, b: Color32) -> f64 {
+        fn l(c: Color32) -> f64 {
+            let lin = |v: u8| { let x = f64::from(v) / 255.0;
+                if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) } };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        }
+        (l(a).max(l(b)) + 0.05) / (l(a).min(l(b)) + 0.05)
+    }
+
+    #[test]
+    fn scoped_surface_badges_and_selected_chips_paint_contrasting_ink() {
+        use crate::theme::graphite as g;
+        use super::surface::{self, Tone};
+        for dark in [false, true] {
+            let ctx = context(dark);
+            let p = g::palette(&ctx);
+            let output = ctx.run_ui(input(900.0), |ui| g::scope(ui, |ui| {
+                surface::badge(ui, "Error 错误", Tone::Error);
+                surface::badge(ui, "Warning 警告", Tone::Warning);
+                surface::badge(ui, "Healthy 健康", Tone::Success);
+                surface::badge(ui, "Unknown 未知", Tone::Neutral);
+                surface::badge(ui, "Info 信息", Tone::Info);
+                surface::chip(ui, "Selected 已选", true);
+                surface::chip(ui, "Unselected 未选", false);
+                surface::choice(ui, true, "Selected option 已选项");
+            }));
+            for (label, ink) in [("Error 错误", p.red), ("Warning 警告", p.amber),
+                ("Healthy 健康", p.green), ("Unknown 未知", p.text_muted), ("Info 信息", p.blue),
+                ("Unselected 未选", p.text)] {
+                assert_ink(&output.shapes, label, ink);
+                assert!(contrast(ink, p.secondary) >= 4.5, "{label}");
+            }
+            assert_ink(&output.shapes, "Selected 已选", p.on_accent);
+            assert!(contrast(p.on_accent, p.primary) >= 4.5);
+            let selected_ink = if dark { p.text } else { p.on_accent };
+            let selected_fill = if dark { p.selected } else { p.primary };
+            assert_ink(&output.shapes, "Selected option 已选项", selected_ink);
+            assert!(contrast(selected_ink, selected_fill) >= 4.5);
+            assert_fill(&output.shapes, p.secondary);
+            assert_fill(&output.shapes, p.primary);
+        }
+    }
 }

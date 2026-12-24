@@ -588,6 +588,137 @@ fn known_usage(row: &ModelUsageDay, n: u64) -> String {
 
 // ── 任务分布 ─────────────────────────────────────────────────────────
 
+const TASK_TABLE_LIMIT: usize = 300;
+const TASK_TABLE_ROW_H: f32 = 30.0;
+const TASK_TABLE_GAP: f32 = 8.0;
+
+fn task_headers() -> [&'static str; 9] {
+    ["Agent", i18n::t("类型"), i18n::t("模型"), i18n::t("供应商"),
+        i18n::t("请求"), i18n::t("错误"), i18n::t("延迟"), "Token", i18n::t("最近")]
+}
+
+fn longest_task_text<'a>(rows: &[&'a TaskView], get: impl Fn(&'a TaskView) -> &'a str) -> &'a str {
+    rows.iter().map(|&r| get(r)).max_by_key(|s| s.len()).unwrap_or("")
+}
+
+// Align the same full values that the renderer displays. Search the bounded
+// row set for the longest numeric representation, rather than laying out every
+// row on every refresh. Long identifiers remain truncated with exact tooltips.
+fn task_column_minimums(ui: &Ui, rows: &[&TaskView]) -> [f32; 9] {
+    let measure = |s: &str, mono: bool| {
+        let font = if mono { egui::FontId::monospace(12.0) } else { egui::FontId::proportional(12.0) };
+        ui.painter().layout_no_wrap(s.to_owned(), font, egui::Color32::WHITE).size().x.ceil()
+    };
+    let headers = task_headers();
+    let mut widths = [0.0; 9];
+    for i in 0..9 {
+        widths[i] = (measure(headers[i], false) + 12.0).max(36.0);
+    }
+    for (i, text, floor, cap) in [
+        (0, longest_task_text(rows, |r| &r.agent), 110.0, 220.0),
+        (1, longest_task_text(rows, |r| &r.task_kind), 64.0, 130.0),
+        (2, longest_task_text(rows, |r| &r.model_id), 160.0, 340.0),
+        (3, longest_task_text(rows, |r| &r.provider), 112.0, 230.0),
+    ] {
+        widths[i] = widths[i].max((measure(text, false) + 16.0).clamp(floor, cap));
+    }
+    for (i, count) in [
+        (4, rows.iter().map(|r| r.request_count).max().unwrap_or(0)),
+        (5, rows.iter().map(|r| r.error_count).max().unwrap_or(0)),
+        (7, rows.iter().map(|r| r.prompt_tokens + r.completion_tokens).max().unwrap_or(0)),
+    ] {
+        let value = fmt_num(count);
+        widths[i] = widths[i].max(measure(&value, true) + 12.0);
+    }
+    let latency = rows.iter().map(|r| fmt_latency(Some(r.avg_latency_ms)))
+        .max_by_key(|s| s.len()).unwrap_or_else(|| "—".into());
+    widths[6] = widths[6].max(measure(&latency, true) + 12.0);
+    let recent = rows.iter().map(|r| ago(r.last_used_at))
+        .max_by_key(|s| s.len()).unwrap_or_else(|| "—".into());
+    widths[8] = widths[8].max((measure(&recent, false) + 12.0).clamp(84.0, 220.0));
+    // Quantize to avoid resetting deliberate column resizing for small
+    // fluctuations in content, e.g. the age text changing each minute.
+    widths.map(|w| (w / 8.0).ceil() * 8.0)
+}
+
+fn task_table_overhead() -> f32 {
+    TASK_TABLE_GAP * 8.0 + egui::style::ScrollStyle::solid().allocated_width() + 4.0
+}
+
+fn task_column_widths(minimums: [f32; 9], available: f32) -> [f32; 9] {
+    let content = minimums.iter().sum::<f32>() + task_table_overhead();
+    let extra = (available - content).max(0.0);
+    // Do not give all surplus width to "Recent". Prefer useful identity
+    // columns while leaving breathing room between right-aligned values.
+    const WEIGHTS: [f32; 9] = [1.2, 0.3, 2.0, 1.0, 0.5, 0.5, 0.4, 0.5, 0.6];
+    let sum = WEIGHTS.iter().sum::<f32>();
+    std::array::from_fn(|i| minimums[i] + extra * WEIGHTS[i] / sum)
+}
+
+fn task_cell_text(ui: &mut Ui, text: &str) {
+    ui.add(Label::new(RichText::new(text).size(12.0)).truncate()).on_hover_text(text);
+}
+
+fn task_number(ui: &mut Ui, value: String, color: egui::Color32) {
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.add(Label::new(RichText::new(&value).size(12.0).monospace().color(color)).truncate())
+            .on_hover_text(value);
+    });
+}
+
+fn task_results_table(ui: &mut Ui, rows: &[&TaskView], minimums: [f32; 9]) {
+    let widths = task_column_widths(minimums, ui.available_width());
+    let cols = widths.map(Column::initial);
+    let id = format!("ana_tasks_measured_v1|{}|{minimums:?}", i18n::is_zh());
+    compact_data_table(ui, &id, &cols, TASK_TABLE_ROW_H, rows.len(), 460.0)
+        .header(30.0, |mut h| {
+            for (index, title) in task_headers().into_iter().enumerate() {
+                h.col(|ui| {
+                    let label = RichText::new(title).size(12.0).strong().color(skin::color(ui, TEXT));
+                    if (4..=7).contains(&index) {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add(Label::new(label).truncate()).on_hover_text(title);
+                        });
+                    } else {
+                        ui.add(Label::new(label).truncate()).on_hover_text(title);
+                    }
+                });
+            }
+        })
+        .body(|body| {
+            body.rows(TASK_TABLE_ROW_H, rows.len(), |mut row| {
+                let t = rows[row.index()];
+                row.col(|ui| task_cell_text(ui, &t.agent));
+                row.col(|ui| {
+                    if t.task_kind.is_empty() {
+                        muted(ui, "—");
+                    } else {
+                        ui.scope(|ui| badge(ui, &t.task_kind)).response.on_hover_text(&t.task_kind);
+                    }
+                });
+                row.col(|ui| task_cell_text(ui, &t.model_id));
+                row.col(|ui| task_cell_text(ui, &t.provider));
+                row.col(|ui| {
+                    let color = skin::color(ui, TEXT);
+                    task_number(ui, fmt_num(t.request_count), color);
+                });
+                row.col(|ui| {
+                    let color = skin::color(ui, if t.error_count > 0 { RED } else { TEXT_MUTED });
+                    task_number(ui, fmt_num(t.error_count), color);
+                });
+                row.col(|ui| {
+                    let color = skin::color(ui, TEXT_MUTED);
+                    task_number(ui, fmt_latency(Some(t.avg_latency_ms)), color);
+                });
+                row.col(|ui| {
+                    let color = skin::color(ui, TEXT);
+                    task_number(ui, fmt_num(t.prompt_tokens + t.completion_tokens), color);
+                });
+                row.col(|ui| task_cell_text(ui, &ago(t.last_used_at)));
+            });
+        });
+}
+
 fn tab_tasks(ui: &mut Ui, tasks: Option<&Vec<TaskView>>, aui: &mut AnalyticsUi) {
     let all = tasks.map(|v| v.as_slice()).unwrap_or(&[]);
     let q = aui.search.trim().to_lowercase();
@@ -614,7 +745,7 @@ fn tab_tasks(ui: &mut Ui, tasks: Option<&Vec<TaskView>>, aui: &mut AnalyticsUi) 
         (i18n::t("任务记录"), display(all.len() as u64), i18n::t("条").into(), TEXT),
         (i18n::t("总请求"), display(req), i18n::t("次").into(), TEXT),
         (i18n::t("错误"), display(err), i18n::t("次").into(), if err > 0 { RED } else { TEXT_MUTED }),
-        ("token", display(tok), String::new(), TEXT),
+        ("Token", display(tok), String::new(), TEXT),
     ]);
     ui.add_space(12.0);
 
@@ -635,61 +766,22 @@ fn tab_tasks(ui: &mut Ui, tasks: Option<&Vec<TaskView>>, aui: &mut AnalyticsUi) 
             muted(ui, i18n::t("暂无任务记录（近 7 天）"));
             return;
         }
-        compact_data_table(
-            ui,
-            "ana_tasks",
-            &[Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::auto(), Column::remainder()],
-            30.0, list.len().min(300), 460.0,
-        )
-        .header(30.0, |mut h| {
-            for t in [
-                "Agent",
-                i18n::t("类型"),
-                i18n::t("模型"),
-                i18n::t("供应商"),
-                i18n::t("请求"),
-                i18n::t("错误"),
-                i18n::t("延迟"),
-                "token",
-                i18n::t("最近"),
-            ] {
-                h.col(|ui| {
-                    ui.label(RichText::new(t).size(12.0).strong().color(skin::color(ui, TEXT)));
+        let rows = &list[..list.len().min(TASK_TABLE_LIMIT)];
+        let minimums = task_column_minimums(ui, rows);
+        let required = minimums.iter().sum::<f32>() + task_table_overhead();
+        if ui.available_width() < required {
+            // Preserve all columns and full numbers. On narrow windows only
+            // this data panel scrolls horizontally; the page remains bounded.
+            egui::ScrollArea::horizontal()
+                .id_salt("ana_tasks_horizontal")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.set_width(required);
+                    task_results_table(ui, rows, minimums);
                 });
-            }
-        })
-        .body(|body| {
-            body.rows(30.0, list.len().min(300), |mut row| {
-                let t = list[row.index()];
-                row.col(|ui| {
-                    ui.add(Label::new(RichText::new(&t.agent).size(12.5)).truncate());
-                });
-                row.col(|ui| {
-                    if t.task_kind.is_empty() {
-                        muted(ui, "—");
-                    } else {
-                        badge(ui, &t.task_kind);
-                    }
-                });
-                row.col(|ui| {
-                    ui.add(Label::new(RichText::new(&t.model_id).size(11.5)).truncate());
-                });
-                row.col(|ui| {
-                    ui.add(Label::new(RichText::new(&t.provider).size(11.5)).truncate());
-                });
-                row.col(|ui| muted(ui, &fmt_num(t.request_count)));
-                row.col(|ui| {
-                    ui.label(
-                        RichText::new(fmt_num(t.error_count))
-                            .size(11.5)
-                            .color(skin::color(ui, if t.error_count > 0 { RED } else { TEXT_MUTED })),
-                    );
-                });
-                row.col(|ui| muted(ui, &fmt_latency(Some(t.avg_latency_ms))));
-                row.col(|ui| muted(ui, &fmt_num(t.prompt_tokens + t.completion_tokens)));
-                row.col(|ui| muted(ui, &ago(t.last_used_at)));
-            });
-        });
+        } else {
+            task_results_table(ui, rows, minimums);
+        }
     });
 }
 
@@ -927,6 +1019,97 @@ mod daily_model_render_tests {
         let mut words = Vec::new();
         for shape in &frame.shapes { text_from_shape(&shape.shape, &mut words); }
         words
+    }
+
+    #[test]
+    fn task_table_distributes_spare_width_and_keeps_measured_numeric_minima() {
+        let base = [128.0, 64.0, 160.0, 112.0, 120.0, 104.0, 80.0, 120.0, 88.0];
+        let required = base.iter().sum::<f32>() + task_table_overhead();
+        assert_eq!(task_column_widths(base, 500.0), base);
+        let wide = task_column_widths(base, 1600.0);
+        assert!(wide.iter().zip(base.iter()).all(|(actual, min)| actual >= min));
+        assert!((wide.iter().sum::<f32>() + task_table_overhead() - 1600.0).abs() < 0.01);
+        assert!(wide[2] - base[2] > wide[8] - base[8]);
+        assert!(required < 1600.0);
+    }
+
+    #[test]
+    fn measured_task_columns_fit_exact_billion_counts_in_both_themes() {
+        let task = TaskView {
+            agent: "fixture-agent-long".into(), task_kind: "chat".into(),
+            model_id: "fixture/long-distinct-model".into(), provider: "fixture-provider".into(),
+            request_count: 1_303_000_000, success_count: 1_302_000_000, error_count: 1_000_000,
+            avg_latency_ms: 130, prompt_tokens: 1_303_000_000, completion_tokens: 456_789,
+            last_used_at: None,
+        };
+        for dark in [false, true] {
+            for width in [500.0, 1600.0] {
+                let ctx = egui::Context::default();
+                crate::theme::apply_light(&ctx);
+                crate::theme::set_graphite(&ctx, dark);
+                let _ = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 1000.0))),
+                    ..Default::default()
+                }, |ui| {
+                    let min = task_column_minimums(ui, &[&task]);
+                    let width_of = |value: &str| ui.painter().layout_no_wrap(value.to_owned(),
+                        egui::FontId::monospace(12.0), egui::Color32::WHITE).size().x;
+                    assert!(min[4] >= width_of("1,303,000,000") + 4.0);
+                    assert!(min[5] >= width_of("1,000,000") + 4.0);
+                    assert!(min[7] >= width_of("1,303,456,789") + 4.0);
+                    let required = min.iter().sum::<f32>() + task_table_overhead();
+                    assert_eq!(ui.available_width() < required, width < 900.0);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn task_table_exact_counts_render_right_aligned_in_both_themes() {
+        use crate::dashboard_page::compact_layout_test_support as layout;
+        let first = TaskView {
+            agent: "first-agent".into(), task_kind: "chat".into(),
+            model_id: "fixture/first-model".into(), provider: "fixture-a".into(),
+            request_count: 1_303_000_001, success_count: 1_302_000_000, error_count: 1_000_001,
+            avg_latency_ms: 130, prompt_tokens: 1_303_000_000, completion_tokens: 456_789,
+            last_used_at: None,
+        };
+        let second = TaskView {
+            agent: "second-agent".into(), task_kind: "tool".into(),
+            model_id: "fixture/second-model".into(), provider: "fixture-b".into(),
+            request_count: 101, success_count: 99, error_count: 2,
+            avg_latency_ms: 170, prompt_tokens: 200, completion_tokens: 31,
+            last_used_at: None,
+        };
+        for dark in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::apply_light(&ctx);
+            crate::theme::set_graphite(&ctx, dark);
+            let render = || ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1600.0, 1000.0))),
+                ..Default::default()
+            }, |ui| {
+                crate::theme::graphite::scope(ui, |ui| {
+                    card(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let rows = [&first, &second];
+                        let min = task_column_minimums(ui, &rows);
+                        task_results_table(ui, &rows, min);
+                    });
+                });
+            });
+            let _ = render();
+            let frame = render();
+            let panel = layout::card(&frame.shapes, "first-agent", dark);
+            for (a, b) in [("1,303,000,001", "101"), ("1,000,001", "2"), ("1,303,456,789", "231")] {
+                let a = layout::text_in(&frame.shapes, a, Some(panel));
+                let b = layout::text_in(&frame.shapes, b, Some(panel));
+                assert!((a.right() - b.right()).abs() <= 2.0, "numeric right edge mismatch: {a:?} / {b:?}");
+                layout::in_card(panel, a);
+                layout::in_card(panel, b);
+            }
+            assert!(panel.height() < 160.0, "sparse task table expanded: {panel:?}");
+        }
     }
 
     #[test]

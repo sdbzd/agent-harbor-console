@@ -1173,3 +1173,16 @@ mod tests {
         assert!(check_failure(Component::Core).contains("Harbor Core"));
     }
 }
+
+
+// A fully in-memory, idle updater for synthetic Settings paint tests. Keeping
+// it test-only avoids reading/writing persisted preferences or starting a check.
+#[cfg(test)]
+pub(crate) fn idle_paint_fixture() -> UpdateUi {
+    UpdateUi {
+        prefs: Preferences { channel: Some(Channel::Stable), ..Preferences::default() },
+        checks: None, results: Vec::new(), history: Default::default(), staging: None,
+        staged: None, staged_candidate: None, confirm_install: false, message: None,
+        install_log_notice: None, auto: None, next_auto_check: None,
+    }
+}

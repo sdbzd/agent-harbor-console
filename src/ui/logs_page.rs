@@ -11,12 +11,13 @@
 use crate::kernel::i18n;
 use std::time::Instant;
 
-use egui::{Color32, RichText, Sense};
+use egui::{RichText, Sense};
 use egui_extras::Column;
 
 use crate::gateway::{LogEntryView, LogQuery, LogsView, LOG_LEVELS};
-use crate::theme;
-use crate::widgets;
+use crate::theme::graphite::{self, palette_for_ui};
+use crate::ui::trace_page::observation_skin as skin;
+use crate::widgets::{self, surface::{self, Tone}};
 
 /// 单次轮询的条数（网关侧再夹到 1000）。
 const POLL_LIMIT: usize = 200;
@@ -173,21 +174,12 @@ pub enum LogsAction {
     Reset,
 }
 
-fn level_color(level: &str) -> Color32 {
+fn level_tone(level: &str) -> Tone {
     match level {
-        "error" => theme::RED,
-        "warn" => theme::AMBER,
-        "debug" => theme::GRAY,
-        _ => theme::BLUE,
-    }
-}
-
-fn level_bg(level: &str) -> Color32 {
-    match level {
-        "error" => Color32::from_rgb(0xFE, 0xE2, 0xE2),
-        "warn" => Color32::from_rgb(0xFE, 0xF3, 0xC7),
-        "debug" => Color32::from_rgb(0xF1, 0xF1, 0xF1),
-        _ => Color32::from_rgb(0xDB, 0xEA, 0xFE),
+        "error" => Tone::Error,
+        "warn" => Tone::Warning,
+        "debug" => Tone::Neutral,
+        _ => Tone::Info,
     }
 }
 
@@ -220,35 +212,27 @@ fn fmt_day(ms: i64) -> String {
         .unwrap_or_default()
 }
 
-fn small_button(ui: &mut egui::Ui, label: &str, fill: Color32) -> egui::Response {
-    ui.add(
-        egui::Button::new(RichText::new(label).small().color(if fill == theme::SECONDARY {
-            theme::TEXT
-        } else {
-            Color32::WHITE
-        }))
-        .fill(fill)
-        .stroke(egui::Stroke::NONE)
-        .corner_radius(egui::CornerRadius::same(6)),
-    )
+pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
+    graphite::page(ui, |ui| show_surface(ui, state))
 }
 
-pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
+fn show_surface(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
+    let p = palette_for_ui(ui);
     let mut action = LogsAction::None;
 
     widgets::page_frame(ui).show(ui, |ui| {
-        widgets::page_header(
+        skin::page_header(
             ui,
             i18n::t("日志"),
             i18n::t("网关 tracing 事件流 · 环形缓冲最近 2000 条 · 每 2 秒增量拉取"),
             |ui| {
-                if small_button(ui, if state.paused { i18n::t("继续") } else { i18n::t("暂停") }, theme::SECONDARY).clicked() {
+                if surface::small_button(ui, if state.paused { i18n::t("继续") } else { i18n::t("暂停") }).clicked() {
                     state.paused = !state.paused;
                 }
-                if small_button(ui, i18n::t("刷新"), theme::SECONDARY).clicked() {
+                if surface::small_button(ui, i18n::t("刷新")).clicked() {
                     action = LogsAction::Poll;
                 }
-                if ui.add_enabled_ui(!state.loading, |ui| small_button(ui, i18n::t("清空本地"), theme::SECONDARY)).inner.clicked() {
+                if ui.add_enabled_ui(!state.loading, |ui| surface::small_button(ui, i18n::t("清空本地"))).inner.clicked() {
                     state.entries.clear();
                     state.expanded = None;
                 }
@@ -258,11 +242,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
 
         // ── 筛选条 ──
         let mut changed = false;
-        widgets::section_card(ui, |ui| {
+        skin::section_card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             for (i, level) in LOG_LEVELS.iter().enumerate() {
                 let text = format!("{} {}", level_label(level), widgets::fmt_num(state.counts[i]));
-                if widgets::chip(ui, &text, state.active[i]).clicked() {
+                if surface::chip(ui, &text, state.active[i]).clicked() {
                     // The server interprets an empty levels list as its default filter.
                     // Keep at least one level selected so UI and request agree.
                     if !state.active[i] || state.active.iter().filter(|&&v| v).count() > 1 {
@@ -283,7 +267,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
                 changed = true;
             }
             ui.add_space(6.0);
-            if widgets::select_opt(
+            if surface::select_opt(
                 ui,
                 "logs_prov",
                 120.0,
@@ -293,7 +277,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
             ) {
                 changed = true;
             }
-            if widgets::select_opt(
+            if surface::select_opt(
                 ui,
                 "logs_event",
                 140.0,
@@ -312,12 +296,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
         if let Some(id) = state.request_id.clone() {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(format!("request_id: {id}")).monospace().small());
-                if widgets::outline_button(ui, i18n::t("清除请求关联")).clicked() {
+                if skin::outline_button(ui, i18n::t("清除请求关联")).clicked() {
                     state.request_id = None;
                     action = LogsAction::Reset;
                 }
             });
-            widgets::muted(ui, i18n::t("按结构化请求ID精确匹配；每次最多扫描网关返回的1000条近期日志，不含磁盘历史。"));
+            skin::muted(ui, i18n::t("按结构化请求ID精确匹配；每次最多扫描网关返回的1000条近期日志，不含磁盘历史。"));
         }
 
         ui.add_space(6.0);
@@ -335,10 +319,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
             if let Some(t) = state.last_poll {
                 parts.push(i18n::tf("{} 秒前", &[&t.elapsed().as_secs()]));
             }
-            widgets::muted(ui, &parts.join(" · "));
+            skin::muted(ui, &parts.join(" · "));
             if let Some(e) = &state.err {
                 ui.add_space(6.0);
-                widgets::status_text(ui, e, theme::RED);
+                surface::status(ui, e, Tone::Error);
             }
         });
         ui.add_space(8.0);
@@ -346,7 +330,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
         // ── 表格（最新在上）──
         let rows: Vec<&LogEntryView> = state.entries.iter().rev().collect();
         if rows.is_empty() {
-            widgets::empty_state(
+            surface::empty_state(
                 ui,
                 i18n::t("暂无日志"),
                 if state.request_id.is_some() {
@@ -377,7 +361,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
         .header(28.0, |mut h| {
             for t in [i18n::t("时间"), i18n::t("级别"), i18n::t("来源"), i18n::t("渠道"), i18n::t("消息")] {
                 h.col(|ui| {
-                    ui.label(RichText::new(t).size(12.0).strong().color(theme::TEXT));
+                    ui.label(RichText::new(t).size(12.0).strong().color(p.text));
                 });
             }
         })
@@ -389,32 +373,27 @@ pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
                         RichText::new(fmt_ts(e.ts_ms))
                             .size(11.5)
                             .monospace()
-                            .color(theme::TEXT_MUTED),
+                            .color(p.text_muted),
                     );
                 });
                 row.col(|ui| {
-                    widgets::badge_color(
-                        ui,
-                        &e.level.to_uppercase(),
-                        level_bg(&e.level),
-                        level_color(&e.level),
-                    );
+                    surface::badge(ui, &e.level.to_uppercase(), level_tone(&e.level));
                 });
                 row.col(|ui| {
                     ui.label(
                         RichText::new(widgets::short(&e.source, 22))
                             .size(11.5)
-                            .color(theme::TEXT_MUTED),
+                            .color(p.text_muted),
                     )
                     .on_hover_text(&e.source);
                 });
                 row.col(|ui| {
                     match e.fields.get("provider").and_then(|v| v.as_str()) {
-                        Some(p) => {
-                            ui.label(RichText::new(p).size(11.5).color(theme::TEXT));
+                        Some(provider) => {
+                            ui.label(RichText::new(provider).size(11.5).color(p.text));
                         }
                         None => {
-                            ui.label(RichText::new("—").size(11.5).color(theme::TEXT_MUTED));
+                            ui.label(RichText::new("—").size(11.5).color(p.text_muted));
                         }
                     }
                 });
@@ -442,9 +421,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
         if let Some(id) = state.expanded {
             if let Some(e) = rows.iter().find(|e| e.id == id) {
                 ui.add_space(6.0);
-                widgets::card(ui, |ui| {
+                skin::card(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    widgets::section_title(
+                    skin::section_title(
                         ui,
                         &format!("#{} · {} · {}", e.id, e.level, fmt_day(e.ts_ms)),
                         &fmt_ts(e.ts_ms),
@@ -452,7 +431,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
                     ui.add_space(4.0);
                     ui.label(RichText::new(&e.message).size(12.5));
                     ui.add_space(4.0);
-                    widgets::kv(ui, i18n::t("来源"), &e.source);
+                    skin::kv(ui, i18n::t("来源"), &e.source);
                     if !e.fields.is_empty() {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
@@ -461,7 +440,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut LogsState) -> LogsAction {
                                     Some(s) => format!("{k} = {s}"),
                                     None => format!("{k} = {v}"),
                                 };
-                                widgets::chip(ui, &text, false);
+                                surface::chip(ui, &text, false);
                             }
                         });
                     }
@@ -500,5 +479,35 @@ mod request_correlation_tests {
         assert_eq!(state.next_id, 4);
         state.apply(LogsView { entries: vec![entry(5, Some("req-1"))], next_id: 5, ..Default::default() });
         assert_eq!(state.entries.len(), 2);
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn logs_entire_surface_preserves_rows_correlation_and_paints_severity_in_both_modes() {
+    use crate::ui::widgets::surface_paint_test_support as paint;
+    for dark in [false, true] {
+        let ctx = paint::context(dark);
+        let p = graphite::palette(&ctx);
+        let mut state = LogsState::default();
+        state.focus_request("scope-fixture".into());
+        let mut row = LogEntryView { id: 7, message: "Visible log fixture".into(), level: "error".into(), ..Default::default() };
+        row.fields.insert("request_id".into(), serde_json::json!("scope-fixture"));
+        row.fields.insert("provider".into(), serde_json::json!("fixture-provider"));
+        state.apply(LogsView { entries: vec![row], next_id: 8, ..Default::default() });
+        for width in [900.0, 1600.0] {
+            let output = ctx.run_ui(paint::input(width), |ui| {
+                assert!(matches!(show(ui, &mut state), LogsAction::None));
+                assert_eq!(palette_for_ui(ui).card, crate::theme::CARD);
+            });
+            paint::assert_ink(&output.shapes, "ERROR", p.red);
+            paint::assert_ink(&output.shapes, "fixture-provider", p.text);
+            paint::assert_fill(&output.shapes, p.card);
+            assert_eq!(state.entries.len(), 1);
+            assert_eq!(state.next_id, 8);
+            assert_eq!(state.request_id.as_deref(), Some("scope-fixture"));
+            assert_eq!(state.active, [true; 4]);
+        }
     }
 }

@@ -10,7 +10,9 @@ use crate::kernel::i18n;
 use crate::gateway;
 use crate::gateway::StrategyView;
 use crate::preset_store::{self, Preset};
-use crate::theme::*;
+use crate::theme::graphite::{self, palette_for_ui};
+use crate::ui::trace_page::observation_skin as skin;
+use crate::widgets::surface::{self, Tone};
 use crate::widgets::*;
 use egui::containers::scroll_area::ScrollBarVisibility;
 use egui::ScrollArea;
@@ -148,14 +150,40 @@ fn pct(w: f64, total: f64) -> String {
     }
 }
 
-fn score_color(v: f64) -> Color32 {
-    if v >= 0.5 {
-        GREEN
-    } else if v >= 0.2 {
-        AMBER
-    } else {
-        RED
-    }
+fn score_tone(v: f64) -> Tone {
+    if v >= 0.5 { Tone::Success }
+    else if v >= 0.2 { Tone::Warning }
+    else { Tone::Error }
+}
+
+fn strategy_ghost(ui: &mut Ui, label: &str) -> egui::Response {
+    let p = palette_for_ui(ui);
+    ui.add(egui::Button::new(RichText::new(label).small().color(p.text_muted))
+        .fill(Color32::TRANSPARENT).stroke(Stroke::NONE))
+}
+
+// The legacy axis widget's fixed light track is not safe in a scoped dark
+// page. Keep its exact numeric formatter, slot geometry and spacing.
+fn strategy_axis(ui: &mut Ui, value: f64, ink: Color32) {
+    let p = palette_for_ui(ui);
+    let v = value.clamp(0.0, 1.0) as f32;
+    let text = format!("{v:.2}");
+    let font = egui::FontId::proportional(11.0);
+    let text_w = ui.painter().layout_no_wrap(text.clone(), font.clone(), p.text_muted).size().x;
+    let gap = 6.0;
+    let bar_w = (ui.available_width() - text_w - gap).max(8.0);
+    no_spacing(ui);
+    ui.horizontal(|ui| {
+        no_spacing(ui);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(bar_w, 16.0), Sense::hover());
+        let track = egui::Rect::from_min_size(
+            egui::pos2(rect.left(), rect.center().y - 3.0), egui::vec2(rect.width(), 6.0));
+        ui.painter().rect_filled(track, 3.0, p.border);
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(track.min, egui::vec2(track.width() * v, 6.0)), 3.0, ink);
+        ui.add_space(gap);
+        ui.add(Label::new(RichText::new(text).font(font).color(p.text_muted)));
+    });
 }
 
 /// 表头点击：见 `StrategyUi::toggle_sort`（已迁入网格表头）
@@ -169,6 +197,19 @@ pub fn show(
     fb: &mut FallbacksState,
     catalog: &[gateway::ModelView],
 ) -> (StrategyAction, FallbacksAction) {
+    graphite::page(ui, |ui| show_surface(ui, strat, loading, err, spui, fb, catalog))
+}
+
+fn show_surface(
+    ui: &mut Ui,
+    strat: Option<&StrategyView>,
+    loading: bool,
+    err: Option<&String>,
+    spui: &mut StrategyUi,
+    fb: &mut FallbacksState,
+    catalog: &[gateway::ModelView],
+) -> (StrategyAction, FallbacksAction) {
+    let palette = palette_for_ui(ui);
     let mut act = StrategyAction::None;
     let mut fb_act = FallbacksAction::None;
     // 借用隔离：应用/取消点击在闭包内置位，卡片段外统一改 spui.draft
@@ -187,40 +228,40 @@ pub fn show(
                 .auto_shrink([false, false])
                 .scroll_bar_visibility(ScrollBarVisibility::AlwaysVisible)
                 .show(ui, |ui| {
-                    page_header(
+                    skin::page_header(
                         ui,
                         i18n::t("策略"),
                         i18n::t("评分路由：同一模型的多个渠道谁先上，这里看、这里调"),
                         |ui| {
-                            if ghost(ui, i18n::t("刷新")).clicked() {
+                            if strategy_ghost(ui, i18n::t("刷新")).clicked() {
                                 act = StrategyAction::Refresh;
                             }
                         },
                     );
 
                     if let Some(e) = err {
-                        card(ui, |ui| {
-                            status_text(ui, e, RED);
+                        skin::card(ui, |ui| {
+                            surface::status(ui, e, Tone::Error);
                         });
                         return;
                     }
                     if loading && strat.is_none() {
-                        card(ui, |ui| {
-                            muted(ui, i18n::t("加载中…"));
+                        skin::card(ui, |ui| {
+                            skin::muted(ui, i18n::t("加载中…"));
                         });
                         return;
                     }
                     let Some(v) = strat else {
-                        card(ui, |ui| {
-                            muted(ui, i18n::t("暂无数据"));
+                        skin::card(ui, |ui| {
+                            skin::muted(ui, i18n::t("暂无数据"));
                         });
                         return;
                     };
 
                     // ── 卡片 1：路由策略与权重 ─────────────────────────────
-                    card(ui, |ui| {
+                    skin::card(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        section_title(
+                        skin::section_title(
                             ui,
                             i18n::t("路由策略与权重"),
                             i18n::t("改动立即生效并落盘；config.yaml 为缺省，UI 调整优先"),
@@ -233,7 +274,7 @@ pub fn show(
                                 .iter()
                                 .position(|s| *s == d.strategy)
                                 .unwrap_or(0);
-                            let picked = segmented(ui, &STRATEGIES, active);
+                            let picked = skin::segmented(ui, &STRATEGIES, active);
                             d.strategy = STRATEGIES[picked].to_string();
                             ui.add_space(10.0);
 
@@ -248,18 +289,18 @@ pub fn show(
                             let mut all: Vec<Preset> = spui.presets.clone();
                             all.extend(preset_store::builtin_presets());
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(i18n::t("预设")).size(13.0).color(TEXT_MUTED));
+                                ui.label(RichText::new(i18n::t("预设")).size(13.0).color(palette.text_muted));
                                 for (i, p) in all.iter().enumerate() {
                                     let on = p.matches(
                                         d.w_rel, d.w_spd, d.w_int, d.min_rel, d.penalty,
                                     );
                                     let label = format!("{} {}", p.name, p.summary());
-                                    if chip(ui, &label, on).on_hover_text(p.tip()).clicked() {
+                                    if surface::chip(ui, &label, on).on_hover_text(p.tip()).clicked() {
                                         apply = Some(p.clone());
                                     }
                                     // 自定义预设可删；内置预设不给删除按钮
                                     if i < custom_count
-                                        && ghost(ui, "×").on_hover_text(i18n::t("删除这个预设")).clicked()
+                                        && strategy_ghost(ui, "×").on_hover_text(i18n::t("删除这个预设")).clicked()
                                     {
                                         del = Some(i);
                                     }
@@ -332,7 +373,7 @@ pub fn show(
                             // ── 2026-11-12 用户要求「或则新命名策略」：把当前这组参数存成
                             //    自定义预设。只写控制台本地 presets.json，不碰网关配置。
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(i18n::t("保存为")).size(13.0).color(TEXT_MUTED));
+                                ui.label(RichText::new(i18n::t("保存为")).size(13.0).color(palette.text_muted));
                                 ui.add(
                                     egui::TextEdit::singleline(&mut spui.preset_name)
                                         .desired_width(160.0)
@@ -357,15 +398,15 @@ pub fn show(
                                     );
                                     spui.preset_name.clear();
                                 }
-                                muted(ui, i18n::t("预设只改这组参数，不落盘；点「应用」才生效"));
+                                skin::muted(ui, i18n::t("预设只改这组参数，不落盘；点「应用」才生效"));
                             });
                             if let Some(n) = &spui.note {
-                                muted(ui, n);
+                                skin::muted(ui, n);
                             }
                             ui.add_space(8.0);
 
                             ui.horizontal(|ui| {
-                                if primary_button(ui, i18n::t("应用")).clicked() {
+                                if skin::primary_button(ui, i18n::t("应用")).clicked() {
                                     staged = Some(serde_json::json!({
                                         "strategy": d.strategy,
                                         "scoring": {
@@ -378,10 +419,10 @@ pub fn show(
                                         }
                                     }));
                                 }
-                                if ghost(ui, i18n::t("取消")).clicked() {
+                                if strategy_ghost(ui, i18n::t("取消")).clicked() {
                                     cancel = true;
                                 }
-                                muted(ui, i18n::t("滑块彼此独立, 占比会自动平衡至 100%"));
+                                skin::muted(ui, i18n::t("滑块彼此独立, 占比会自动平衡至 100%"));
                             });
                         } else {
                             // 展示态：当前生效策略 + 权重占比 + 调整入口
@@ -395,20 +436,11 @@ pub fn show(
                                     .size(13.5),
                                 );
                                 if v.strategy_config != v.strategy_effective {
-                                    badge_color(
-                                        ui,
-                                        &i18n::tf("config 缺省：{}", &[&strategy_label(&v.strategy_config)]),
-                                        Color32::from_rgb(245, 245, 245),
-                                        Color32::from_rgb(120, 120, 120),
-                                    );
+                                    surface::badge(ui,
+                                        &i18n::tf("config 缺省：{}", &[&strategy_label(&v.strategy_config)]), Tone::Neutral);
                                 }
                                 if !v.enabled {
-                                    badge_color(
-                                        ui,
-                                        i18n::t("评分未启用"),
-                                        Color32::from_rgb(255, 243, 205),
-                                        Color32::from_rgb(133, 100, 4),
-                                    );
+                                    surface::badge(ui, i18n::t("评分未启用"), Tone::Warning);
                                 }
                             });
                             ui.add_space(6.0);
@@ -416,11 +448,11 @@ pub fn show(
                                 (v.weight_reliability + v.weight_speed + v.weight_intelligence)
                                     .max(1e-9);
                             ui.horizontal(|ui| {
-                                muted(
+                                skin::muted(
                                     ui,
                                     &i18n::tf("权重  稳定 {} · 速度 {} · 智能 {}", &[&pct(v.weight_reliability, total), &pct(v.weight_speed, total), &pct(v.weight_intelligence, total)]),
                                 );
-                                muted(
+                                skin::muted(
                                     ui,
                                     &i18n::tf(
                                         "· 门槛 {} · 惩罚尺度 {}",
@@ -429,22 +461,22 @@ pub fn show(
                                 );
                             });
                             ui.add_space(6.0);
-                            if outline_button(ui, i18n::t("调整")).clicked() {
+                            if skin::outline_button(ui, i18n::t("调整")).clicked() {
                                 spui.draft = Some(Draft::from_view(v));
                             }
                         }
                     });
 
                     // ── 卡片 2：评分榜 ────────────────────────────────────
-                    card(ui, |ui| {
+                    skin::card(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        section_title(
+                        skin::section_title(
                             ui,
                             &i18n::tf("评分快照（{} 条）", &[&v.entries.len()]),
                             i18n::t("综合分 = 加权均值(可靠,速度,智能) × 配额余量 × 错误惩罚；每 60s 刷新"),
                         );
                         if v.entries.is_empty() {
-                            muted(ui, i18n::t("暂无评分数据——首次统计窗口（约 60s）后出现"));
+                            skin::muted(ui, i18n::t("暂无评分数据——首次统计窗口（约 60s）后出现"));
                             return;
                         }
 
@@ -462,7 +494,7 @@ pub fn show(
                         // ── 筛选行 ──
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            select_opt(
+                            surface::select_opt(
                                 ui,
                                 "strategy_provider_filter",
                                 168.0,
@@ -471,7 +503,7 @@ pub fn show(
                                 i18n::t("全部渠道"),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                muted(
+                                skin::muted(
                                     ui,
                                     &i18n::tf("{} 个渠道 · 共 {} 条", &[&providers.len(), &v.entries.len()]),
                                 );
@@ -526,7 +558,7 @@ pub fn show(
                         });
 
                         if rows.is_empty() {
-                            empty_state(ui, i18n::t("该渠道没有评分条目"), i18n::t("把渠道下拉切回「全部」"));
+                            surface::empty_state(ui, i18n::t("该渠道没有评分条目"), i18n::t("把渠道下拉切回「全部」"));
                             return;
                         }
 
@@ -578,16 +610,16 @@ pub fn show(
                                 let text = RichText::new(format!("{label}{arrow}"))
                                     .size(11.5)
                                     .color(if sort_idx == Some(i) {
-                                        TEXT
+                                        palette.text
                                     } else {
-                                        TEXT_MUTED
+                                        palette.text_muted
                                     });
                                 let (_, resp) = header.col(|ui| {
                                     let r = ui.max_rect();
                                     ui.painter().hline(
                                         r.x_range(),
                                         r.bottom() - 0.5,
-                                        Stroke::new(1.0_f32, BORDER),
+                                        Stroke::new(1.0_f32, palette.border),
                                     );
                                     ui.label(text);
                                 });
@@ -606,27 +638,23 @@ pub fn show(
                                     ui.label(
                                         RichText::new(format!("{}", i + 1))
                                             .size(11.0)
-                                            .color(TEXT_MUTED),
+                                            .color(palette.text_muted),
                                     );
                                 });
                                 row.col(|ui| {
                                     ui.add(
-                                        Label::new(RichText::new(&e.model).size(12.5).color(TEXT))
+                                        Label::new(RichText::new(&e.model).size(12.5).color(palette.text))
                                             .truncate(),
                                     );
                                 });
-                                row.col(|ui| badge(ui, &e.provider));
+                                row.col(|ui| surface::badge(ui, &e.provider, Tone::Neutral));
                                 row.col(|ui| {
-                                    status_text(
-                                        ui,
-                                        &format!("{:.3}", e.score),
-                                        score_color(e.score),
-                                    )
+                                    surface::status(ui, &format!("{:.3}", e.score), score_tone(e.score))
                                 });
-                                row.col(|ui| axis_bar(ui, e.reliability, GREEN));
-                                row.col(|ui| axis_bar(ui, e.speed, GREEN));
-                                row.col(|ui| axis_bar(ui, e.headroom, GREEN));
-                                row.col(|ui| axis_bar(ui, e.penalty, AMBER));
+                                row.col(|ui| strategy_axis(ui, e.reliability, palette.green));
+                                row.col(|ui| strategy_axis(ui, e.speed, palette.green));
+                                row.col(|ui| strategy_axis(ui, e.headroom, palette.green));
+                                row.col(|ui| strategy_axis(ui, e.penalty, palette.amber));
                             });
                         });
 
@@ -776,17 +804,18 @@ fn is_enabled(catalog: &[gateway::ModelView], provider: &str, model: &str) -> bo
 
 /// 下拉：模型列表（带滚动，避免几百条撑爆）
 fn model_combo(ui: &mut Ui, id: &str, cur: &mut String, models: &[String], width: f32, hint: &str) {
+    let palette = palette_for_ui(ui);
     let label = if cur.is_empty() { hint.to_string() } else { cur.clone() };
     egui::ComboBox::from_id_salt(id)
         .width(width)
-        .selected_text(RichText::new(label).size(11.5).color(TEXT))
+        .selected_text(RichText::new(label).size(11.5).color(palette.text))
         .show_ui(ui, |ui| {
             ui.set_min_width(width.max(200.0));
             egui::ScrollArea::vertical()
                 .max_height(260.0)
                 .show(ui, |ui| {
                     for m in models {
-                        if ui.selectable_label(cur == m, m).clicked() {
+                        if surface::choice(ui, cur == m, m).clicked() {
                             *cur = m.clone();
                         }
                     }
@@ -800,15 +829,16 @@ pub fn fallbacks_section(
     st: &mut FallbacksState,
     catalog: &[gateway::ModelView],
 ) -> FallbacksAction {
+    let palette = palette_for_ui(ui);
     let mut act = FallbacksAction::None;
     let (all_models, providers, by_provider) = catalog_index(catalog);
     ui.add_space(10.0);
-    section_title(
+    skin::section_title(
         ui,
         i18n::t("兜底模型规则"),
         i18n::t("主模型全渠道失败后按顺序换模型；候选只从「已启用」模型里选，未启用不会生效（不会绕过白名单）"),
     );
-    crate::widgets::section_card(ui, |ui| {
+    skin::section_card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(!st.loading && !st.saving, egui::Button::new(i18n::t("重新加载"))).clicked() {
                 act = FallbacksAction::Load;
@@ -818,16 +848,16 @@ pub fn fallbacks_section(
             }
             if st.loading || st.saving {
                 ui.spinner();
-                ui.label(RichText::new(if st.saving { i18n::t("保存中…") } else { i18n::t("加载中…") }).color(TEXT_MUTED));
+                ui.label(RichText::new(if st.saving { i18n::t("保存中…") } else { i18n::t("加载中…") }).color(palette.text_muted));
             }
             if let Some(e) = &st.err {
-                ui.label(RichText::new(e).color(RED));
+                ui.label(RichText::new(e).color(palette.red));
             }
             if let Some(s) = &st.saved {
-                ui.label(RichText::new(s).color(GREEN));
+                ui.label(RichText::new(s).color(palette.green));
             }
             if catalog.is_empty() {
-                ui.label(RichText::new(i18n::t("（模型目录未就绪，稍后重试）")).color(TEXT_MUTED));
+                ui.label(RichText::new(i18n::t("（模型目录未就绪，稍后重试）")).color(palette.text_muted));
             }
         });
         ui.add_space(6.0);
@@ -839,7 +869,7 @@ pub fn fallbacks_section(
         if st.rows.is_empty() {
             ui.label(
                 RichText::new(i18n::t("尚未配置兜底规则（点「重新加载」从网关读取，或「添加规则」）"))
-                    .color(TEXT_MUTED),
+                    .color(palette.text_muted),
             );
         }
 
@@ -853,8 +883,8 @@ pub fn fallbacks_section(
 
         for (i, row) in st.rows.iter_mut().enumerate() {
             let card = Frame::new()
-                .fill(BG)
-                .stroke(Stroke::new(1.0_f32, BORDER))
+                .fill(palette.bg)
+                .stroke(Stroke::new(1.0_f32, palette.border))
                 .corner_radius(8.0)
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
@@ -867,7 +897,7 @@ pub fn fallbacks_section(
                                 ui.label(
                                     RichText::new(ph::DOTS_SIX_VERTICAL)
                                         .size(12.0)
-                                        .color(TEXT_MUTED),
+                                        .color(palette.text_muted),
                                 )
                                 .on_hover_text(i18n::t("拖拽排序"));
                             })
@@ -875,7 +905,7 @@ pub fn fallbacks_section(
                         if rule_grip.dragged() {
                             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
                         }
-                        ui.label(RichText::new(i18n::t("触发模型")).color(TEXT_MUTED));
+                        ui.label(RichText::new(i18n::t("触发模型")).color(palette.text_muted));
                         model_combo(
                             ui,
                             &format!("fb_trigger_{i}"),
@@ -887,9 +917,9 @@ pub fn fallbacks_section(
                         if !row.trigger.is_empty()
                             && !all_models.iter().any(|m| m == &row.trigger)
                         {
-                            ui.label(RichText::new(i18n::t("未启用")).size(11.0).color(RED));
+                            ui.label(RichText::new(i18n::t("未启用")).size(11.0).color(palette.red));
                         }
-                        ui.label(RichText::new("→").color(TEXT_MUTED));
+                        ui.label(RichText::new("→").color(palette.text_muted));
                         if ui.small_button(i18n::t("删除规则")).clicked() {
                             remove_row = Some(i);
                         }
@@ -903,7 +933,7 @@ pub fn fallbacks_section(
                                     ui.label(
                                         RichText::new(ph::DOTS_SIX_VERTICAL)
                                             .size(11.0)
-                                            .color(TEXT_MUTED),
+                                            .color(palette.text_muted),
                                     )
                                     .on_hover_text(i18n::t("拖拽排序"));
                                 })
@@ -911,7 +941,7 @@ pub fn fallbacks_section(
                             if grip.dragged() {
                                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
                             }
-                            ui.label(RichText::new(format!("#{}", j + 1)).color(TEXT_MUTED));
+                            ui.label(RichText::new(format!("#{}", j + 1)).color(palette.text_muted));
                             // 渠道
                             egui::ComboBox::from_id_salt(format!("fb_prov_{i}_{j}"))
                                 .width((rule_w * 0.22).clamp(100.0, 220.0))
@@ -922,12 +952,12 @@ pub fn fallbacks_section(
                                         cand.provider.clone()
                                     })
                                     .size(11.5)
-                                    .color(TEXT),
+                                    .color(palette.text),
                                 )
                                 .show_ui(ui, |ui| {
                                     ui.set_min_width(200.0);
                                     for p in &providers {
-                                        if ui.selectable_label(&cand.provider == p, p).clicked() {
+                                        if surface::choice(ui, &cand.provider == p, p).clicked() {
                                             cand.provider = p.clone();
                                             // 换渠道后旧模型多半不属于该渠道，清空待重选
                                             cand.model.clear();
@@ -961,7 +991,7 @@ pub fn fallbacks_section(
                                 && !cand.model.is_empty()
                                 && !is_enabled(catalog, &cand.provider, &cand.model)
                             {
-                                ui.label(RichText::new(i18n::t("未启用")).size(11.0).color(RED));
+                                ui.label(RichText::new(i18n::t("未启用")).size(11.0).color(palette.red));
                             }
                             if ui.add_enabled(st.archive_error.is_none() && st.archive_path.is_some()
                                 && !row.trigger.is_empty() && !cand.model.is_empty(),
@@ -982,7 +1012,7 @@ pub fn fallbacks_section(
                             cand_row.response.dnd_hover_payload::<(usize, usize)>(),
                         ) {
                             let rect = cand_row.response.rect;
-                            let stroke = Stroke::new(2.0_f32, BLUE);
+                            let stroke = Stroke::new(2.0_f32, palette.blue);
                             let insert_at = if pointer.y < rect.center().y {
                                 ui.painter().hline(rect.x_range(), rect.top(), stroke);
                                 j
@@ -1010,7 +1040,7 @@ pub fn fallbacks_section(
                 card.response.dnd_hover_payload::<usize>(),
             ) {
                 let rect = card.response.rect;
-                let stroke = Stroke::new(2.0_f32, BLUE);
+                let stroke = Stroke::new(2.0_f32, palette.blue);
                 let insert_at = if pointer.y < rect.center().y {
                     ui.painter().hline(rect.x_range(), rect.top(), stroke);
                     i
@@ -1100,14 +1130,14 @@ pub fn fallbacks_section(
 
         ui.add_space(4.0);
         if let Some(e) = &st.archive_error {
-            ui.label(RichText::new(e).color(RED));
+            ui.label(RichText::new(e).color(palette.red));
         }
         let mut restore = None;
         let mut forget = None;
         for (idx, item) in st.suspended.iter().enumerate() {
             if st.is_active(item) { continue; }
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(i18n::t("已停用")).color(TEXT_MUTED));
+                ui.label(RichText::new(i18n::t("已停用")).color(palette.text_muted));
                 ui.label(format!("{} → {}/{}", item.trigger, item.alias.provider, item.alias.model));
                 if ui.small_button(i18n::t("启用")).clicked() { restore = Some(idx); }
                 if ui.small_button(i18n::t("删除")).clicked() { forget = Some(idx); }
@@ -1144,4 +1174,60 @@ pub fn fallbacks_section(
         }
     });
     act
+}
+
+
+#[cfg(test)]
+mod scoped_strategy_theme_tests {
+    use super::*;
+    use crate::widgets::surface_paint_test_support as paint;
+
+    #[test]
+    fn strategy_scoped_theme_paints_score_axes_and_disabled_fallback_without_mutation() {
+        for dark in [false,true] {
+            for width in [1600.0,900.0] {
+                for count in [1usize,24] {
+                    let ctx=paint::context(dark);
+                    let p=graphite::palette(&ctx);
+                    let mut spui=StrategyUi{draft:None,provider:None,sort:SortKey::Score,sort_asc:false,
+                        presets:Vec::new(),preset_name:String::new(),active_preset:None,note:None};
+                    let mut fb=FallbacksState{loaded:true,rows:vec![FallbackRow{
+                        trigger:"trigger-model".into(),chain:vec![gateway::FallbackAlias{
+                            provider:"fixture-p".into(),model:"missing-model".into()}]}],..Default::default()};
+                    let catalog=vec![gateway::ModelView{provider:"fixture-p".into(),model:"trigger-model".into(),
+                        enabled:true,..Default::default()}];
+                    let v=StrategyView{strategy_effective:"scored".into(),strategy_config:"round_robin".into(),
+                        enabled:false,weight_reliability:0.5,weight_speed:0.3,weight_intelligence:0.2,
+                        min_reliability:0.1,penalty_scale:100.0,
+                        entries:(0..count).map(|n| gateway::StrategyEntryView{
+                            provider:format!("score-p-{n:02}"),model:format!("score-m-{n:02}"),
+                            score:if n==0 {0.901} else {0.1},reliability:0.12,speed:0.34,
+                            headroom:0.56,penalty:0.78,..Default::default()}).collect()};
+                    let mut render=||ctx.run_ui(egui::RawInput{
+                        screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,1600.0))),
+                        ..Default::default()
+                    },|ui| {
+                        let before=graphite::is_graphite_ui(ui);
+                        let (action,fb_action)=show(ui,Some(&v),false,None,&mut spui,&mut fb,&catalog);
+                        assert!(matches!(action,StrategyAction::None) && matches!(fb_action,FallbacksAction::None));
+                        assert_eq!(graphite::is_graphite_ui(ui),before);
+                    });
+                    let _=render();
+                    let frame=render();
+                    paint::assert_fill(&frame.shapes,p.bg);
+                    paint::assert_fill(&frame.shapes,p.card);
+                    paint::assert_ink(&frame.shapes,i18n::t("策略"),p.text);
+                    paint::assert_ink(&frame.shapes,i18n::t("评分未启用"),p.amber);
+                    paint::assert_ink(&frame.shapes,"0.901",p.green);
+                    paint::assert_ink(&frame.shapes,"0.12",p.text_muted);
+                    paint::assert_ink(&frame.shapes,"missing-model",p.text);
+                    paint::assert_ink(&frame.shapes,i18n::t("未启用"),p.red);
+                    assert_eq!(fb.rows.len(),1);
+                    assert_eq!(fb.rows[0].trigger,"trigger-model");
+                    assert_eq!(fb.rows[0].chain[0].provider,"fixture-p");
+                    assert_eq!(fb.rows[0].chain[0].model,"missing-model");
+                }
+            }
+        }
+    }
 }

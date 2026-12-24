@@ -1322,13 +1322,3 @@ mod provider_modal_layout_tests {
         }
     }
 }
-
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-pub(crate) fn fixture_provider_dialog(ctx: &egui::Context) {
-    let mut state=AddProvider::new();
-    state.name="fixture-new-provider".into();
-    state.base_url="https://fixture.invalid/v1".into();
-    state.enabled=false;
-    let (mut do_add, mut cancel)=(false,false);
-    let _=provider_modal(ctx,"fixture-only/config.yaml",&mut state,&mut do_add,&mut cancel);
-}

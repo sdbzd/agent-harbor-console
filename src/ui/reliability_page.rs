@@ -1005,8 +1005,15 @@ mod compact_reliability_tests {
                             }, |ui| {
                                 // Public entry installs its theme and restores host style.
                                 let was_dark = graphite::is_graphite_ui(ui);
-                                outcome = show(ui,&snap,Some(&a),Some(&circuits),Some(&deployments),
+                                let emitted = show(ui,&snap,Some(&a),Some(&circuits),Some(&deployments),
                                     Some(&attempts),Some(&errors),false,rui);
+                                // egui can discard a sizing pass and run the same frame
+                                // again, with the pointer event already consumed. Do not
+                                // let a later no-op overwrite a genuine earlier intent.
+                                if !matches!(&emitted, ReliabilityAction::None) {
+                                    assert!(matches!(&outcome, ReliabilityAction::None), "duplicate action in one frame");
+                                    outcome = emitted;
+                                }
                                 assert_eq!(graphite::is_graphite_ui(ui),was_dark);
                             });
                             (frame, outcome)
@@ -1054,23 +1061,73 @@ mod compact_reliability_tests {
                                     assert!(matches!(a, ReliabilityAction::None));
                                     let (_, a) = render(&mut rui, vec![wheel(egui::TouchPhase::End, Vec2::ZERO)]);
                                     assert!(matches!(a, ReliabilityAction::None));
-                                    let (tail, a) = render(&mut rui, Vec::new());
-                                    assert!(matches!(a, ReliabilityAction::None));
-                                    let (_, reset, force) = circuit_buttons(&tail.shapes, "c-29", p.text);
-                                    // No backend is invoked: verify only the actual UI
-                                    // output actions carry the last row's exact identity.
+                                    // Scroll animation and virtualized hit-test data have
+                                    // to settle before a native pointer press. Idle frames
+                                    // cannot emit an action, and the last row must remain
+                                    // actually painted and fully available.
+                                    for _ in 0..12 {
+                                        let (_, a) = render(&mut rui, Vec::new());
+                                        assert!(matches!(a, ReliabilityAction::None));
+                                    }
                                     let pointer = |pos, pressed| egui::Event::PointerButton {
                                         pos, button: egui::PointerButton::Primary,
                                         pressed, modifiers: egui::Modifiers::NONE,
                                     };
-                                    let (_, a) = render(&mut rui, vec![egui::Event::PointerMoved(force), pointer(force, true)]);
-                                    assert!(matches!(a, ReliabilityAction::None));
-                                    let (_, a) = render(&mut rui, vec![pointer(force, false)]);
-                                    assert!(matches!(a, ReliabilityAction::Cb(CbAction::ForceOpen(key)) if key == "c-29"));
-                                    let (_, a) = render(&mut rui, vec![egui::Event::PointerMoved(reset), pointer(reset, true)]);
-                                    assert!(matches!(a, ReliabilityAction::None));
-                                    let (_, a) = render(&mut rui, vec![pointer(reset, false)]);
-                                    assert!(matches!(a, ReliabilityAction::Cb(CbAction::Reset(key)) if key == "c-29"));
+                                    let click_last = |rui: &mut ReliabilityUi, force_open: bool| {
+                                        let (tail, a) = render(rui, Vec::new());
+                                        assert!(matches!(a, ReliabilityAction::None));
+                                        let position = |shapes: &[egui::epaint::ClippedShape]| {
+                                            let (_, reset, force) = circuit_buttons(shapes, "c-29", p.text);
+                                            if force_open { force } else { reset }
+                                        };
+                                        let mut pos = position(&tail.shapes);
+                                        let mut stable = false;
+                                        for _ in 0..6 {
+                                            // Separate hover from the press so previous
+                                            // pass hit testing sees the current position.
+                                            let (hover, a) = render(rui, vec![egui::Event::PointerMoved(pos)]);
+                                            assert!(matches!(a, ReliabilityAction::None));
+                                            let updated = position(&hover.shapes);
+                                            if (updated - pos).length() <= 0.5 {
+                                                stable = true;
+                                                break;
+                                            }
+                                            pos = updated;
+                                        }
+                                        assert!(stable, "last circuit row did not settle after scrolling");
+                                        let (hover, a) = render(rui, Vec::new());
+                                        assert!(matches!(a, ReliabilityAction::None));
+                                        assert!((position(&hover.shapes) - pos).length() <= 0.5,
+                                            "last circuit action moved before pointer press");
+                                        // Positive hit-test evidence: a visible text
+                                        // rectangle is not by itself a working button.
+                                        let hovered = ctx.interaction_snapshot(|snapshot|
+                                            snapshot.hovered.iter().copied().collect::<Vec<_>>());
+                                        let hit = hovered.into_iter().filter_map(|id| ctx.read_response(id))
+                                            .filter(|r| r.enabled() && r.sense.senses_click()
+                                                && r.interact_rect.contains(pos) && r.rect.height() <= 42.0)
+                                            .min_by(|a, b| (a.rect.width() * a.rect.height())
+                                                .total_cmp(&(b.rect.width() * b.rect.height())))
+                                            .unwrap_or_else(|| panic!("last row action has no enabled interactive hit: force={force_open}, pos={pos:?}"));
+                                        let (_, a) = render(rui, vec![pointer(pos, true)]);
+                                        assert!(matches!(a, ReliabilityAction::None));
+                                        assert!(ctx.read_response(hit.id).is_some_and(|r| r.is_pointer_button_down_on()),
+                                            "last row action did not capture pointer press: force={force_open}, id={:?}, pos={pos:?}", hit.id);
+                                        let (_, a) = render(rui, vec![pointer(pos, false)]);
+                                        let actual_click = ctx.interaction_snapshot(|snapshot| snapshot.clicked);
+                                        match (force_open, a) {
+                                            (true, ReliabilityAction::Cb(CbAction::ForceOpen(key)))
+                                                | (false, ReliabilityAction::Cb(CbAction::Reset(key))) =>
+                                                assert_eq!(key, "c-29", "clicked wrong circuit row"),
+                                            (_, ReliabilityAction::Cb(other)) =>
+                                                panic!("unexpected circuit action from pointer release: {other:?}, force={force_open}"),
+                                            _ => panic!("no circuit intent from pointer release: force={force_open}, hovered={:?}, clicked={actual_click:?}", hit.id),
+                                        }
+                                    };
+                                    // No backend is invoked; the test observes the exact
+                                    // returned UI intents, once for each real action.
+                                    click_last(&mut rui, true);
+                                    click_last(&mut rui, false);
                                 }
                             }
                             2 => assert_virtualized_ink(&frame.shapes,i18n::t("降级"),p.red),

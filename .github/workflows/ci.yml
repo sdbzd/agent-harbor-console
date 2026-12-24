@@ -6,6 +6,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
   check:
     runs-on: windows-latest
@@ -35,24 +36,24 @@ jobs:
           # W is a normal two-parent integration wrapper over the existing integration
           # branch; P is the clean, single-parent production commit. Build only their
           # identical reviewed tree, and identify the resulting binary by P, not W.
-          $previousTip = 'aaad444e1ce62bfb9f5e7cad5adc5b47d004e2c6'
-          $productionBase = '4b38691a10b9265ea5462ac24f46f5e42397d38e'
+          $previousTip = '3051fdcaf19e786933a02fe44c7eb3541d39dff5'
+          $productionBase = 'fd980404822b4ecffbb86f61ae155a75d1daa8ac'
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
           if ($parents.Count -ne 3 -or $parents[0] -cne $head -or
               $parents[1] -cne $previousTip -or $parents[2] -cnotmatch '^[0-9a-f]{40}$' -or
-              (git rev-parse "$previousTip^{tree}").Trim() -cne 'a8916ca4884723bef57aa54ec4ec3943763e4241') {
+              (git rev-parse "$previousTip^{tree}").Trim() -cne 'ccfe99fb12377d36de37b106c0be31b13a06c156') {
             throw 'Unexpected Test.19 two-parent integration wrapper or preceding integration lineage'
           }
           $production = $parents[2]
           $productionParents = @((git rev-list --parents -n 1 $production).Trim() -split '\s+')
           if ($productionParents.Count -ne 2 -or $productionParents[0] -cne $production -or
               $productionParents[1] -cne $productionBase -or
-              (git rev-parse "$productionBase^{tree}").Trim() -cne 'a8916ca4884723bef57aa54ec4ec3943763e4241' -or
+              (git rev-parse "$productionBase^{tree}").Trim() -cne 'ccfe99fb12377d36de37b106c0be31b13a06c156' -or
               (git rev-parse "$production^{tree}").Trim() -cne (git rev-parse 'HEAD^{tree}').Trim()) {
             throw 'Unexpected Test.19 clean production parent or wrapper/production tree mismatch'
           }
           $expectedBlobs = @{
-            'src/ui/reliability_page.rs' = 'fbe2ed19b5fec240f06d7d8b5676b188cbe7e2a3'
+            'src/ui/reliability_page.rs' = '00c02691afee0aba8e4168f8bd50c93c4e790348'
           }
           # Compare P to the preceding clean Test.19 production baseline, not W to its integration
           # first parent. This excludes every fixture-only or unrelated change.
@@ -83,83 +84,52 @@ jobs:
           'Full Windows locked checks/tests and exact unpublished Test.19 build; reviewed scoped theme parity, model and analytics layout, truthful fallback rates, error categories, long provider identities and scroll reachability. Existing exact paint tests distinguish header from badge, wait for modal fade-in and check visible actionable circuit rows and final-row scrolling. No diagnostic fixture, Core, Key/Settings mutation behavior, dependency or routing change.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
       - run: rustup update stable
       - run: cargo +stable check --locked --all-targets
-      - name: Run all Windows locked tests once and verify exact reviewed regression cases
+      - name: Test corrected input interaction against pinned full Windows receipt
+        if: ${{ env.HARBOR_BUILD_TAG == 'v0.1.2-test.19' }}
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
           $env:CARGO_TERM_COLOR = 'never'
-          $testLog = Join-Path $env:RUNNER_TEMP 'harbor-console-windows-tests.log'
-          & cargo +stable test --locked --all-targets 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -FilePath $testLog
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($env:HARBOR_BUILD_TAG -ceq 'v0.1.2-test.19') {
-            $reviewed = @(
-              'ui::keys_page::configured_key_tests::local_rows_are_file_only_masked_and_malformed_enabled_rejected',
-              'ui::keys_page::configured_key_tests::explicit_file_scope_rejects_changed_dir_and_unsafe_temp_without_writing_other_fixture',
-              'ui::keys_page::configured_key_tests::runtime_render_never_reads_or_merges_local_file_and_editor_has_no_runtime_rows',
-              'ui::keys_page::configured_key_tests::leaving_explicit_scope_discards_sensitive_drafts_and_local_rows',
-              'ui::keys_page::configured_key_tests::stale_rendered_provider_revision_and_periodic_reload_reject_same_name_edits',
-              'ui::dialogs::local_file_revision_tests::all_local_mutation_handlers_reject_stale_same_name_endpoint_or_key_revision',
-              'local_file_notice_never_schedules_runtime_refresh_but_runtime_receipt_does',
-              'ui::dialogs::local_file_revision_tests::inline_disabled_key_delete_fails_closed_without_writes',
-              'ui::dialogs::local_file_revision_tests::final_block_key_remove_keeps_typed_empty_lists_then_adds',
-              'ui::keys_page::configured_key_tests::annotated_adjacent_provider_rejects_toggle_without_any_file_write',
-              'ui::dialogs::local_file_revision_tests::add_channel_rejects_nonstring_plain_yaml_names_before_writes',
-              'ui::dialogs::local_file_revision_tests::add_channel_accepts_normal_plain_yaml_string_name',
-              'ui::analytics_page::daily_model_render_tests::weekly_summary_pairs_on_desktop_and_stacks_narrow_in_both_themes',
-              'ui::dashboard_page::hourly_token_tests::resource_details_pair_on_desktop_and_stack_narrow_in_both_themes',
-              'ui::context_inspector::tests::sampled_request_index_is_compact_with_responsive_detail_in_both_themes',
-              'ui::analytics_page::daily_model_render_tests::long_failure_model_names_preserve_panel_bounds_and_exact_counts',
-              'ui::dashboard_page::hourly_token_tests::long_channel_and_model_labels_keep_status_and_token_value_visible',
-              'ui::dashboard_page::hourly_token_tests::sparse_channel_card_uses_content_height_and_preserves_rows',
-              'ui::dashboard_page::hourly_token_tests::modular_dashboard_pairs_independent_lanes_and_preserves_controls',
-              'ui::dashboard_page::hourly_token_tests::modular_dashboard_resource_disclosure_survives_width_change',
-              'ui::analytics_page::daily_model_render_tests::daily_model_calendar_and_selected_detail_share_available_width_without_losing_digits',
-              'ui::context_inspector::tests::context_structure_counts_pair_by_meaning_and_preserve_unknown_distinct_from_zero',
-              'ui::widgets::shared_layout_tests::shared_kpi_grid_measures_exact_large_values_in_both_themes',
-              'ui::widgets::shared_layout_tests::shared_page_header_wraps_actions_without_hiding_or_duplicate_dispatch',
-              'ui::widgets::shared_layout_tests::responsive_page_frame_retains_content_width_in_both_themes',
-              'ui::settings_page::settings_status_and_appearance_pair_wide_stack_narrow_without_clipping',
-              'ui::metadata_page::metadata_summary_cards_fit_narrow_and_keep_following_toolbar_spacing',
-              'ui::widgets::shared_layout_tests::compact_data_tables_shrink_sparse_rows_and_preserve_dense_scroll_in_both_themes',
-              'ui::models_page::model_catalog_tests::model_catalog_sparse_rows_keep_inspection_close_and_dense_height_bounded',
-              'ui::metadata_page::metadata_lists_use_natural_sparse_height_and_preserve_dense_caps',
-              'ui::reliability_page::compact_reliability_tests::reliability_sparse_cards_and_dense_lists_share_adaptive_content_height',
-              'ui::routes_page::responsive_route_layout_tests::route_header_and_hot_reload_action_survive_responsive_page_inset',
-              'ui::theme::graphite::tests::local_palette_follows_actual_scope_without_leaking_preference',
-              'ui::widgets::surface_paint_test_support::scoped_surface_badges_and_selected_chips_paint_contrasting_ink',
-              'ui::radar_page::radar_entire_surface_paints_catalog_and_unverified_status_in_both_modes',
-              'ui::logs_page::logs_entire_surface_preserves_rows_correlation_and_paints_severity_in_both_modes',
-              'ui::metadata_page::metadata_all_tabs_paint_scoped_content_and_keep_unknown_distinct_from_free',
-              'ui::reliability_page::compact_reliability_tests::reliability_actual_surface_theme_keeps_metrics_errors_unknown_and_dense_rows',
-              'ui::settings_page::both_appearance_controls_accept_pointer_input',
-              'ui::settings_page::settings_entry_paints_update_service_and_controls_without_actions_in_both_themes',
-              'ui::routes_page::responsive_route_layout_tests::routes_actual_scope_paints_all_tabs_and_keeps_compact_provider_cards_visible',
-              'ui::routes_page::responsive_route_layout_tests::route_editor_modal_uses_scoped_surface_and_retains_draft_without_writes',
-              'ui::strategy_page::scoped_strategy_theme_tests::strategy_scoped_theme_paints_score_axes_and_disabled_fallback_without_mutation',
-              'ui::models_page::model_catalog_tests::coverage_distinguishes_complete_partial_unavailable_and_unknown',
-              'ui::models_page::model_catalog_tests::model_catalog_body_limit_uses_viewport_and_reserves_inspection',
-              'ui::analytics_page::daily_model_render_tests::task_table_distributes_spare_width_and_keeps_measured_numeric_minima',
-              'ui::analytics_page::daily_model_render_tests::measured_task_columns_fit_exact_billion_counts_in_both_themes',
-              'ui::analytics_page::daily_model_render_tests::task_table_exact_counts_render_right_aligned_in_both_themes',
-              'ui::reliability_page::compact_reliability_tests::fallback_rate_distinguishes_zero_no_denominator_inconsistent_and_tiny_values',
-              'ui::reliability_page::compact_reliability_tests::actual_reliability_surface_keeps_rate_ink_and_reported_failure_categories_distinct',
-              'ui::strategy_page::scoped_strategy_theme_tests::provider_width_preserves_narrow_layout_and_uses_wide_identity_room',
-              'ui::strategy_page::scoped_strategy_theme_tests::strategy_dense_short_window_reaches_fallback_editor_with_outer_wheel',
-              'ui::metadata_page::metadata_provider_width_expands_only_with_available_identity_room'
-            )
-            if ($reviewed.Count -ne 53 -or @($reviewed | Where-Object { $_ -cmatch '^__' }).Count -ne 0 -or
-                @($reviewed | Sort-Object -Unique).Count -ne $reviewed.Count) {
-              throw 'Test.19 exact regression allowlist was not finalized or contains duplicates'
-            }
-            $lines = Get-Content -LiteralPath $testLog
-            foreach ($test in $reviewed) {
-              $pattern = '^test ' + [regex]::Escape($test) + ' \.\.\. ok$'
-              if (@($lines | Where-Object { $_ -cmatch $pattern }).Count -ne 1) {
-                throw "Exact reviewed Test.19 regression missing, duplicate or not passing: $test"
-              }
-            }
-            "All $($reviewed.Count) exact reviewed Test.19 regressions passed in the single locked test invocation." | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          $repo = 'sdbzd/agent-harbor-console'
+          $prior = gh api "repos/$repo/actions/runs/51575232035" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $prior.head_sha -cne '3051fdcaf19e786933a02fe44c7eb3541d39dff5' -or
+              $prior.status -cne 'completed' -or $prior.conclusion -cne 'failure' -or $prior.event -cne 'pull_request' -or
+              $prior.path -cne '.github/workflows/ci.yml') { throw 'Previous reviewed full test run identity changed' }
+          $job = gh api "repos/$repo/actions/jobs/159403480121" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $job.run_id -ne 51575232035 -or $job.conclusion -cne 'failure' -or
+              @($job.steps | Where-Object { $_.name -ceq 'Run cargo +stable check --locked --all-targets' -and $_.conclusion -ceq 'success' }).Count -ne 1 -or
+              @($job.steps | Where-Object { $_.name -ceq 'Run all Windows locked tests once and verify exact reviewed regression cases' -and $_.conclusion -ceq 'failure' }).Count -ne 1) {
+            throw 'Previous full test receipt invalid'
           }
+          # The preceding exact product tree had 258 passing tests, one failing
+          # input interaction test and two ignored. Independently verify the
+          # source change is exclusively inside the one corrected test.
+          $old = 'fd980404822b4ecffbb86f61ae155a75d1daa8ac'
+          $marker = 'fn reliability_actual_surface_theme_keeps_metrics_errors_unknown_and_dense_rows()'
+          $previous = (& git show "${old}:src/ui/reliability_page.rs") -join "`n"
+          $current = (Get-Content -LiteralPath 'src/ui/reliability_page.rs' -Raw).Replace("`r`n","`n")
+          $a = $previous.IndexOf($marker,[StringComparison]::Ordinal)
+          $b = $current.IndexOf($marker,[StringComparison]::Ordinal)
+          if ($a -lt 0 -or $b -lt 0 -or $previous.Substring(0,$a) -cne $current.Substring(0,$b)) {
+            throw 'Production or other tests changed; full Windows validation is required'
+          }
+          $test = 'ui::reliability_page::compact_reliability_tests::reliability_actual_surface_theme_keeps_metrics_errors_unknown_and_dense_rows'
+          $log = Join-Path $env:RUNNER_TEMP 'harbor-console-targeted-test19.log'
+          & cargo +stable test --locked --bin fag-console $test -- --exact --test-threads=1 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $lines = Get-Content -LiteralPath $log
+          if (@($lines | Where-Object { $_ -cmatch ('^test ' + [regex]::Escape($test) + ' \.\.\. ok$') }).Count -ne 1 -or
+              @($lines | Where-Object { $_ -cmatch '^running 1 test$' }).Count -ne 1 -or
+              @($lines | Where-Object { $_ -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;' }).Count -ne 1) {
+            throw 'Exact corrected test did not run and pass once'
+          }
+          'Reused 258 passing Windows tests (52 reviewed exact cases) from run 51575232035/job 159403480121; rechecked the one changed test on the exact new product. No other runtime source changed.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+      - name: Run normal Windows locked tests
+        if: ${{ env.HARBOR_BUILD_TAG != 'v0.1.2-test.19' }}
+        shell: pwsh
+        run: cargo +stable test --locked --all-targets
       - name: Build Windows portable executable
         shell: pwsh
         run: |

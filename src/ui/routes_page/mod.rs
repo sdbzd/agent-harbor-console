@@ -408,15 +408,22 @@ mod responsive_route_layout_tests {
                     rui.gm=Some(m);
                 }
                 let snap=Snapshot::default();
-                let mut render=||ctx.run_ui(egui::RawInput{
-                    screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(1600.0,1500.0))),..Default::default()
+                // Modal::default_area retains Area's fade-in. The first pass
+                // sizes the modal; the next paints with multiplied opacity.
+                // Advance the real egui input clock (not wall-clock sleeps) so
+                // the exact card-fill oracle examines settled modal paint.
+                let mut render=|time: f64|ctx.run_ui(egui::RawInput{
+                    screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(1600.0,1500.0))),
+                    time:Some(time),..Default::default()
                 },|ui| {
                     let before=graphite::is_graphite_ui(ui);
                     assert!(matches!(show(ui,&snap,None,None,None,None,&mut rui),RoutesAction::None));
                     assert_eq!(graphite::is_graphite_ui(ui),before);
                 });
-                let _=render();
-                let frame=render();
+                let _=render(0.0);
+                let _=render(0.05);
+                let _=render(1.0);
+                let frame=render(2.0);
                 let error=match editor {0=>"fixture-config-error",1=>"fixture-group-error",_=>"fixture-edit-error"};
                 paint::assert_ink(&frame.shapes,error,p.red);
                 let modal=layout::card(&frame.shapes,error,dark);

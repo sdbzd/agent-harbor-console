@@ -186,6 +186,33 @@ fn strategy_axis(ui: &mut Ui, value: f64, ink: Color32) {
     });
 }
 
+// Reserve the existing fixed score columns and a useful model identity
+// before widening the provider column. The table still uses its existing
+// resizable columns; narrow layouts retain the original 92pt baseline.
+fn strategy_provider_width(available: f32, measured: f32) -> f32 {
+    let fixed = 44.0 + 70.0 + 4.0 * 100.0;
+    let overhead = 7.0 * 8.0 + egui::style::ScrollStyle::solid().allocated_width() + 4.0;
+    let cap = (available - fixed - overhead - 140.0).clamp(92.0, 220.0);
+    measured.clamp(92.0, cap)
+}
+
+fn strategy_provider_measure(ui: &Ui, rows: &[&gateway::StrategyEntryView]) -> f32 {
+    let longest = rows.iter().map(|e| e.provider.as_str())
+        .max_by_key(|s| s.len()).unwrap_or("");
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let measured = ui.painter().layout_no_wrap(longest.to_owned(), font, Color32::WHITE).size().x;
+    strategy_provider_width(ui.available_width(), (measured + 16.0).ceil())
+}
+
+fn strategy_provider_badge(ui: &mut Ui, provider: &str) {
+    let p = palette_for_ui(ui);
+    Frame::new().fill(p.secondary).corner_radius(6.0).inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.add(Label::new(RichText::new(provider).small().color(p.text_muted)).truncate())
+                .on_hover_text(provider);
+        }).response.on_hover_text(provider);
+}
+
 /// 表头点击：见 `StrategyUi::toggle_sort`（已迁入网格表头）
 
 pub fn show(
@@ -224,6 +251,12 @@ fn show_surface(
             ..Default::default()
         })
         .show(ui, |ui| {
+            // The bottom fallback editor belongs to this outer scroll area.
+            // Make its scrollbar as discoverable as the nested score table.
+            let mut scroll = egui::style::ScrollStyle::solid();
+            scroll.dormant_handle_opacity = 0.75;
+            scroll.dormant_background_opacity = 0.25;
+            ui.style_mut().spacing.scroll = scroll;
             ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .scroll_bar_visibility(ScrollBarVisibility::AlwaysVisible)
@@ -233,7 +266,7 @@ fn show_surface(
                         i18n::t("策略"),
                         i18n::t("评分路由：同一模型的多个渠道谁先上，这里看、这里调"),
                         |ui| {
-                            if strategy_ghost(ui, i18n::t("刷新")).clicked() {
+                            if skin::primary_button(ui, i18n::t("刷新")).clicked() {
                                 act = StrategyAction::Refresh;
                             }
                         },
@@ -580,10 +613,11 @@ fn show_surface(
 
                         // 列宽：`egui_extras::Column` 直接描述 —— 序号窄、模型吃剩余宽度、其余按内容量
                         // 不写死像素；所有列可拖
+                        let provider_width = strategy_provider_measure(ui, &rows);
                         let cols_w: [Column; 8] = [
                             Column::initial(44.0), // 序号
                             Column::remainder(), // 模型 —— 吃剩余宽度
-                            Column::initial(92.0), // 渠道
+                            Column::initial(provider_width), // 渠道
                             Column::initial(70.0), // 综合分
                             Column::initial(100.0), // 可靠
                             Column::initial(100.0), // 速度
@@ -591,7 +625,10 @@ fn show_surface(
                             Column::initial(100.0), // 惩罚
                         ];
 
-                        let table = crate::widgets::compact_data_table(ui, "strategy_table", &cols_w, ROW_H, rows.len(), 420.0)
+                        // Changed width bucket gets fresh measured column state;
+                        // user resizing is preserved within the same bucket.
+                        let table_id = format!("strategy_table_provider_v1|{:.0}", provider_width);
+                        let table = crate::widgets::compact_data_table(ui, &table_id, &cols_w, ROW_H, rows.len(), 420.0)
                             .sense(Sense::click());
 
                         let mut sort_clicked: Option<SortKey> = None;
@@ -645,9 +682,9 @@ fn show_surface(
                                     ui.add(
                                         Label::new(RichText::new(&e.model).size(12.5).color(palette.text))
                                             .truncate(),
-                                    );
+                                    ).on_hover_text(&e.model);
                                 });
-                                row.col(|ui| surface::badge(ui, &e.provider, Tone::Neutral));
+                                row.col(|ui| strategy_provider_badge(ui, &e.provider));
                                 row.col(|ui| {
                                     surface::status(ui, &format!("{:.3}", e.score), score_tone(e.score))
                                 });
@@ -1183,6 +1220,71 @@ mod scoped_strategy_theme_tests {
     use crate::widgets::surface_paint_test_support as paint;
 
     #[test]
+    fn provider_width_preserves_narrow_layout_and_uses_wide_identity_room() {
+        assert_eq!(strategy_provider_width(740.0, 200.0), 92.0);
+        assert_eq!(strategy_provider_width(1600.0, 48.0), 92.0);
+        assert_eq!(strategy_provider_width(1600.0, 180.0), 180.0);
+        assert_eq!(strategy_provider_width(1600.0, 1000.0), 220.0);
+    }
+
+    #[test]
+    fn strategy_dense_short_window_reaches_fallback_editor_with_outer_wheel() {
+        use crate::dashboard_page::compact_layout_test_support as layout;
+        for dark in [false, true] {
+            let ctx = paint::context(dark);
+            let mut spui = StrategyUi {
+                draft: None, provider: None, sort: SortKey::Score, sort_asc: false,
+                presets: Vec::new(), preset_name: String::new(), active_preset: None, note: None,
+            };
+            let mut fb = FallbacksState { loaded: true, rows: vec![FallbackRow {
+                trigger: "fixture-trigger".into(), chain: vec![gateway::FallbackAlias {
+                    provider: "fixture-p".into(), model: "fixture-target".into()
+                }],
+            }], ..Default::default() };
+            let catalog = vec![
+                gateway::ModelView { provider: "fixture-p".into(), model: "fixture-trigger".into(),
+                    enabled: true, ..Default::default() },
+                gateway::ModelView { provider: "fixture-p".into(), model: "fixture-target".into(),
+                    enabled: true, ..Default::default() },
+            ];
+            let v = StrategyView {
+                strategy_effective: "scored".into(), strategy_config: "scored".into(), enabled: true,
+                weight_reliability: 0.5, weight_speed: 0.3, weight_intelligence: 0.2,
+                min_reliability: 0.1, penalty_scale: 100.0,
+                entries: (0..36).map(|n| gateway::StrategyEntryView {
+                    provider: "fixture-long-channel-identity".into(),
+                    model: format!("fixture/model-{n:02}"), score: 0.6,
+                    reliability: 0.7, speed: 0.6, headroom: 0.5, penalty: 0.8,
+                    ..Default::default()
+                }).collect(),
+            };
+            let mut render = |events| ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 560.0))),
+                events, ..Default::default()
+            }, |ui| {
+                let (a, f) = show(ui, Some(&v), false, None, &mut spui, &mut fb, &catalog);
+                assert!(matches!(a, StrategyAction::None) && matches!(f, FallbacksAction::None));
+            });
+            let _ = render(Vec::new());
+            let initial = render(Vec::new());
+            // Pointer on the outer strategy card, not the nested scrolling table.
+            let start = layout::text(&initial.shapes, i18n::t("路由策略与权重")).center();
+            let wheel = |phase,delta| egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point, delta, phase, modifiers: egui::Modifiers::NONE,
+            };
+            let _ = render(vec![egui::Event::PointerMoved(start),
+                wheel(egui::TouchPhase::Start, egui::Vec2::ZERO),
+                wheel(egui::TouchPhase::Move, egui::vec2(0.0, -2000.0))]);
+            let _ = render(vec![wheel(egui::TouchPhase::End, egui::Vec2::ZERO)]);
+            let tail = render(Vec::new());
+            layout::text(&tail.shapes, i18n::t("+ 添加规则"));
+            assert_eq!(fb.rows.len(), 1);
+            assert_eq!(fb.rows[0].trigger, "fixture-trigger");
+            assert_eq!(fb.rows[0].chain[0].model, "fixture-target");
+        }
+    }
+
+    #[test]
     fn strategy_scoped_theme_paints_score_axes_and_disabled_fallback_without_mutation() {
         for dark in [false,true] {
             for width in [1600.0,900.0] {
@@ -1200,7 +1302,8 @@ mod scoped_strategy_theme_tests {
                         enabled:false,weight_reliability:0.5,weight_speed:0.3,weight_intelligence:0.2,
                         min_reliability:0.1,penalty_scale:100.0,
                         entries:(0..count).map(|n| gateway::StrategyEntryView{
-                            provider:format!("score-p-{n:02}"),model:format!("score-m-{n:02}"),
+                            provider:if n==0 {"fixture-long-channel-identity".into()} else {format!("score-p-{n:02}")},
+                            model:format!("score-m-{n:02}"),
                             score:if n==0 {0.901} else {0.1},reliability:0.12,speed:0.34,
                             headroom:0.56,penalty:0.78,..Default::default()}).collect()};
                     let mut render=||ctx.run_ui(egui::RawInput{
@@ -1217,6 +1320,10 @@ mod scoped_strategy_theme_tests {
                     paint::assert_fill(&frame.shapes,p.bg);
                     paint::assert_fill(&frame.shapes,p.card);
                     paint::assert_ink(&frame.shapes,i18n::t("策略"),p.text);
+                    paint::assert_ink(&frame.shapes,i18n::t("刷新"),p.on_accent);
+                    if width >= 1600.0 {
+                        crate::dashboard_page::compact_layout_test_support::text(&frame.shapes, "fixture-long-channel-identity");
+                    }
                     paint::assert_ink(&frame.shapes,i18n::t("评分未启用"),p.amber);
                     paint::assert_ink(&frame.shapes,"0.901",p.green);
                     paint::assert_ink(&frame.shapes,"0.12",p.text_muted);

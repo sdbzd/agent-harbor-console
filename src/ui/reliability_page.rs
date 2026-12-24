@@ -148,18 +148,44 @@ fn bounded_analysis_rows(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
     });
 }
 
+// A rate without a denominator (or with contradictory counters) is unknown.
+fn fallback_rate_text(total: u64, fallback: u64) -> Option<String> {
+    if total == 0 || fallback > total { return None; }
+    if fallback == 0 { return Some("0.0%".into()); }
+    // Compare the 0.01% boundary with integers: a tiny positive is never zero.
+    if u128::from(fallback) * 10_000 < u128::from(total) {
+        return Some("<0.01%".into());
+    }
+    let percent = fallback as f64 / total as f64 * 100.0;
+    Some(if percent < 1.0 { format!("{percent:.2}%") } else { format!("{percent:.1}%") })
+}
+
+// Visual category identity only; no inference about retry, provider health,
+// or route policy. Unknown failures remain errors and raw labels are unchanged.
+fn error_category_tone(category: &str) -> Tone {
+    if category == "rate_limited" { Tone::Warning } else { Tone::Error }
+}
+
+fn error_category_ink(category: &str, amber: Color32, red: Color32) -> Color32 {
+    match error_category_tone(category) { Tone::Warning => amber, _ => red }
+}
+
 fn tab_analysis(ui: &mut Ui, snap: &Snapshot, a: Option<&AnalysisView>) {
     let p = palette_for_ui(ui);
     let cards = match a {
-        Some(a) => [
-            (i18n::t("总尝试"), fmt_num(a.total_attempts), i18n::t("次").into(), p.text),
-            (i18n::t("成功"), fmt_num(a.successful_attempts), i18n::t("次").into(), p.green),
-            (i18n::t("失败"), fmt_num(a.failed_attempts), i18n::t("次").into(),
-                if a.failed_attempts > 0 { p.red } else { p.text_muted }),
-            (i18n::t("回退率"), format!("{:.1}%", if a.total_attempts > 0 {
-                a.fallback_attempts as f64 / a.total_attempts as f64 * 100.0
-            } else { 0.0 }), i18n::tf("{} 次回退", &[&a.fallback_attempts]), p.amber),
-        ],
+        Some(a) => {
+            let rate = fallback_rate_text(a.total_attempts, a.fallback_attempts);
+            let rate_ink = if rate.is_none() { p.text_muted }
+                else if a.fallback_attempts == 0 { p.text } else { p.amber };
+            [
+                (i18n::t("总尝试"), fmt_num(a.total_attempts), i18n::t("次").into(), p.text),
+                (i18n::t("成功"), fmt_num(a.successful_attempts), i18n::t("次").into(), p.green),
+                (i18n::t("失败"), fmt_num(a.failed_attempts), i18n::t("次").into(),
+                    if a.failed_attempts > 0 { p.red } else { p.text_muted }),
+                (i18n::t("回退率"), rate.unwrap_or_else(|| "—".into()),
+                    i18n::tf("{} 次回退", &[&a.fallback_attempts]), rate_ink),
+            ]
+        },
         None => [
             (i18n::t("总尝试"), "—".into(), String::new(), p.text_muted),
             (i18n::t("成功"), "—".into(), String::new(), p.text_muted),
@@ -180,7 +206,9 @@ fn tab_analysis(ui: &mut Ui, snap: &Snapshot, a: Option<&AnalysisView>) {
                     let max = a.top_error_categories.iter().map(|(_, n)| *n).max().unwrap_or(0) as f32;
                     bounded_analysis_rows(ui, "reliability_error_categories", |ui| {
                         for (k, n) in &a.top_error_categories {
-                            ui.scope(|ui| skin::hbar(ui, k, *n as f32, max, p.red)).response.on_hover_text(k);
+                            let ink = error_category_ink(k, p.amber, p.red);
+                            ui.scope(|ui| skin::hbar(ui, k, *n as f32, max, ink)).response
+                                .on_hover_text(format!("{k} · {}", fmt_num(*n)));
                         }
                     });
                 }
@@ -272,7 +300,8 @@ fn tab_analysis(ui: &mut Ui, snap: &Snapshot, a: Option<&AnalysisView>) {
                     if h.last_error_category.is_empty() {
                         skin::muted(ui, "—");
                     } else {
-                        surface::badge(ui, &h.last_error_category, Tone::Error);
+                        ui.scope(|ui| surface::badge(ui, &h.last_error_category,
+                            error_category_tone(&h.last_error_category))).response.on_hover_text(&h.last_error_category);
                     }
                 });
             });
@@ -507,7 +536,8 @@ fn tab_attempts(
                         body.rows(28.0, errs.len().min(20), |mut row| {
                             let e = &errs[row.index()];
                             row.col(|ui| {
-                                surface::badge(ui, &e.category, Tone::Error);
+                                ui.scope(|ui| surface::badge(ui, &e.category,
+                                    error_category_tone(&e.category))).response.on_hover_text(&e.category);
                             });
                             row.col(|ui| {
                                 ui.add(
@@ -602,9 +632,9 @@ fn tab_attempts(
                         skin::muted(ui, "—");
                     } else {
                         ui.add(
-                            Label::new(RichText::new(&a.error_category).size(11.5).color(p.red))
-                                .truncate(),
-                        );
+                            Label::new(RichText::new(&a.error_category).size(11.5)
+                                .color(error_category_ink(&a.error_category, p.amber, p.red))).truncate(),
+                        ).on_hover_text(&a.error_category);
                     }
                 });
                 let (_, resp) = row.col(|ui| skin::muted(ui, &ago(Some(a.created_at))));
@@ -652,6 +682,75 @@ mod compact_reliability_tests {
                 deployment:"fixture-dep".into(),provider:"fixture-p".into(),
                 model_id:"fixture-m".into(), attempts:9,failures:2,..Default::default()
             }],
+        }
+    }
+
+    #[test]
+    fn fallback_rate_distinguishes_zero_no_denominator_inconsistent_and_tiny_values() {
+        assert_eq!(fallback_rate_text(10, 0).as_deref(), Some("0.0%"));
+        assert_eq!(fallback_rate_text(0, 0), None);
+        assert_eq!(fallback_rate_text(0, 1), None);
+        assert_eq!(fallback_rate_text(10, 11), None);
+        assert_eq!(fallback_rate_text(1_303_000_000, 1_000).as_deref(), Some("<0.01%"));
+        assert_eq!(fallback_rate_text(u64::MAX, 1).as_deref(), Some("<0.01%"));
+        assert_eq!(fallback_rate_text(10_000, 1).as_deref(), Some("0.01%"));
+        assert_eq!(fallback_rate_text(10_000, 8).as_deref(), Some("0.08%"));
+        assert_eq!(fallback_rate_text(10, 5).as_deref(), Some("50.0%"));
+    }
+
+    #[test]
+    fn actual_reliability_surface_keeps_rate_ink_and_reported_failure_categories_distinct() {
+        use crate::widgets::surface_paint_test_support as paint;
+        for dark in [false, true] {
+            let ctx = paint::context(dark);
+            let p = graphite::palette(&ctx);
+            let snap = Snapshot::default();
+            for (total, fallback, label, ink) in [
+                (10, 0, "0.0%", p.text),
+                (0, 0, "—", p.text_muted),
+                (10_000, 8, "0.08%", p.amber),
+                (1_303_000_000, 1_000, "<0.01%", p.amber),
+            ] {
+                let mut a = fixture(1);
+                a.total_attempts = total;
+                a.successful_attempts = total;
+                a.failed_attempts = 0;
+                a.fallback_attempts = fallback;
+                let mut rui = ReliabilityUi::default();
+                let render = |rui: &mut ReliabilityUi| ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1400.0))),
+                    ..Default::default()
+                }, |ui| {
+                    let _ = show(ui, &snap, Some(&a), None, None, None, None, false, rui);
+                });
+                let _ = render(&mut rui);
+                let frame = render(&mut rui);
+                paint::assert_ink(&frame.shapes, label, ink);
+            }
+            let attempts = ["rate_limited", "transport_error", "unknown_fixture"].into_iter()
+                .enumerate().map(|(i, category)| AttemptView {
+                    id: i as u64, provider: "fixture-p".into(),
+                    model_id: format!("fixture-m-{i}"), key_id: "test-key".into(),
+                    success: false, fallback: false, error_category: category.into(),
+                    created_at: 1, ..Default::default()
+                }).collect::<Vec<_>>();
+            let errors = attempts.iter().map(|a| ErrRow {
+                category: a.error_category.clone(), provider: a.provider.clone(),
+                model_id: a.model_id.clone(), total: 1,
+            }).collect::<Vec<_>>();
+            let mut rui = ReliabilityUi { tab: 3, ..Default::default() };
+            let render = |rui: &mut ReliabilityUi| ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1400.0))),
+                ..Default::default()
+            }, |ui| {
+                let _ = show(ui, &snap, None, None, None, Some(&attempts), Some(&errors), false, rui);
+            });
+            let _ = render(&mut rui);
+            let frame = render(&mut rui);
+            paint::assert_ink(&frame.shapes, "rate_limited", p.amber);
+            paint::assert_ink(&frame.shapes, "transport_error", p.red);
+            paint::assert_ink(&frame.shapes, "unknown_fixture", p.red);
+            paint::assert_ink(&frame.shapes, i18n::t("失败"), p.red);
         }
     }
 
@@ -813,7 +912,48 @@ mod compact_reliability_tests {
                                 paint::assert_ink(&frame.shapes,"fixture-aggregate-error",p.red);
                                 paint::assert_ink(&frame.shapes,"attempt-error-00",p.red);
                                 paint::assert_ink(&frame.shapes,i18n::t("失败"),p.red);
-                                paint::assert_ink(&frame.shapes,i18n::t("回退"),p.text_muted);
+                                // The same label has two distinct semantic primitives.
+                                // Locate the column header by its unique neighboring
+                                // HTTP-status header, then assert the visible row badges.
+                                let status_header = layout::text(&frame.shapes, i18n::t("状态码"));
+                                let mut matches = Vec::new();
+                                fn collect_fallback_ink(shape: &egui::Shape, clip: Rect,
+                                    label: &str, out: &mut Vec<(Rect, Color32)>) {
+                                    match shape {
+                                        egui::Shape::Text(t) if t.galley.text() == label => {
+                                            let rect = t.galley.rect.translate(t.pos.to_vec2());
+                                            assert!(clip.intersects(rect), "fallback text not visible");
+                                            for section in &t.galley.job.sections {
+                                                let color = t.override_text_color.unwrap_or_else(|| {
+                                                    if section.format.color == Color32::PLACEHOLDER { t.fallback_color }
+                                                    else { section.format.color }
+                                                });
+                                                out.push((rect, color));
+                                            }
+                                        }
+                                        egui::Shape::Vec(children) => for child in children {
+                                            collect_fallback_ink(child, clip, label, out);
+                                        },
+                                        _ => {}
+                                    }
+                                }
+                                for shape in &frame.shapes {
+                                    collect_fallback_ink(&shape.shape, shape.clip_rect, i18n::t("回退"), &mut matches);
+                                }
+                                let mut headers = 0;
+                                let mut badges = 0;
+                                for (rect, color) in matches {
+                                    if (rect.center().y - status_header.center().y).abs() <= 2.0 {
+                                        assert_eq!(color, p.text, "fallback column header ink");
+                                        headers += 1;
+                                    } else {
+                                        assert!(rect.top() >= status_header.bottom(), "fallback badge above its header");
+                                        assert_eq!(color, p.text_muted, "actual neutral fallback badge ink");
+                                        badges += 1;
+                                    }
+                                }
+                                assert_eq!(headers, 1, "missing or duplicate fallback column header");
+                                assert!(badges > 0, "no visible actual fallback badge");
                                 // A missing HTTP status is an em dash, never zero.
                                 paint::assert_ink(&frame.shapes,"—",p.text_muted);
                             }

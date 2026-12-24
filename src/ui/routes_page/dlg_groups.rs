@@ -153,19 +153,23 @@ pub(super) fn dlg_groups(
     draft_stamp: &mut Option<RouteRevision>,
 ) -> Option<RoutesAction> {
     let expected = scope.revision;
-    let nested_pending = m.edit.is_some() || m.confirm.is_some();
-    if nested_pending && *draft_stamp != Some(expected) {
+    if (m.edit.is_some() || m.confirm.is_some()) && *draft_stamp != Some(expected) {
         m.edit = None;
         m.confirm = None;
         *draft_stamp = None;
         m.error = Some(i18n::t("本地配置草稿版本已变化，请重新编辑。").into());
     }
+    // While editing a group, keep the list draft in memory, but render
+    // only the active modal. Two foreground Areas with independent
+    // backdrops must not compete for sizing, focus or Escape.
+    let nested_pending = m.edit.is_some() || m.confirm.is_some();
     let mut close = false;
     let names: Vec<String> = scope.views.provider_names.clone();
     let gnames: Vec<String> = m.groups.iter().map(|g| g.name.clone()).collect();
     let r_rows = rows_of(&m, GroupKind::Routing);
     let a_rows = rows_of(&m, GroupKind::Agent);
 
+    if !nested_pending {
     let resp = route_modal(ui, Id::new("dlg_groups_list"), 680.0)
         .show(ui.ctx(), |ui| graphite::scope(ui, |ui| {
             let palette = palette_for_ui(ui);
@@ -255,9 +259,10 @@ pub(super) fn dlg_groups(
     if resp.should_close() {
         close = true;
     }
+    }
 
     // A nested draft is bound to the revision of the list from which it
-    // was opened. List controls are inactive while a nested draft is open.
+    // was opened. The list is not rendered while a nested draft is open.
     if !nested_pending && (m.edit.is_some() || m.confirm.is_some()) {
         *draft_stamp = Some(expected);
     }
@@ -266,6 +271,14 @@ pub(super) fn dlg_groups(
         m.confirm = None;
         *draft_stamp = None;
         m.error = Some(i18n::t("本地配置草稿版本已变化，请重新编辑。").into());
+    }
+    // Do not open a second Area in the list's originating click frame.
+    // The stamped draft is rendered on the following frame, retaining the
+    // exact same validation and write paths.
+    if !nested_pending && !close && (m.edit.is_some() || m.confirm.is_some()) {
+        ui.ctx().request_repaint();
+        *slot = Some(m);
+        return None;
     }
     let pending = m.edit.take();
     if let Some(e) = pending {
@@ -286,7 +299,10 @@ pub(super) fn dlg_groups(
         }
     }
 
-    if m.edit.is_none() && m.confirm.is_none() { *draft_stamp = None; }
+    if m.edit.is_none() && m.confirm.is_none() {
+        if nested_pending { ui.ctx().request_repaint(); }
+        *draft_stamp = None;
+    }
     if close {
         *draft_stamp = None;
         return m.note.take().map(|msg| RoutesAction::Note(Ok(msg)));
@@ -327,16 +343,37 @@ fn dlg_group_edit(
                 ui.add_space(8.0);
             }
 
-            let max_h = route_modal_body_height(ui, start_y, ui.ctx().viewport_rect().height());
-            egui::ScrollArea::vertical()
+            let viewport = ui.ctx().viewport_rect();
+            let max_h = route_modal_body_height(ui, start_y, 600.0);
+            // Match route_modal_setup's explicit width rather than a
+            // possibly stale/shrunken Area cursor from the previous pass.
+            let body_w = (viewport.width() - 56.0).max(1.0).min(560.0);
+            // Reserve the body before rendering it. Ui max size is only a
+            // layout hint: a large Grid or a nested picker can still grow
+            // its min_rect. An independent clipped child cannot move the
+            // parent cursor, so neither content nor scrolling moves Save.
+            let (body_rect, _) = ui.allocate_exact_size(
+                egui::vec2(body_w, max_h), egui::Sense::hover());
+            let mut body = ui.new_child(egui::UiBuilder::new()
+                .id_salt("grp_edit_body")
+                .max_rect(body_rect)
+                .layout(Layout::top_down(Align::Min)));
+            body.set_clip_rect(ui.clip_rect().intersect(body_rect));
+            // Vertical is the normal scroll direction; an unusually long
+            // provider/model name can scroll horizontally rather than
+            // expanding the modal beyond its viewport.
+            egui::ScrollArea::both()
                 .id_salt("grp_edit_scroll")
                 .max_height(max_h)
-                .min_scrolled_height(max_h)
-                .auto_shrink([false, true])
+                .max_width(body_w)
+                .min_scrolled_height(0.0)
+                .min_scrolled_width(0.0)
+                .auto_shrink([false, false])
                 .scroll_bar_visibility(egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-                .show(ui, |ui| {
+                .show(&mut body, |ui| {
             egui::Grid::new("grp_edit_grid")
                 .num_columns(2)
+                .max_col_width((body_w - 150.0).max(100.0))
                 .spacing([14.0, 8.0])
                 .show(ui, |ui| {
                     ui.label(RichText::new(i18n::t("组名")).size(11.5).color(palette.text_muted));
@@ -435,7 +472,7 @@ fn dlg_group_edit(
                                 let mut toks = split_csv(&e.models_text);
                                 egui::ScrollArea::vertical()
                                     .id_salt("grp_model_scroll")
-                                    .max_height(200.0)
+                                    .max_height(if viewport.height() < 700.0 { 150.0 } else { 200.0 })
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
                                         for mdl in &universe {
@@ -505,6 +542,7 @@ fn dlg_group_edit(
                     }
                 });
                 });
+            drop(body);
 
             ui.add_space(14.0);
             ui.horizontal(|ui| {

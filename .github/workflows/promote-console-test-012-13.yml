@@ -1,0 +1,286 @@
+name: Promote verified Harbor Console v0.1.2-test.13 to Test channel
+on:
+  push:
+    branches: ['release/promote-verified-console-test-011-1']
+    paths: ['.github/workflows/promote-console-test-012-13.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: harbor-console-v012-test13-promotion
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: sdbzd/agent-harbor-console
+      STAGE_RUN: '51498609206'
+      STAGE_JOB: '159151454396'
+      SOURCE: '404b98c21d4cbb0153639c7db6e07822427ab431'
+      SOURCE_TREE: '3a06fed270dc00ba7ace1f3a10b7244e78ab3729'
+      MAIN_PRIOR: 'fe89eff91a60a879eba5f406746b52d895b21d54'
+      # Supply only the verified exact normal two-parent main merge.
+      MAIN_MERGE: 'b1fd319e8c17da3d129953ae1bea3220e41c2efd'
+      ARTIFACT: '17731688816'
+      ARCHIVE_SHA: '53de22a7ec69641fde97725fd69e3297647664a3898ff959dbad17ed8b39b77c'
+      ARCHIVE_SIZE: '5342963'
+      PHYSICAL_RECEIPT_SHA: '26fb48098d34436dfcc35b92d7c53b9155c8e0d1d8d0b0e4a3b96df318a41d49'
+      PE_SIZE: '13301760'
+      PE_SHA: '0b9eb2205a40610665e3d173b7dcecb980ddb101c7a505cd787486d59179eacd'
+      SUM_SHA: '80ad79bca443c387b7f1116df2e8a355277f9b5bf0c5e274ed480d2780936ec4'
+      SOURCE_SHA: '272ca3a04faaf05b032c790f5f78caae5125c6240b193e32de31f2b5f8f98a20'
+      TAG_SHA: '3f0290dc50d3e4d2592fe984b76e9b2a99449e9ab5082893d8199bd0cad60b87'
+      TAG: 'v0.1.2-test.13'
+      ASSET: 'fag-console.exe'
+    steps:
+      - name: Validate exact staging identity and publish a non-Latest Test prerelease
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          function Read-GitHubJson([string]$path) {
+            $raw = & gh api $path
+            if ($LASTEXITCODE -ne 0) { throw "GitHub API read failed: $path" }
+            return ($raw | ConvertFrom-Json)
+          }
+          function Read-IfPresent([string]$path) {
+            $raw = & gh api $path 2>&1
+            if ($LASTEXITCODE -eq 0) { return (($raw -join "`n") | ConvertFrom-Json) }
+            if (($raw -join ' ') -notmatch 'HTTP 404') { throw "GitHub lookup failed without a confirmed 404: $path" }
+            return $null
+          }
+          function Hash([string]$path) { (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() }
+          if ($env:GITHUB_REPOSITORY -cne $env:GH_REPO -or $env:GITHUB_EVENT_NAME -cne 'push' -or
+              $env:GITHUB_REF -cne 'refs/heads/release/promote-verified-console-test-011-1') { throw 'Wrong repository or promotion trigger' }
+          $prefix = "repos/$env:GH_REPO"
+          if ($env:MAIN_MERGE -cnotmatch '^[0-9a-f]{40}$' -or
+              $env:PHYSICAL_RECEIPT_SHA -cnotmatch '^[0-9a-f]{64}$' -or
+              $env:PE_SHA -cnotmatch '^[0-9a-f]{64}$' -or
+              $env:SUM_SHA -cnotmatch '^[0-9a-f]{64}$' -or
+              $env:SOURCE_SHA -cnotmatch '^[0-9a-f]{64}$' -or
+              $env:TAG_SHA -cnotmatch '^[0-9a-f]{64}$' -or
+              $env:PE_SIZE -cnotmatch '^[1-9][0-9]{0,7}$' -or
+              [long]$env:PE_SIZE -gt 67108864) { throw 'Exact accepted main merge and physical Windows smoke receipt have not been supplied' }
+          function Assert-AcceptedMain {
+            $source = Read-GitHubJson "$prefix/git/commits/$env:SOURCE"
+            $main = (Read-GitHubJson "$prefix/git/ref/heads/main").object
+            $merge = Read-GitHubJson "$prefix/git/commits/$env:MAIN_MERGE"
+            if ($source.sha -cne $env:SOURCE -or $source.tree.sha -cne $env:SOURCE_TREE -or
+                @($source.parents).Count -ne 1 -or $source.parents[0].sha -cne 'fe89eff91a60a879eba5f406746b52d895b21d54' -or
+                $main.type -cne 'commit' -or $main.sha -cne $env:MAIN_MERGE -or
+                $merge.sha -cne $env:MAIN_MERGE -or $merge.tree.sha -cne $env:SOURCE_TREE -or
+                @($merge.parents).Count -ne 2 -or $merge.parents[0].sha -cne $env:MAIN_PRIOR -or
+                $merge.parents[1].sha -cne $env:SOURCE) { throw 'Main is not the exact accepted two-parent merge of the tested tree' }
+            $workflow = Read-GitHubJson "$prefix/contents/.github/workflows/ci.yml?ref=$env:SOURCE"
+            if ($workflow.sha -cne 'f51553e224ac2910e1f69b2c43441ce953c4cba5') { throw 'Unexpected Windows CI workflow blob' }
+          }
+          function Assert-PublisherIdentity {
+            $publisher = Read-GitHubJson "$prefix/git/commits/$env:GITHUB_SHA"
+            $publisherRef = (Read-GitHubJson "$prefix/git/ref/heads/release/promote-verified-console-test-011-1").object
+            $publisherParent = 'f6ae4ad906a082f53bc5bf8f2c0e9934a07375c8'
+            $change = Read-GitHubJson "$prefix/compare/$publisherParent...$env:GITHUB_SHA"
+            if ($publisher.sha -cne $env:GITHUB_SHA -or $publisherRef.type -cne 'commit' -or $publisherRef.sha -cne $env:GITHUB_SHA -or
+                @($publisher.parents).Count -ne 1 -or $publisher.parents[0].sha -cne $publisherParent -or
+                $change.status -cne 'ahead' -or $change.ahead_by -ne 1 -or $change.behind_by -ne 0 -or
+                @($change.files).Count -ne 1 -or $change.files[0].filename -cne '.github/workflows/promote-console-test-012-13.yml' -or
+                $change.files[0].status -cne 'added') { throw 'Unexpected publisher branch commit' }
+          }
+          Assert-PublisherIdentity
+          Assert-AcceptedMain
+          # This Console-only release has no dependency on any Core release.
+          $run = Read-GitHubJson "$prefix/actions/runs/$env:STAGE_RUN"
+          if ($run.head_sha -cne $env:SOURCE -or $run.head_branch -cne 'test/windows-integration-20261218' -or
+              $run.path -cne '.github/workflows/ci.yml' -or $run.event -cne 'pull_request' -or
+              $run.head_repository.full_name -cne $env:GH_REPO -or
+              $run.status -cne 'completed' -or $run.conclusion -cne 'success') { throw 'Unexpected verified CI identity' }
+          $jobs = @( (Read-GitHubJson "$prefix/actions/runs/$env:STAGE_RUN/jobs?per_page=100").jobs )
+          $wins = @($jobs | Where-Object { $_.id -eq [long]$env:STAGE_JOB -and $_.name -ceq 'check' -and $_.status -ceq 'completed' -and $_.conclusion -ceq 'success' })
+          if ($wins.Count -ne 1 -or @($jobs | Where-Object { $_.id -ne [long]$env:STAGE_JOB -and $_.conclusion -cne 'skipped' }).Count -ne 0) { throw 'Pinned Windows stage job failed' }
+          foreach ($name in @('Bind a validated integration tree to its staged Test release identity','Run cargo +stable check --locked --all-targets','Run cargo +stable test --locked --all-targets','Build Windows portable executable','Smoke exact Windows Console release executable without opening a GUI','Stage portable package','Run actions/upload-artifact@v4')) {
+            if (@($wins[0].steps | Where-Object { $_.name -ceq $name -and $_.conclusion -ceq 'success' }).Count -ne 1) { throw "Missing validated stage step: $name" }
+          }
+          # Verify exact final test receipts from the same official Windows job.
+          # Raw logs can include ANSI terminal sequences. Capture bytes inside
+          # subprocess pipes only, strip SGR and reject any other controls;
+          # no displaying, executing or forwarding raw logs.
+          @'
+          import os, re, subprocess
+          result = subprocess.run(["gh","api","--allow-escape-sequences",
+              "repos/sdbzd/agent-harbor-console/actions/jobs/" + os.environ["STAGE_JOB"] + "/logs"],
+              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
+          assert result.returncode == 0, "CI log fetch failed"
+          data = re.sub(rb"\x1b\[[0-9;]*m", b"", result.stdout)
+          assert not re.search(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", data), "Unexpected CI log control byte"
+          lines = data.decode("utf-8", errors="strict").splitlines()
+          names = (
+              "kernel::gateway::context_inspector::tests::joins_only_canonical_observation_attempts_and_preserves_shape",
+              "kernel::gateway::context_inspector::tests::rejects_mixed_sources_duplicate_or_invalid_observation_and_usage",
+              "kernel::gateway::context_inspector::tests::unverified_terminal_unknown_and_overflow_fail_closed",
+              "ui::context_inspector::tests::render_typed_samples_and_reset_discard_old_worker",
+              "kernel::gateway::context_inspector::tests::rejects_inconsistent_shape_pairs_but_accepts_tool_byte_growth",
+              "kernel::gateway::context_inspector::tests::validates_watermarks_and_cross_query_ids_not_insertion_order",
+              "ui::context_inspector::tests::queued_worker_receipt_keeps_actual_completion_age_and_error_keeps_last_data",
+          )
+          for name in names:
+              assert sum(x.endswith("test " + name + " ... ok") for x in lines) == 1, "Exact Context Inspector regression test receipt absent"
+          for succeeded, ignored in ((204,2),(3,0)):
+              expected = f"test result: ok. {succeeded} passed; 0 failed; {ignored} ignored; 0 measured; 0 filtered out;"
+              assert sum(expected in x for x in lines) == 1, "Expected Windows test count absent"
+          print("Verified exact seven Context Inspector tests; total 207 passed, 2 ignored")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Exact official Windows CI log verification failed' }
+          $allArtifacts = @((Read-GitHubJson "$prefix/actions/runs/$env:STAGE_RUN/artifacts?per_page=100").artifacts)
+          if ($allArtifacts.Count -ne 1 -or $allArtifacts[0].id -ne [long]$env:ARTIFACT) { throw 'Unexpected artifact set' }
+          $art = Read-GitHubJson "$prefix/actions/artifacts/$env:ARTIFACT"
+          if ($art.expired -or $art.name -cne ('harbor-console-{0}-windows-x64-staging' -f $env:TAG) -or
+              $art.digest -cne "sha256:$env:ARCHIVE_SHA" -or $art.size_in_bytes -ne [long]$env:ARCHIVE_SIZE -or
+              $art.workflow_run.id -ne [long]$env:STAGE_RUN -or $art.workflow_run.head_sha -cne $env:SOURCE) { throw 'Unexpected staging identity' }
+          & curl.exe -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --header "Authorization: Bearer $env:GH_TOKEN" --output stage.zip "https://api.github.com/$prefix/actions/artifacts/$env:ARTIFACT/zip"
+          if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath stage.zip).Length -ne [long]$env:ARCHIVE_SIZE -or
+              (Hash stage.zip) -cne $env:ARCHIVE_SHA) { throw 'Staging archive checksum mismatch' }
+          # Outer and every exact physical Windows verified inner member are pinned.
+          # The physical native CLI smoke was read-only; no interactive click claimed.
+          & python -c "import zipfile; z=zipfile.ZipFile('stage.zip'); bad=z.testzip(); z.close(); assert bad is None, bad"
+          if ($LASTEXITCODE -ne 0) { throw 'Staging CRC validation failed' }
+          $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath stage.zip).Path)
+          try {
+            $fixed = @{
+              'CHANGELOG.md' = @(2099,'376037e205e277607379dbd135b8685037d003eb5a896d3fd15c84002eed946a')
+              'LICENSE' = @(1111,'8a488672a2fa04828f7048bdfbd5a688a21b155f178aaeadfe8d45301b0c3b2d')
+              'README.md' = @(2997,'98ef173f051d35194f0eeefac359fb41f8004c294ed777511781a0b2a53b952a')
+              'SOURCE.txt' = @(42,$env:SOURCE_SHA)
+              'TAG.txt' = @(16,$env:TAG_SHA)
+              'fag-console.exe' = @([long]$env:PE_SIZE,$env:PE_SHA)
+              'SHA256SUMS.txt' = @(83,$env:SUM_SHA)
+            }
+            $wanted = @($fixed.Keys)
+            $names = @($zip.Entries | ForEach-Object FullName)
+            if ($names.Count -ne $wanted.Count -or ($names | Sort-Object -Unique).Count -ne $names.Count -or
+                (Compare-Object $names $wanted -CaseSensitive)) { throw 'Unexpected or duplicate ZIP entry' }
+            $expected = @{}
+            foreach ($name in $wanted) {
+              $entry = $zip.GetEntry($name)
+              if ($entry.Length -lt 1 -or $entry.Length -gt 67108864) { throw "Unexpected bounded member size: $name" }
+              if ($fixed.ContainsKey($name) -and $entry.Length -ne [long]$fixed[$name][0]) { throw "Staged member size mismatch: $name" }
+              if ($name -ceq 'SHA256SUMS.txt' -and $entry.Length -ne 83) { throw 'Unexpected staged checksum length' }
+              $stream = $entry.Open()
+              try { $digest = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant() }
+              finally { $stream.Dispose() }
+              if ($fixed.ContainsKey($name) -and $digest -cne $fixed[$name][1]) { throw "Staged member digest mismatch: $name" }
+              $expected[$name] = @([long]$entry.Length,$digest)
+            }
+            foreach ($name in @('fag-console.exe','SHA256SUMS.txt','TAG.txt','SOURCE.txt','LICENSE')) {
+              [IO.Compression.ZipFileExtensions]::ExtractToFile($zip.GetEntry($name), (Join-Path (Get-Location) $name), $false)
+              if ((Get-Item -LiteralPath $name).Length -ne [long]$expected[$name][0] -or (Hash $name) -cne $expected[$name][1]) {
+                throw "Extracted stage identity mismatch: $name"
+              }
+            }
+          } finally { $zip.Dispose() }
+          $exeSize = [long]$expected[$env:ASSET][0]
+          $exeSha = [string]$expected[$env:ASSET][1]
+          if ($exeSha -cnotmatch '^[0-9a-f]{64}$' -or
+              (Get-Content -LiteralPath TAG.txt -Raw).Trim() -cne $env:TAG -or
+              (Get-Content -LiteralPath SOURCE.txt -Raw).Trim() -cne $env:SOURCE -or
+              (Get-Content -LiteralPath SHA256SUMS.txt -Raw) -cne "$exeSha  $env:ASSET`r`n" -or
+              (Hash $env:ASSET) -cne $exeSha -or (Get-Item -LiteralPath $env:ASSET).Length -ne $exeSize) { throw 'Console EXE identity mismatch' }
+          Write-Host "Exact archive member PE: $exeSize bytes SHA256=$exeSha"
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $env:ASSET).Path)
+          if ($bytes.Length -lt 64 -or $bytes[0] -ne 77 -or $bytes[1] -ne 90) { throw 'Not a PE' }
+          $pe = [BitConverter]::ToInt32($bytes,60)
+          if ($pe -lt 64 -or $pe -gt ($bytes.Length-26) -or [BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or
+              [BitConverter]::ToUInt16($bytes,$pe+4) -ne 0x8664 -or [BitConverter]::ToUInt16($bytes,$pe+24) -ne 0x20b) { throw 'Not Windows x64 PE32+' }
+          $raw = [Text.Encoding]::ASCII.GetString($bytes)
+          if (!$raw.Contains($env:TAG) -or !$raw.Contains($env:SOURCE)) { throw 'Missing embedded version or build source' }
+          function PriorFeedIdentity {
+            $releases = @(Read-GitHubJson "$prefix/releases?per_page=100")
+            if ($releases.Count -ge 100) { throw 'Release inventory requires pagination' }
+            $rows = @($releases | Where-Object tag_name -CNE $env:TAG | Sort-Object id | ForEach-Object {
+              $rel = $_
+              $tagRef = Read-GitHubJson "$prefix/git/ref/tags/$($rel.tag_name)"
+              [ordered]@{ id=$rel.id; tag=$rel.tag_name; draft=$rel.draft; prerelease=$rel.prerelease;
+                target=$rel.target_commitish; tag_type=$tagRef.object.type; tag_sha=$tagRef.object.sha;
+                assets=@($rel.assets | Sort-Object id | ForEach-Object {
+                  [ordered]@{id=$_.id; name=$_.name; size=$_.size; digest=$_.digest; state=$_.state; url=$_.browser_download_url}
+                }) }
+            })
+            return (ConvertTo-Json -InputObject $rows -Depth 8 -Compress)
+          }
+          $priorLatest = (Read-IfPresent "$prefix/releases/latest").tag_name
+          $priorFeed = PriorFeedIdentity
+          $verifiedPrior = Read-GitHubJson "$prefix/releases/tags/v0.1.2-test.12"
+          $verifiedPriorRef = Read-GitHubJson "$prefix/git/ref/tags/v0.1.2-test.12"
+          $verifiedPriorPe = @($verifiedPrior.assets | Where-Object { $_.id -eq 931946100 -and $_.name -ceq 'fag-console.exe' -and $_.size -eq 13181952 -and $_.digest -ceq 'sha256:f30b7dc2491986e34f32b21d180f53d563235a0bc5c940672fe1bd1235efcd91' -and $_.state -ceq 'uploaded' })
+          if ($verifiedPrior.id -ne 495543705 -or $verifiedPrior.draft -or !$verifiedPrior.prerelease -or
+              $verifiedPrior.target_commitish -cne '0a36915465d2f447eb048b55f138a4ae325ee988' -or
+              $verifiedPriorRef.object.type -cne 'commit' -or $verifiedPriorRef.object.sha -cne '0a36915465d2f447eb048b55f138a4ae325ee988' -or $verifiedPriorPe.Count -ne 1 -or $null -ne $priorLatest) { throw 'Prior Test12 or Latest identity changed' }
+          function Assert-PriorFeed {
+            if ((PriorFeedIdentity) -cne $priorFeed -or (Read-IfPresent "$prefix/releases/latest").tag_name -cne $priorLatest) {
+              throw 'Prior releases or Latest changed; inspect before continuation'
+            }
+          }
+          if ((Read-IfPresent "$prefix/releases/tags/$env:TAG") -or (Read-IfPresent "$prefix/git/ref/tags/$env:TAG")) { throw 'Release or tag exists; do not overwrite' }
+          $known = @(gh release list -R $env:GH_REPO --limit 100 --json tagName,isDraft | ConvertFrom-Json)
+          if ($LASTEXITCODE -ne 0 -or ($known | Where-Object tagName -CEQ $env:TAG)) { throw 'Release inventory not clear' }
+          @'
+          Windows Test channel only. In Console, use Check updates, then Update Console.
+          Adds a read-only Context Inspector under Analytics. It makes two bounded diagnostic queries only when the user clicks Read recent diagnostics. Core diagnostic setting HARBOR_CONTEXT_DIAGNOSTICS remains explicit process-start opt-in, off by default; this build never changes it. The existing Core shape diagnostic samples requests with at least 64 KiB of plain message strings or 128 messages. No samples does not mean zero usage.
+          Shows recent sampled request sizes and RTK before/after plain UTF-8 byte composition by system/developer, user, assistant, tool and other roles. It excludes structured content and tool schemas; not a tokenizer, client-specific categorizer, complete session timeline or context-window occupancy meter. Same-observation upstream attempt records can show checked normalized prompt and cached fields and their field ratio, with adapter semantics unverified. These are not new input, billing, downstream completion or full session totals. Missing or unverified fields remain unknown, bounded independent log snapshots may omit events, and only typed diagnostic values are retained for display; no raw message content is shown. Cached sample age reflects actual read completion.
+          No Core routing, settings, credentials, installer or update behavior changed. Windows CI passed 207 tests (2 ignored), including seven exact Context Inspector regressions with synthetic inputs. The exact staged release PE passed isolated native config-directory CLI smoke in CI and on physical Windows. No real diagnostic query, interactive GUI validation or live service replacement was performed. Test-only release, no Stable or Latest change.
+          '@ | Set-Content -Encoding utf8 -LiteralPath release-notes.md
+          Assert-PublisherIdentity
+          Assert-AcceptedMain
+          Assert-PriorFeed
+          & gh release create $env:TAG -R $env:GH_REPO --target $env:SOURCE --draft --prerelease --latest=false --title "Agent Harbor Console $env:TAG (Windows)" --notes-file release-notes.md $env:ASSET SHA256SUMS.txt LICENSE
+          if ($LASTEXITCODE -ne 0) { throw 'Draft creation failed' }
+          $drafts = @(Read-GitHubJson "$prefix/releases?per_page=100" | Where-Object tag_name -CEQ $env:TAG)
+          if ($drafts.Count -ne 1) { throw 'Draft identity ambiguous' }
+          $draft = $drafts[0]
+          function Assert-UploadedAssets($release) {
+            $wanted = @($env:ASSET,'SHA256SUMS.txt','LICENSE')
+            $seen = @($release.assets | ForEach-Object name)
+            if ($seen.Count -ne 3 -or (Compare-Object $seen $wanted -CaseSensitive)) { throw 'Unexpected release assets' }
+            foreach ($name in $wanted) {
+              $member = @($release.assets | Where-Object name -CEQ $name)
+              if ($member.Count -ne 1 -or $member[0].size -ne [long]$expected[$name][0] -or
+                  $member[0].digest -cne "sha256:$($expected[$name][1])" -or $member[0].state -cne 'uploaded') {
+                throw "Release asset identity mismatch: $name"
+              }
+            }
+          }
+          if (!$draft.draft -or !$draft.prerelease -or $draft.target_commitish -cne $env:SOURCE) { throw 'Draft invalid; left unpublished' }
+          Assert-UploadedAssets $draft
+          $draftRef = Read-IfPresent "$prefix/git/ref/tags/$env:TAG"
+          if ($draftRef -and ($draftRef.object.type -cne 'commit' -or $draftRef.object.sha -cne $env:SOURCE)) {
+            throw 'Unexpected draft tag ref; left unpublished'
+          }
+          Assert-PublisherIdentity
+          Assert-AcceptedMain
+          Assert-PriorFeed
+          & gh release edit $env:TAG -R $env:GH_REPO --draft=false --prerelease --latest=false
+          if ($LASTEXITCODE -ne 0) { throw 'Publication call failed' }
+          $ref = Read-GitHubJson "$prefix/git/ref/tags/$env:TAG"
+          $pub = Read-GitHubJson "$prefix/releases/tags/$env:TAG"
+          Assert-UploadedAssets $pub
+          $pubAsset = @($pub.assets | Where-Object name -CEQ $env:ASSET)
+          $url = "https://github.com/$env:GH_REPO/releases/download/$env:TAG/$env:ASSET"
+          if ($ref.object.type -cne 'commit' -or $ref.object.sha -cne $env:SOURCE -or $pub.draft -or !$pub.prerelease -or
+              $pubAsset.Count -ne 1 -or $pubAsset[0].browser_download_url -cne $url -or
+              $pubAsset[0].digest -cne "sha256:$exeSha" -or $pubAsset[0].size -ne $exeSize -or
+              (Read-IfPresent "$prefix/releases/latest").tag_name -cne $priorLatest) { throw 'Unexpected public Test feed metadata; inspect before retry' }
+          & curl.exe -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 --output verified-public.exe $url
+          if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath verified-public.exe).Length -ne $exeSize -or
+              (Hash verified-public.exe) -cne $exeSha) { throw 'Anonymous re-download failed; inspect before retry' }
+          foreach ($name in @('SHA256SUMS.txt','LICENSE')) {
+            $sidecarUrl = "https://github.com/$env:GH_REPO/releases/download/$env:TAG/$name"
+            $member = @($pub.assets | Where-Object name -CEQ $name)
+            if ($member.Count -ne 1 -or $member[0].browser_download_url -cne $sidecarUrl) { throw 'Unexpected sidecar URL' }
+            $out = "verified-public-$name"
+            & curl.exe -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 --output $out $sidecarUrl
+            if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $out).Length -ne [long]$expected[$name][0] -or
+                (Hash $out) -cne $expected[$name][1]) { throw "Anonymous sidecar download verification failed: $name; inspect before retry" }
+          }
+          Assert-PriorFeed
+          "Verified Test channel: $url SHA256=$exeSha bytes=$exeSize"
+          exit 0

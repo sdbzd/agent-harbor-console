@@ -4,7 +4,7 @@
 use crate::kernel::i18n;
 use crate::config_io::ConfigIo;
 use egui::{
-    Align, Id, Layout, Modal, RichText,
+    Align, Id, Layout, RichText,
     Ui,
 };
 
@@ -166,13 +166,10 @@ pub(super) fn dlg_groups(
     let r_rows = rows_of(&m, GroupKind::Routing);
     let a_rows = rows_of(&m, GroupKind::Agent);
 
-    let resp = Modal::new(Id::new("dlg_groups_list"))
-        .frame(route_modal_frame(ui))
+    let resp = route_modal(ui, Id::new("dlg_groups_list"), 680.0)
         .show(ui.ctx(), |ui| graphite::scope(ui, |ui| {
             let palette = palette_for_ui(ui);
-            let width = route_modal_width(ui, 680.0);
-            ui.set_width(width);
-            let start_y = ui.cursor().top();
+            let start_y = route_modal_setup(ui, 680.0);
             ui.label(RichText::new(i18n::t("分组管理")).heading().strong());
             ui.add_space(4.0);
             route_modal_path(ui, &scope.io.config_path());
@@ -193,7 +190,7 @@ pub(super) fn dlg_groups(
             egui::ScrollArea::vertical()
                 .id_salt("grp_list")
                 .max_height(max_h)
-                .min_scrolled_height(0.0)
+                .min_scrolled_height(max_h)
                 .auto_shrink([false, true])
                 .scroll_bar_visibility(egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                 .show(ui, |ui| {
@@ -312,13 +309,10 @@ fn dlg_group_edit(
     let mut saved = false;
     let mut cancelled = false;
     let title = i18n::tf("{}{}", &[&if e.orig.is_none() { i18n::t("新增") } else { i18n::t("编辑") }, &e.kind.label()]);
-    let resp = Modal::new(Id::new("dlg_group_edit"))
-        .frame(route_modal_frame(ui))
+    let resp = route_modal(ui, Id::new("dlg_group_edit"), 560.0)
         .show(ui.ctx(), |ui| graphite::scope(ui, |ui| {
             let palette = palette_for_ui(ui);
-            let width = route_modal_width(ui, 560.0);
-            ui.set_width(width);
-            let start_y = ui.cursor().top();
+            let start_y = route_modal_setup(ui, 560.0);
             ui.label(RichText::new(title).heading().strong());
             ui.add_space(4.0);
             route_modal_path(ui, &scope.io.config_path());
@@ -337,7 +331,7 @@ fn dlg_group_edit(
             egui::ScrollArea::vertical()
                 .id_salt("grp_edit_scroll")
                 .max_height(max_h)
-                .min_scrolled_height(0.0)
+                .min_scrolled_height(max_h)
                 .auto_shrink([false, true])
                 .scroll_bar_visibility(egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                 .show(ui, |ui| {
@@ -563,17 +557,14 @@ fn dlg_confirm_del(
 ) -> bool {
     let mut yes = false;
     let mut no = false;
-    let resp = Modal::new(Id::new("dlg_group_del"))
-        .frame(route_modal_frame(ui))
+    let resp = route_modal(ui, Id::new("dlg_group_del"), 430.0)
         .show(ui.ctx(), |ui| graphite::scope(ui, |ui| {
-            let width = route_modal_width(ui, 430.0);
-            ui.set_width(width);
-            let start_y = ui.cursor().top();
+            let start_y = route_modal_setup(ui, 430.0);
             ui.label(RichText::new(i18n::t("删除分组")).heading().strong());
             ui.add_space(8.0);
             let max_h = route_modal_body_height(ui, start_y, ui.ctx().viewport_rect().height());
             egui::ScrollArea::vertical().id_salt("grp_delete_scroll")
-                .max_height(max_h).min_scrolled_height(0.0).auto_shrink([false, true])
+                .max_height(max_h).min_scrolled_height(max_h).auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(i18n::tf("确定删除{}「{}」？\n会移除 config.yaml 里该组的整块配置，其它组不受影响。", &[&kind.label(), &name])),

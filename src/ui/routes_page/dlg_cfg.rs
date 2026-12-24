@@ -4,7 +4,7 @@
 use crate::kernel::i18n;
 use crate::config_io::ConfigIo;
 use egui::{
-    Align, Id, Layout, Modal, RichText,
+    Align, Id, Layout, RichText,
     Ui,
 };
 
@@ -33,13 +33,10 @@ pub(super) fn dlg_cfg(
     prov_names.sort();
     prov_names.dedup();
     let group_names = d.group_names.clone();
-    let resp = Modal::new(Id::new("dlg_routing_cfg"))
-        .frame(route_modal_frame(ui))
+    let resp = route_modal(ui, Id::new("dlg_routing_cfg"), 620.0)
         .show(ui.ctx(), |ui| graphite::scope(ui, |ui| {
             let palette = palette_for_ui(ui);
-            let width = route_modal_width(ui, 620.0);
-            ui.set_width(width);
-            let start_y = ui.cursor().top();
+            let start_y = route_modal_setup(ui, 620.0);
             ui.label(RichText::new(i18n::t("路由配置")).heading().strong());
             ui.add_space(4.0);
             route_modal_path(ui, &io.config_path());
@@ -64,7 +61,9 @@ pub(super) fn dlg_cfg(
             egui::ScrollArea::vertical()
                 .id_salt("cfg_scroll")
                 .max_height(max_h)
-                .min_scrolled_height(0.0)
+                // A previously small Modal max rect must not collapse this
+                // body; auto_shrink still follows actual sparse content.
+                .min_scrolled_height(max_h)
                 .auto_shrink([false, true])
                 .scroll_bar_visibility(egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                 .show(ui, |ui| {

@@ -32,47 +32,32 @@ jobs:
               $env:EXPECTED_BASE_SHA -cne '0e2d681c3e6776332e45ff17ffed5d4c646c2383') {
             throw 'Unexpected Test.19 repository or exact PR identity'
           }
-          # W is a normal two-parent integration wrapper over the existing diagnostic
+          # W is a normal two-parent integration wrapper over the existing integration
           # branch; P is the clean, single-parent production commit. Build only their
           # identical reviewed tree, and identify the resulting binary by P, not W.
-          $diagnosticTip = '964509a2c1e1bef157070a9d80bb997229357a60'
-          $productionBase = 'bef799c40833a6760fce2baf61cef544ee703015'
+          $previousTip = '70489822e9bed6330ffb5fd1bc1eb8af134b5190'
+          $productionBase = 'bc42919b5d3879d19d82317cd565e4a259566ccc'
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
           if ($parents.Count -ne 3 -or $parents[0] -cne $head -or
-              $parents[1] -cne $diagnosticTip -or $parents[2] -cnotmatch '^[0-9a-f]{40}$' -or
-              (git rev-parse "$diagnosticTip^{tree}").Trim() -cne 'b43985e8e835c9776c1d1131934f533bb7a5715e') {
-            throw 'Unexpected Test.19 two-parent integration wrapper or diagnostic lineage'
+              $parents[1] -cne $previousTip -or $parents[2] -cnotmatch '^[0-9a-f]{40}$' -or
+              (git rev-parse "$previousTip^{tree}").Trim() -cne '4a38c5b57feb0da143710c7803b810c53c5bc414') {
+            throw 'Unexpected Test.19 two-parent integration wrapper or preceding integration lineage'
           }
           $production = $parents[2]
           $productionParents = @((git rev-list --parents -n 1 $production).Trim() -split '\s+')
           if ($productionParents.Count -ne 2 -or $productionParents[0] -cne $production -or
               $productionParents[1] -cne $productionBase -or
-              (git rev-parse "$productionBase^{tree}").Trim() -cne '9f3c1e059a38882d7326bd7d5d7b0d5dc7767779' -or
+              (git rev-parse "$productionBase^{tree}").Trim() -cne '4a38c5b57feb0da143710c7803b810c53c5bc414' -or
               (git rev-parse "$production^{tree}").Trim() -cne (git rev-parse 'HEAD^{tree}').Trim()) {
             throw 'Unexpected Test.19 clean production parent or wrapper/production tree mismatch'
           }
           $expectedBlobs = @{
-            'src/ui/theme.rs' = 'a7be930158e1379e5fb1377990388fd7023f25c5'
-            'src/ui/widgets.rs' = '529e017d3c2adcbe4839ffa8ba082434493af982'
-            'src/ui/radar_page.rs' = '80642a2f5c8fc1e7860ae149b670d4b7edfd2f3a'
-            'src/ui/logs_page.rs' = '529ed6876a2d97a22c91736f33fcbd30c86bca92'
-            'src/ui/metadata_page.rs' = 'ad62d80ea0e2db699292fc376c13cefdd2f911ef'
-            'src/ui/reliability_page.rs' = '4112774b16cb42b1b25cadb97bad49f3b88c3834'
-            'src/ui/settings_page.rs' = '4251a9f7dab070418206dee5e64cfcee5739d1f9'
-            'src/ui/svc.rs' = '9e03ccf89cdb61a93bd0d10f48f3dda40a9b04e8'
-            'src/ui/updater_page.rs' = '83030ad449ae24ec7ebbe026d4e04a348ab5a5ed'
-            'src/ui/strategy_page.rs' = '249fcaf399d596c39884712aa9bde41fae6b5690'
-            'src/ui/routes_page/mod.rs' = 'b0af41dbc5c17363e875ac044a6580f49ec12597'
-            'src/ui/routes_page/dlg_cfg.rs' = 'b77a3e4aa7ab4dc46e500fe88f4e97dd0375f346'
-            'src/ui/routes_page/dlg_groups.rs' = 'b50a8c40b9593e4a908ae1f5dbc31ec15ebaa626'
-            'src/ui/routes_page/tab_groups.rs' = '2140c6e1a8fe9a651bf24e417d48ade5271a7519'
-            'src/ui/routes_page/tab_hot.rs' = '3e0ad337e266b35730be97e913640106670c6f93'
-            'src/ui/routes_page/tab_providers.rs' = 'c5ff1f65fa6a56e114ffb7b5f83464d9a9ba89f6'
-            'src/ui/routes_page/tab_routes.rs' = 'b947d3a2b866482a1caec6a68e6ca6e0b90400b4'
-            'src/ui/models_page.rs' = 'c275b52fa9cb0e8db3edc6d5d05d3edd65b5b4bd'
-            'src/ui/analytics_page.rs' = '738718320bdff5452186e90cd62fbfdd1e73d80c'
+            'src/ui/reliability_page.rs' = 'cb192d3048836059217d1787a6ca4602c73dfdff'
+            'src/ui/routes_page/mod.rs' = 'f2214e01350da73e49dde3694a9feb8b20f187f8'
+            'src/ui/strategy_page.rs' = 'ccff2aa2ebec0215e0b7ef7c09b54056c5070453'
+            'src/ui/metadata_page.rs' = '32228d845a51ae90d0f2879c949bbcb8f0097df1'
           }
-          # Compare P to the tested, clean Test.18 production baseline, not W to its diagnostic
+          # Compare P to the preceding clean Test.19 production baseline, not W to its integration
           # first parent. This excludes every fixture-only or unrelated change.
           $changed = @(git diff --name-only --no-renames $productionBase $production)
           $expectedPaths = @('.github/workflows/ci.yml') + @($expectedBlobs.Keys)
@@ -98,7 +83,7 @@ jobs:
           "HARBOR_BUILD_TAG=v0.1.2-test.19" | Add-Content -LiteralPath $env:GITHUB_ENV
           "HARBOR_PACKAGE_SOURCE=$production" | Add-Content -LiteralPath $env:GITHUB_ENV
           "Clean production P=$production; tested wrapper W=$head; identical tree=$((git rev-parse 'HEAD^{tree}').Trim())." | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-          'Full Windows locked checks/tests and exact unpublished Test.19 build; reviewed scoped theme parity, content-measured analytics columns, model viewport sizing and prior adaptive table heights. No diagnostic fixture, Core, Key/Settings mutation behavior, dependency or routing change.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          'Full Windows locked checks/tests and exact unpublished Test.19 build; reviewed scoped theme parity, model and analytics layout, truthful fallback rates, error categories, long provider identities and scroll reachability. Existing exact paint tests distinguish header from badge and wait for modal fade-in. No diagnostic fixture, Core, Key/Settings mutation behavior, dependency or routing change.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
       - run: rustup update stable
       - run: cargo +stable check --locked --all-targets
       - name: Run all Windows locked tests once and verify exact reviewed regression cases
@@ -158,9 +143,14 @@ jobs:
               'ui::models_page::model_catalog_tests::model_catalog_body_limit_uses_viewport_and_reserves_inspection',
               'ui::analytics_page::daily_model_render_tests::task_table_distributes_spare_width_and_keeps_measured_numeric_minima',
               'ui::analytics_page::daily_model_render_tests::measured_task_columns_fit_exact_billion_counts_in_both_themes',
-              'ui::analytics_page::daily_model_render_tests::task_table_exact_counts_render_right_aligned_in_both_themes'
+              'ui::analytics_page::daily_model_render_tests::task_table_exact_counts_render_right_aligned_in_both_themes',
+              'ui::reliability_page::compact_reliability_tests::fallback_rate_distinguishes_zero_no_denominator_inconsistent_and_tiny_values',
+              'ui::reliability_page::compact_reliability_tests::actual_reliability_surface_keeps_rate_ink_and_reported_failure_categories_distinct',
+              'ui::strategy_page::scoped_strategy_theme_tests::provider_width_preserves_narrow_layout_and_uses_wide_identity_room',
+              'ui::strategy_page::scoped_strategy_theme_tests::strategy_dense_short_window_reaches_fallback_editor_with_outer_wheel',
+              'ui::metadata_page::metadata_provider_width_expands_only_with_available_identity_room'
             )
-            if ($reviewed.Count -ne 48 -or @($reviewed | Where-Object { $_ -cmatch '^__' }).Count -ne 0 -or
+            if ($reviewed.Count -ne 53 -or @($reviewed | Where-Object { $_ -cmatch '^__' }).Count -ne 0 -or
                 @($reviewed | Sort-Object -Unique).Count -ne $reviewed.Count) {
               throw 'Test.19 exact regression allowlist was not finalized or contains duplicates'
             }

@@ -105,6 +105,26 @@ fn metadata_sync_summary(ui: &mut Ui, sources: usize, found: u64, updated: u64, 
     ]);
 }
 
+// The former 10% provider column clipped even moderately long channels
+// on wide surfaces. Use measured content only where the existing remainder
+// can still retain an 112pt update column. Narrow screens keep their
+// previous proportions and the full identifier tooltip.
+fn metadata_provider_width(available: f32, measured: f32) -> f32 {
+    let base = available * 0.10;
+    let overhead = 7.0 * 8.0 + egui::style::ScrollStyle::solid().allocated_width() + 4.0;
+    let cap = (available * 0.30 - overhead - 112.0)
+        .min(available * 0.18).min(240.0).max(base);
+    measured.clamp(base, cap)
+}
+
+fn metadata_provider_measure(ui: &Ui, rows: &[&MetaModelView]) -> f32 {
+    let longest = rows.iter().map(|m| m.provider.as_str())
+        .max_by_key(|s| s.len()).unwrap_or("");
+    let measured = ui.painter().layout_no_wrap(longest.to_owned(),
+        egui::FontId::proportional(11.5), egui::Color32::WHITE).size().x.ceil() + 8.0;
+    metadata_provider_width(ui.available_width(), measured)
+}
+
 fn tab_models(ui: &mut Ui, meta: Option<&Vec<MetaModelView>>, mui: &mut MetaUi) {
     let p = palette_for_ui(ui);
     let all = meta.map(|v| v.as_slice()).unwrap_or(&[]);
@@ -157,10 +177,12 @@ fn tab_models(ui: &mut Ui, meta: Option<&Vec<MetaModelView>>, mui: &mut MetaUi) 
         }
         let w = ui.available_width();
         let visible_rows = list.len().min(600);
+        let provider_width = metadata_provider_measure(ui, &list[..visible_rows]);
+        let table_id = format!("meta_models_provider_v1|{provider_width:.0}");
         compact_data_table(
             ui,
-            "meta_models",
-            &[Column::initial(w * 0.25), Column::initial(w * 0.10),
+            &table_id,
+            &[Column::initial(w * 0.25), Column::initial(provider_width),
               Column::initial(w * 0.075), Column::initial(w * 0.075),
               Column::initial(w * 0.085), Column::initial(w * 0.085),
               Column::initial(w * 0.13), Column::remainder()],
@@ -191,7 +213,9 @@ fn tab_models(ui: &mut Ui, meta: Option<&Vec<MetaModelView>>, mui: &mut MetaUi) 
                     } else {
                         &m.display_name
                     };
-                    ui.add(Label::new(RichText::new(name).size(12.0).color(p.text)).truncate()).on_hover_text(&m.model_id);
+                    let hover = if name == &m.model_id { m.model_id.clone() }
+                        else { format!("{name}\n{}", m.model_id) };
+                    ui.add(Label::new(RichText::new(name).size(12.0).color(p.text)).truncate()).on_hover_text(hover);
                 });
                 row.col(|ui| {
                     ui.add(Label::new(RichText::new(&m.provider).size(11.5).color(p.text)).truncate()).on_hover_text(&m.provider);
@@ -263,7 +287,8 @@ fn tab_sync(ui: &mut Ui, sync: Option<&Vec<SyncView>>) {
                 body.rows(META_ROW_H, list.len(), |mut row| {
                     let s = &list[row.index()];
                     row.col(|ui| {
-                        ui.add(Label::new(RichText::new(&s.source).size(12.5).color(p.text)).truncate());
+                        ui.add(Label::new(RichText::new(&s.source).size(12.5).color(p.text)).truncate())
+                            .on_hover_text(&s.source);
                     });
                     row.col(|ui| skin::muted(ui, &fmt_num(s.items_found)));
                     row.col(|ui| skin::muted(ui, &fmt_num(s.items_updated)));
@@ -273,7 +298,7 @@ fn tab_sync(ui: &mut Ui, sync: Option<&Vec<SyncView>>) {
                             ui.add(
                                 Label::new(RichText::new(short(e, 40)).size(11.0).color(p.red))
                                     .truncate(),
-                            );
+                            ).on_hover_text(e);
                         }
                         None => surface::status(ui, i18n::t("正常"), Tone::Success),
                     });
@@ -374,6 +399,15 @@ fn metadata_summary_cards_fit_narrow_and_keep_following_toolbar_spacing() {
     }
 }
 
+
+#[cfg(test)]
+#[test]
+fn metadata_provider_width_expands_only_with_available_identity_room() {
+    assert_eq!(metadata_provider_width(820.0, 200.0), 82.0);
+    assert_eq!(metadata_provider_width(1600.0, 80.0), 160.0);
+    assert_eq!(metadata_provider_width(1600.0, 200.0), 200.0);
+    assert_eq!(metadata_provider_width(1600.0, 1000.0), 240.0);
+}
 
 #[cfg(test)]
 #[test]

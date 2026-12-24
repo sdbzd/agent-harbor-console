@@ -20,9 +20,10 @@ pub(super) fn tab_routes(
     act: &mut RoutesAction,
 ) {
     let palette = palette_for_ui(ui);
-    let io = rui.io.clone();
-    // 一帧一次文件读，拿「配置意图」；网关给的 r.enabled 是「生效值」，两者分开显示
-    let intent = file_enabled(&io);
+    // Runtime rows never consult config.yaml. The local table uses only
+    // the explicit canonical file scope and the revision of its drawn rows.
+    let revision = rui.local.as_ref().map(|s| s.revision);
+    let intent = rui.local.as_ref().map(|s| s.views.intent.clone());
     let list = routes.map(|v| v.as_slice()).unwrap_or(&[]);
     let q = rui.search.trim().to_lowercase();
     let filtered: Vec<&RouteView> = list
@@ -62,12 +63,20 @@ pub(super) fn tab_routes(
                 ui.add_space(6.0);
                 surface::badge(ui, &r.kind, Tone::Neutral);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    // 启停就在卡片上：点一下直接落盘，没有第二道确认
-                    let want = intent
-                        .get(&(r.kind.clone(), r.name.clone()))
-                        .copied()
-                        .unwrap_or(r.enabled);
-                    route_switch(ui, &io, r, want, act);
+                    if let (Some(scope), Some(expected), Some(intent)) = (rui.local.as_mut(), revision, intent.as_ref()) {
+                        if let Some(want) = intent.get(&(r.kind.clone(), r.name.clone())).copied() {
+                            route_switch(ui, scope, &rui.io, expected, r, want, act);
+                        } else {
+                            skin::muted(ui, i18n::t("配置状态未知"));
+                        }
+                    } else {
+                        let (label, ink) = match r.reported_enabled {
+                            Some(true) => (i18n::t("运行态启用"), palette.green),
+                            Some(false) => (i18n::t("运行态停用"), palette.text_muted),
+                            None => (i18n::t("运行态启停未知"), palette.text_muted),
+                        };
+                        ui.label(RichText::new(label).size(11.5).color(ink));
+                    }
                 });
             });
             ui.add_space(6.0);

@@ -52,6 +52,26 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// Native solid bars use widget background by default (egui 0.34.3).
+/// The established card/background palette makes that nearly invisible; use
+/// the existing foreground ink instead, without changing allocation or hit areas.
+pub(crate) fn readable_solid_scroll() -> egui::style::ScrollStyle {
+    let mut scroll=egui::style::ScrollStyle::solid();
+    scroll.foreground_color=true;
+    scroll
+}
+
+/// Floating bars remain non-allocating and retain the native hover/drag
+/// behavior, but an overflowing area has a visible resting handle.
+pub(crate) fn readable_floating_scroll() -> egui::style::ScrollStyle {
+    let mut scroll=egui::style::ScrollStyle::floating();
+    scroll.floating_width=4.0;
+    scroll.dormant_handle_opacity=0.85;
+    scroll.active_handle_opacity=0.90;
+    scroll.dormant_background_opacity=0.25;
+    scroll
+}
+
 pub fn apply_light(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Light);
     ctx.global_style_mut(|style| {
@@ -69,6 +89,7 @@ pub fn apply_light(ctx: &egui::Context) {
         style.spacing.item_spacing = Vec2::new(8.0, 6.0);
         style.spacing.button_padding = Vec2::new(9.0, 4.0);
         style.spacing.interact_size.y = 26.0;
+        style.spacing.scroll = readable_floating_scroll();
         let v = &mut style.visuals;
         v.override_text_color = Some(TEXT);
         v.faint_bg_color = Color32::from_rgb(0xF4, 0xF7, 0xFB);
@@ -371,6 +392,94 @@ pub mod graphite {
                 if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
             }
             0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+        }
+
+        #[test]
+        fn native_scrollbars_paint_contrasting_resting_handles_without_allocation_change() {
+            use egui::containers::scroll_area::ScrollBarVisibility;
+            let old_solid=egui::style::ScrollStyle::solid();
+            let old_float=egui::style::ScrollStyle::floating();
+            let solid=crate::theme::readable_solid_scroll();
+            let floating=crate::theme::readable_floating_scroll();
+            assert_eq!(solid.allocated_width(),old_solid.allocated_width());
+            assert_eq!(floating.allocated_width(),old_float.allocated_width());
+            assert_eq!(solid.bar_width,old_solid.bar_width);
+            assert_eq!(floating.bar_width,old_float.bar_width);
+            assert!(solid.foreground_color && floating.foreground_color);
+            // Read the actual native bar rectangles. No custom painted thumb,
+            // no pointer hover, no guessed geometry, no external service.
+            fn count_handles(shape:&egui::Shape,clip:egui::Rect,color:Color32,
+                             horizontal:bool,cross:f32,viewport:f32)->usize {
+                match shape {
+                    egui::Shape::Rect(r) if r.fill==color => {
+                        let (cross_size,along)=if horizontal {
+                            (r.rect.height(),r.rect.width())
+                        } else {
+                            (r.rect.width(),r.rect.height())
+                        };
+                        ((cross_size-cross).abs()<=1.0 && along>=11.0 &&
+                            along<viewport-1.0 && clip.expand(1.0).contains_rect(r.rect)) as usize
+                    }
+                    egui::Shape::Vec(children)=>children.iter()
+                        .map(|s|count_handles(s,clip,color,horizontal,cross,viewport)).sum(),
+                    _=>0,
+                }
+            }
+            for dark in [false,true] {
+                for (style,cross,alpha) in [(solid,solid.bar_width,1.0),
+                    (floating,floating.floating_width,floating.dormant_handle_opacity)] {
+                    for horizontal in [false,true] {
+                        for dense in [false,true] {
+                            let ctx=egui::Context::default();
+                            crate::theme::apply_light(&ctx);
+                            crate::theme::set_graphite(&ctx,dark);
+                            let mut ink=Color32::TRANSPARENT;
+                            let mut track=Color32::TRANSPARENT;
+                            let mut viewport=0.0;
+                            let mut content_axis=0.0;
+                            let mut frame=None;
+                            // Let native show-factor animation settle, with no mouse input.
+                            for tick in 0..4 {
+                                frame=Some(ctx.run_ui(egui::RawInput{
+                                    screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(420.0,300.0))),
+                                    time:Some(f64::from(tick)*0.20),..Default::default()
+                                },|ui|scope(ui,|ui| {
+                                    ui.style_mut().spacing.scroll=style;
+                                    ink=ui.visuals().widgets.inactive.fg_stroke.color;
+                                    track=ui.visuals().extreme_bg_color;
+                                    let output=egui::ScrollArea::new([horizontal,!horizontal])
+                                        .id_salt("readable-bar-native")
+                                        .max_width(200.0).max_height(140.0)
+                                        .min_scrolled_width(0.0).min_scrolled_height(0.0)
+                                        .auto_shrink([false,false])
+                                        .scroll_bar_visibility(ScrollBarVisibility::VisibleWhenNeeded)
+                                        .show(ui,|ui| {
+                                            let long=if dense {600.0}else{40.0};
+                                            ui.allocate_space(if horizontal {egui::vec2(long,60.0)}else{egui::vec2(120.0,long)});
+                                        });
+                                    viewport=if horizontal{output.inner_rect.width()}else{output.inner_rect.height()};
+                                    content_axis=if horizontal{output.content_size.x}else{output.content_size.y};
+                                })));
+                            }
+                            let a=luminance(ink);
+                            let b=luminance(track);
+                            assert!((a.max(b)+0.05)/(a.min(b)+0.05)>=3.0,
+                                "resting handle must contrast with established theme track");
+                            let frame=frame.unwrap();
+                            let painted=frame.shapes.iter().map(|s|
+                                count_handles(&s.shape,s.clip_rect,ink.gamma_multiply(alpha),horizontal,cross,viewport)
+                            ).sum::<usize>();
+                            if dense {
+                                assert!(content_axis>viewport+1.0);
+                                assert_eq!(painted,1,"native resting thumb missing: dark={dark}, floating={}, horizontal={horizontal}",style.floating);
+                            } else {
+                                assert!(content_axis<=viewport+1.0);
+                                assert_eq!(painted,0,"no fabricated overflow thumb");
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         #[test]

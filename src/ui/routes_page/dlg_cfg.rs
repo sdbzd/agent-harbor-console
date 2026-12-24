@@ -3,7 +3,6 @@
 
 use crate::kernel::i18n;
 use crate::config_io::ConfigIo;
-use crate::gateway::Snapshot;
 use egui::{
     Align, Id, Layout, Modal, RichText,
     Ui,
@@ -19,11 +18,11 @@ pub(super) fn dlg_cfg(
     slot: &mut Option<CfgDraft>,
     mut d: CfgDraft,
     io: &ConfigIo,
-    snap: &Snapshot,
-) -> Option<RoutesAction> {
+    names: &[String],
+) -> Option<CfgDraft> {
     let mut save = false;
     let mut cancel = false;
-    let mut prov_names: Vec<String> = chip_names(io, snap);
+    let mut prov_names: Vec<String> = names.to_vec();
     for r in &d.rules {
         for p in &r.providers {
             if !prov_names.contains(p) {
@@ -38,31 +37,36 @@ pub(super) fn dlg_cfg(
         .frame(route_modal_frame(ui))
         .show(ui.ctx(), |ui| graphite::scope(ui, |ui| {
             let palette = palette_for_ui(ui);
-            ui.set_width(620.0);
+            let width = route_modal_width(ui, 620.0);
+            ui.set_width(width);
+            let start_y = ui.cursor().top();
             ui.label(RichText::new(i18n::t("路由配置")).heading().strong());
             ui.add_space(4.0);
+            route_modal_path(ui, &io.config_path());
             ui.label(
                 RichText::new(
-                    i18n::t("写入 config.yaml 的 routing / adaptive_routing 段。改哪项写哪项，其余行与注释原样保留。"),
+                    i18n::t("写入本地 config.yaml 的 routing / adaptive_routing 段，未确认运行态生效；多字段写入失败可能部分落盘。"),
                 )
                 .small()
                 .color(palette.text_muted),
             );
             ui.add_space(12.0);
             if let Some(e) = &d.cur.error {
-                ui.label(RichText::new(e).size(11.5).color(palette.red));
+                route_modal_error(ui, e);
                 ui.add_space(8.0);
             }
             if let Some(e) = &d.error {
-                ui.label(RichText::new(e).size(11.5).color(palette.red));
+                route_modal_error(ui, e);
                 ui.add_space(8.0);
             }
 
-            let max_h = (ui.ctx().content_rect().height() - 260.0).max(220.0);
+            let max_h = route_modal_body_height(ui, start_y, (ui.ctx().viewport_rect().height() - 260.0).max(220.0));
             egui::ScrollArea::vertical()
                 .id_salt("cfg_scroll")
                 .max_height(max_h)
-                .auto_shrink([false, false])
+                .min_scrolled_height(0.0)
+                .auto_shrink([false, true])
+                .scroll_bar_visibility(egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                 .show(ui, |ui| {
             egui::Grid::new("cfg_grid")
                 .num_columns(2)
@@ -375,7 +379,7 @@ pub(super) fn dlg_cfg(
     }
     if save {
         d.cur.fallback = split_csv(&d.fallback_text);
-        return Some(RoutesAction::SaveCfg(Box::new(d)));
+        return Some(d);
     }
     if cancel {
         return None;

@@ -134,10 +134,7 @@ fn reliability_stats(ui: &mut Ui, cards: &[(&str, String, String, Color32)]) {
 // or the deployments table below a needlessly tall panel.
 fn bounded_analysis_rows(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
     ui.scope_builder(egui::UiBuilder::new().id(egui::Id::new(id)), |ui| {
-        let mut scroll = egui::style::ScrollStyle::solid();
-        scroll.dormant_handle_opacity = 0.75;
-        scroll.dormant_background_opacity = 0.25;
-        ui.style_mut().spacing.scroll = scroll;
+        ui.style_mut().spacing.scroll = crate::theme::readable_solid_scroll();
         egui::ScrollArea::vertical()
             .id_salt(id)
             .max_height(208.0)
@@ -416,10 +413,7 @@ fn tab_circuits(ui: &mut Ui, circuits: Option<&Vec<CircuitView>>, act: &mut Opti
         };
         if ui.available_width() < required {
             ui.scope(|ui| {
-                let mut scroll = egui::style::ScrollStyle::solid();
-                scroll.dormant_handle_opacity = 0.75;
-                scroll.dormant_background_opacity = 0.25;
-                ui.style_mut().spacing.scroll = scroll;
+                ui.style_mut().spacing.scroll = crate::theme::readable_solid_scroll();
                 egui::ScrollArea::horizontal().id_salt("rel_cb_horizontal_v2")
                     .scroll_bar_visibility(egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible)
                     .auto_shrink([false, true]).show(ui, |ui| {

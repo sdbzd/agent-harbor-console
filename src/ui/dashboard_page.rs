@@ -41,12 +41,9 @@ fn dashboard_scroll(ui: &mut Ui, render: impl FnOnce(&mut Ui)) {
     // Same page frame and floating-scroll policy, visibly discoverable on
     // a short monitoring window without making the entire layout wider.
     widgets::page_frame(ui).show(ui,|ui| {
-        let mut scroll=egui::style::ScrollStyle::floating();
-        scroll.foreground_color=true;
+        let mut scroll=crate::theme::readable_floating_scroll();
         scroll.floating_width=5.0;
         scroll.floating_allocated_width=3.0;
-        scroll.dormant_handle_opacity=0.85;
-        scroll.dormant_background_opacity=0.25;
         ui.style_mut().spacing.scroll=scroll;
         egui::ScrollArea::vertical().auto_shrink([false,false])
             .scroll_bar_visibility(egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible)
@@ -745,9 +742,7 @@ fn channel_overview(ui: &mut Ui, snap: &Snapshot) {
             // Keep the anomaly-first sort, but let the user reach every channel.
             // Virtualized rows bound paint work even if a configuration is large.
             ui.scope_builder(egui::UiBuilder::new().id(egui::Id::new("dashboard_channel_health_rows_scope")), |ui| {
-                let mut scroll_style = egui::style::ScrollStyle::solid();
-                scroll_style.dormant_handle_opacity = 0.75;
-                scroll_style.dormant_background_opacity = 0.25;
+                let scroll_style = crate::theme::readable_solid_scroll();
                 let stacked = ui.available_width() - scroll_style.allocated_width() < 190.0;
                 ui.style_mut().spacing.scroll = scroll_style;
                 if short_surface(ui) {
@@ -1494,10 +1489,7 @@ fn model_distribution(ui: &mut Ui, usage: Option<&UsageView>) {
                     ui.spacing_mut().item_spacing.y=3.0;
                 }
                 let row_height = ui.spacing().interact_size.y.max(18.0) + ui.spacing().item_spacing.y;
-                let mut scroll_style = egui::style::ScrollStyle::solid();
-                scroll_style.dormant_handle_opacity = 0.75;
-                scroll_style.dormant_background_opacity = 0.25;
-                ui.style_mut().spacing.scroll = scroll_style;
+                ui.style_mut().spacing.scroll = crate::theme::readable_solid_scroll();
                 egui::ScrollArea::vertical()
                     .id_salt(("dashboard_model_distribution_rows", sort.index()))
                     .max_height(row_height * 6.0)

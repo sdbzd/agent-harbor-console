@@ -4,6 +4,8 @@
 
 use crate::kernel::i18n;
 use crate::config_io::{ConfigIo, Target};
+mod local_scope;
+use local_scope::{LocalRouteScope, RouteRevision, EditPath};
 use crate::gateway::{CircuitView, RouteGroupView, RouteView, Snapshot};
 use crate::theme::{self, graphite::{self, palette_for_ui}};
 use crate::ui::trace_page::observation_skin as skin;
@@ -25,14 +27,40 @@ pub struct RoutesUi {
     pub cfg: Option<CfgDraft>,
     /// 分组管理草稿（Some = 弹窗打开）
     pub gm: Option<GroupMgr>,
+    pub(crate) local: Option<LocalRouteScope>,
+    pub(crate) cfg_stamp: Option<RouteRevision>,
+    pub(crate) group_stamp: Option<RouteRevision>,
+}
+
+impl RoutesUi {
+    pub fn leave_local_editor(&mut self) {
+        if self.local.take().is_some() {
+            self.cfg = None;
+            self.gm = None;
+            self.cfg_stamp = None;
+            self.group_stamp = None;
+            self.search.clear();
+            self.open.clear();
+        }
+    }
+
+    pub fn local_editor_active(&self) -> bool { self.local.is_some() }
+
+    fn enter_local_editor(&mut self) -> Result<(), String> {
+        let scope = LocalRouteScope::enter(&self.io)?;
+        self.leave_local_editor();
+        self.local = Some(scope);
+        self.tab = self.tab.min(1);
+        self.search.clear();
+        self.open.clear();
+        Ok(())
+    }
 }
 
 pub enum RoutesAction {
     None,
     Refresh,
     Post(String),
-    /// 保存路由配置
-    SaveCfg(Box<CfgDraft>),
     /// 只回报一条状态栏消息（弹窗内已完成写入）
     Note(Result<String, String>),
 }
@@ -60,10 +88,15 @@ fn show_surface(
 ) -> RoutesAction {
     let palette = palette_for_ui(ui);
     let mut act = RoutesAction::None;
-    // 网关没在跑：路由 / 分组两张表退回「按 config.yaml 推导」，页面照样有内容可看可改
-    // Each endpoint may fail or complete independently; only derive the active tab.
-    let fb_routes = (rui.tab == 0 && routes.is_none()).then(|| file_routes(&rui.io));
-    let fb_groups = (rui.tab == 1 && groups.is_none()).then(|| file_groups(&rui.io));
+    // Runtime never reads local intent or silently falls back to another
+    // deployment. Local rows and all file drafts require deliberate entry.
+    if let Some(error) = rui.local.as_mut().and_then(|s| s.poll_validate(&rui.io).err()) {
+        rui.leave_local_editor();
+        act = RoutesAction::Note(Err(error));
+    }
+    let local = rui.local.is_some();
+    let file_routes = rui.local.as_ref().filter(|_| rui.tab == 0).map(|s| s.views.routes.clone());
+    let file_groups = rui.local.as_ref().filter(|_| rui.tab == 1).map(|s| s.views.groups.clone());
     Frame::new()
         .inner_margin(Margin {
             left: page_margin_x(ui),
@@ -78,65 +111,119 @@ fn show_surface(
                 i18n::t("路由"),
                 i18n::t("路由前缀、供应商分组、供应商状态与热重载"),
                 |ui| {
-                    if skin::primary_button(ui, i18n::t("刷新")).clicked() {
-                        act = RoutesAction::Refresh;
-                    }
-                    if skin::outline_button(ui, i18n::t("配置")).clicked() {
-                        if rui.cfg.is_none() {
-                            let c = RouteCfg::load(&rui.io);
-                            rui.cfg = Some(CfgDraft::new(c, &rui.io));
+                    if local {
+                        if skin::outline_button(ui, i18n::t("返回运行态")).clicked() {
+                            rui.leave_local_editor();
+                            act = RoutesAction::Refresh;
                         }
-                    }
-                    if skin::outline_button(ui, i18n::t("分组管理")).clicked() {
-                        if rui.gm.is_none() {
-                            rui.gm = Some(GroupMgr::load(&rui.io));
+                        if let Some(scope) = rui.local.as_ref() {
+                            if skin::outline_button(ui, i18n::t("配置")).clicked() && rui.cfg.is_none() && rui.gm.is_none() {
+                                let c = RouteCfg::load(&scope.io);
+                                if c.error.is_none() && scope.validate(&rui.io).is_ok() {
+                                    rui.cfg = Some(CfgDraft::new(c, &scope.io));
+                                    rui.cfg_stamp = Some(scope.revision);
+                                } else {
+                                    act = RoutesAction::Note(Err(local_scope::local_scope_error()));
+                                }
+                            }
+                            if skin::outline_button(ui, i18n::t("分组管理")).clicked() && rui.gm.is_none() && rui.cfg.is_none() {
+                                if scope.validate(&rui.io).is_ok() {
+                                    rui.gm = Some(GroupMgr::load(&scope.io));
+                                } else {
+                                    act = RoutesAction::Note(Err(local_scope::local_scope_error()));
+                                }
+                            }
+                        }
+                    } else {
+                        if skin::primary_button(ui, i18n::t("刷新")).clicked() {
+                            act = RoutesAction::Refresh;
+                        }
+                        if skin::outline_button(ui, i18n::t("编辑本地路由配置")).clicked() {
+                            if let Err(e) = rui.enter_local_editor() {
+                                act = RoutesAction::Note(Err(e));
+                            }
                         }
                     }
                 },
             );
             ui.add_space(10.0);
-            rui.tab = skin::segmented(ui, &[i18n::t("路由"), i18n::t("路由组"), i18n::t("供应商"), i18n::t("热重载")], rui.tab);
-            ui.add_space(10.0);
-            if fb_routes.is_some() || fb_groups.is_some() {
+            // A mode transition takes effect on the next frame; never use
+            // the earlier mode's rows with the newly selected editor scope.
+            if local != rui.local.is_some() { return; }
+            if local {
+                let scope = rui.local.as_ref().unwrap();
                 ui.horizontal_wrapped(|ui| {
                     theme::dot(ui, palette.amber, 4.0);
-                    ui.label(
-                        RichText::new(
-                            i18n::t("当前未取得运行态数据，下表来自本地配置；运行时健康度和密钥可用性以网关为准。"),
-                        )
-                        .small()
-                        .color(palette.text_muted),
-                    );
+                    ui.label(RichText::new(i18n::t("本地文件编辑（不代表所选网关运行态）")).small().color(palette.text_muted));
                 });
-                ui.add_space(6.0);
+                route_modal_path(ui, &scope.io.config_path());
+                ui.label(RichText::new(i18n::t("保存仅写本地文件；不触发远端刷新。多字段操作失败时请核对文件。")).small().color(palette.text_muted));
+                rui.tab = skin::segmented(ui, &[i18n::t("路由"), i18n::t("路由组")], rui.tab.min(1));
+            } else {
+                ui.label(RichText::new(i18n::t("所选网关运行态（路由/分组只读；文件修改请进入本地编辑）")).small().color(palette.text_muted));
+                rui.tab = skin::segmented(ui, &[i18n::t("路由"), i18n::t("路由组"), i18n::t("供应商"), i18n::t("热重载")], rui.tab);
+                if (rui.tab == 0 && routes.is_none()) || (rui.tab == 1 && groups.is_none()) {
+                    ui.label(RichText::new(i18n::t("尚未取得所选网关运行态数据")).small().color(palette.text_muted));
+                }
             }
+            ui.add_space(10.0);
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .scroll_bar_visibility(
                     egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
                 )
                 .show(ui, |ui| match rui.tab {
-                    0 => tab_routes(ui, routes.or(fb_routes.as_ref()), rui, &mut act),
-                    1 => tab_groups(ui, groups.or(fb_groups.as_ref()), rui, &mut act),
+                    0 => tab_routes(ui, if local { file_routes.as_ref() } else { routes }, rui, &mut act),
+                    1 => tab_groups(ui, if local { file_groups.as_ref() } else { groups }, rui, &mut act),
                     2 => tab_providers(ui, snap, circuits, &mut act),
                     _ => tab_hot(ui, hot, &mut act),
                 });
         });
-    if let Some(d) = rui.cfg.take() {
-        let io = rui.io.clone();
-        if let Some(act2) = dlg_cfg(ui, &mut rui.cfg, d, &io, snap) {
-            act = act2;
+    if let Some(scope) = rui.local.as_mut() {
+        if let Some(d) = rui.cfg.take() {
+            let io = scope.io.clone();
+            if let Some(d) = dlg_cfg(ui, &mut rui.cfg, d, &io, &scope.views.provider_names) {
+                act = save_cfg_draft(scope,&rui.io,&mut rui.cfg_stamp,&mut rui.cfg,d);
+            }
         }
-    }
-    if let Some(m) = rui.gm.take() {
-        let io = rui.io.clone();
-        if let Some(act2) = dlg_groups(ui, &mut rui.gm, m, &io, snap) {
-            act = act2;
+        if rui.cfg.is_none() { rui.cfg_stamp = None; }
+        if let Some(m) = rui.gm.take() {
+            if let Some(act2) = dlg_groups(ui, &mut rui.gm, m, scope, &rui.io, &mut rui.group_stamp) {
+                act = act2;
+            }
         }
+    } else {
+        rui.cfg = None;
+        rui.gm = None;
+        rui.cfg_stamp = None;
+        rui.group_stamp = None;
     }
     act
 }
 
+
+// Preserve correctable before-write failures without resurrecting a
+// conflicted or possibly partially committed legacy draft.
+fn save_cfg_draft(scope:&mut LocalRouteScope, root:&ConfigIo,
+    stamp:&mut Option<RouteRevision>, slot:&mut Option<CfgDraft>, mut draft:CfgDraft) -> RoutesAction
+{
+    let edits=local_scope::cfg_paths(&draft);
+    let result = (*stamp).ok_or_else(local_scope::local_scope_error)
+        .and_then(|expected|scope.apply(root,expected,&edits,|io|draft.save(io)));
+    match result {
+        Ok(n)=>{
+            *stamp=None;
+            RoutesAction::Note(Ok(i18n::tf("路由配置已写入（{} 项）",&[&n])))
+        }
+        Err(e)=>{
+            if scope.validate(root).is_ok() && *stamp==Some(scope.revision) {
+                draft.error=Some(e.clone());
+                *slot=Some(draft);
+            } else { *stamp=None; }
+            RoutesAction::Note(Err(e))
+        }
+    }
+}
 
 // ── 路由配置（config.yaml 的 routing / adaptive_routing / fallback） ──
 
@@ -164,30 +251,29 @@ use crate::kernel::routes::*;
 ///   auto    → adaptive_routing.enabled        （总闸）
 ///   agent   → adaptive_routing.agent_profiles.<名>.enabled
 ///   其它    → providers.<名>.enabled          （渠道自身）
-/// 写成功就顺带要一次刷新，卡片显示的永远是文件与网关的真值；
-/// 写失败时不刷新，下一帧自动回弹成原状态，状态栏说明原因。
+/// 仅显式本地文件编辑可用；成功只报告落盘结果，不刷新所选网关。
+/// 不把配置意图冒充运行态。
 fn route_switch(
     ui: &mut Ui,
-    io: &ConfigIo,
+    scope: &mut LocalRouteScope,
+    root: &ConfigIo,
+    expected: RouteRevision,
     r: &RouteView,
     want: bool,
     act: &mut RoutesAction,
 ) {
-    // 开关 = config.yaml 里的意图（点下去立刻翻转，不用等网关 26s 重载）
+    // 开关 = 显式本地文件的配置意图，不代表网关已生效。
     let mut on = want;
     if !route_switch_sized(ui, &mut on, 30.0, 17.0, true).changed() {
-        if want != r.enabled {
-            // 意图与生效值不一致时如实标出来，不假装一切正常
-            surface::status(ui, i18n::t("待生效"), Tone::Warning);
-        }
         return;
     }
     let path: Vec<&str> = match r.kind.as_str() {
         "auto" => vec!["adaptive_routing", "enabled"],
         "agent" => vec!["adaptive_routing", "agent_profiles", r.name.as_str(), "enabled"],
-        _ => vec!["providers", r.name.as_str(), "enabled"],
+        "provider" => vec!["providers", r.name.as_str(), "enabled"],
+        _ => return,
     };
-    match io.set_path(Target::Config, &path, &Value::Bool(on)) {
+    match scope.apply(root, expected, &[EditPath::set(&path)], |io| io.set_path(Target::Config, &path, &Value::Bool(on))) {
         Ok(()) => {
             *act = RoutesAction::Note(Ok(i18n::tf("已{}{}路由 {}", &[&if on { i18n::t("已启用") } else { i18n::t("已停用") }, &if r.kind == "provider" { i18n::t("渠道") } else { &r.kind }, &r.name])));
         }
@@ -205,6 +291,34 @@ fn route_modal_frame(ui: &Ui) -> Frame {
     if !graphite::is_graphite_ui(ui) { return frame; }
     let p = palette_for_ui(ui);
     frame.fill(p.card).stroke(egui::Stroke::new(1.0, p.border))
+}
+
+// Keep the modal surface inside the logical viewport. The frame consumes
+// 36pt of padding; a further 20pt is reserved for viewport edges.
+fn route_modal_width(ui: &Ui, preferred: f32) -> f32 {
+    (ui.ctx().viewport_rect().width() - 56.0).max(1.0).min(preferred)
+}
+
+// A long local path or error must not size the window or push its actions
+// offscreen. The original complete text remains available on hover.
+fn route_modal_path(ui: &mut Ui, path: &std::path::Path) {
+    let full = path.display().to_string();
+    ui.add(egui::Label::new(RichText::new(&full).small().monospace()).truncate())
+        .on_hover_text(full);
+}
+
+fn route_modal_error(ui: &mut Ui, error: &str) {
+    let p = palette_for_ui(ui);
+    ui.add(egui::Label::new(RichText::new(error).size(11.5).color(p.red)).truncate())
+        .on_hover_text(error);
+}
+
+// Measure the actual header after wrapping; reserve space for the fixed
+// footer, rather than imposing a minimum body taller than a short screen.
+fn route_modal_body_height(ui: &Ui, start_y: f32, preferred: f32) -> f32 {
+    let header = (ui.cursor().top() - start_y).max(0.0);
+    (ui.ctx().viewport_rect().height() - 56.0 - header - 60.0)
+        .max(24.0).min(preferred.max(24.0))
 }
 
 fn route_switch_control(ui: &mut Ui, on: &mut bool) -> egui::Response {
@@ -272,7 +386,7 @@ mod responsive_route_layout_tests {
                 // renders supplied state and returns an inert action value.
                 let mut rui=RoutesUi {tab:3,search:String::new(),open:Default::default(),
                     io:ConfigIo::new(std::env::temp_dir().join("fag-route-layout-inert")),
-                    cfg:None,gm:None};
+                    ..Default::default()};
                 let snap=Snapshot::default();
                 let hot=vec![("fixture-key".into(),"fixture-value".into())];
                 let mut render=|events| {
@@ -289,7 +403,7 @@ mod responsive_route_layout_tests {
                 };
                 let (first,act)=render(Vec::new());
                 assert!(matches!(act,RoutesAction::None));
-                for label in [i18n::t("刷新"),i18n::t("配置"),i18n::t("分组管理"),"fixture-value"] {
+                for label in [i18n::t("刷新"),i18n::t("编辑本地路由配置"),"fixture-value"] {
                     layout::text(&first.shapes,label);
                 }
                 let pos=layout::text(&first.shapes,i18n::t("立即重载")).center();
@@ -310,7 +424,7 @@ mod responsive_route_layout_tests {
             for width in [1600.0,900.0] {
                 let routes=vec![RouteView{name:"fixture-route".into(),kind:"provider".into(),
                     route_prefix:"/fixture".into(),chat_route:"/fixture/chat".into(),models_route:"/fixture/models".into(),
-                    enabled:true,..Default::default()}];
+                    enabled:true,reported_enabled:Some(true),..Default::default()}];
                 let groups=vec![RouteGroupView{name:"fixture-group".into(),route_prefix:"/group-fixture".into(),
                     providers:vec![crate::gateway::GroupProvView{name:"gp".into(),configured:true,enabled:true,
                         health:"degraded".into(),available_keys:1,total_keys:2,..Default::default()}],
@@ -324,7 +438,7 @@ mod responsive_route_layout_tests {
                     let ctx=paint::context(dark);
                     let p=graphite::palette(&ctx);
                     let mut rui=RoutesUi{tab,search:String::new(),open:Default::default(),
-                        io:ConfigIo::new(std::env::temp_dir().join("fag-route-layout-inert")),cfg:None,gm:None};
+                        io:ConfigIo::new(std::env::temp_dir().join("fag-route-layout-inert")),..Default::default()};
                     rui.open.insert("fixture-group".into());
                     let mut render=||ctx.run_ui(egui::RawInput{
                         screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(width,1200.0))),..Default::default()
@@ -390,12 +504,15 @@ mod responsive_route_layout_tests {
             for editor in 0..3 {
                 let ctx=paint::context(dark);
                 let p=graphite::palette(&ctx);
-                let io=ConfigIo::new(std::env::temp_dir().join("fag-route-layout-inert"));
+                let temp=local_scope::tests::Temp::new();
+                temp.put(local_scope::tests::CONFIG);
+                let io=temp.io();
                 let cfg=RouteCfg{strategy:"scored".into(),fail_threshold:3,cooldown_seconds:600,
                     error:Some("fixture-config-error".into()),..Default::default()};
-                let mut rui=RoutesUi{tab:3,search:String::new(),open:Default::default(),io:io.clone(),
-                    cfg:None,gm:None};
-                if editor==0 { rui.cfg=Some(CfgDraft::new(cfg,&io)); }
+                let mut rui=RoutesUi{tab:0,io:io.clone(),..Default::default()};
+                rui.enter_local_editor().unwrap();
+                let revision=rui.local.as_ref().unwrap().revision;
+                if editor==0 { rui.cfg=Some(CfgDraft::new(cfg,&io)); rui.cfg_stamp=Some(revision); }
                 else {
                     let mut m=GroupMgr{groups:Vec::new(),agents:Vec::new(),edit:None,confirm:None,
                         error:Some("fixture-group-error".into()),note:None};
@@ -404,6 +521,7 @@ mod responsive_route_layout_tests {
                         e.name="fixture-edit".into();
                         e.error=Some("fixture-edit-error".into());
                         m.edit=Some(Box::new(e));
+                        rui.group_stamp=Some(revision);
                     }
                     rui.gm=Some(m);
                 }
@@ -435,6 +553,222 @@ mod responsive_route_layout_tests {
                 } else { assert!(rui.gm.is_some()); }
             }
         }
+    }
+
+    #[test]
+    fn short_route_editor_modals_keep_actions_reachable_without_real_writes() {
+        use crate::widgets::surface_paint_test_support as paint;
+        for dark in [false,true] {
+            let temp=local_scope::tests::Temp::new();
+            // Dense local-only configuration and discovery snapshot. A longer
+            // canonical path exercises the same real path label as production.
+            let base=temp.io();
+            let dir=base.dir().join("layout-only-abcdefghijklmnopqrstuvwx")
+                .join("long-local-route-abcdefghijklmnopqrstuvwx");
+            std::fs::create_dir_all(&dir).unwrap();
+            let io=ConfigIo::new(dir);
+            let mut config=String::from("providers:\n");
+            for i in 0..24 {
+                config.push_str(&format!("  fixture-provider-{i:02}:\n    enabled: true\n"));
+            }
+            config.push_str("adaptive_routing:\n  enabled: false\n  routing_groups:\n    group:\n      enabled: true\n");
+            std::fs::write(io.config_path(),&config).unwrap();
+            let models=(0..20).map(|i|format!("fixture-model-{i:02}")).collect::<Vec<_>>();
+            let state=serde_json::to_vec(&serde_json::json!({"provider_gates":{"fixture-provider-00":models}})).unwrap();
+            std::fs::write(io.dir().join("state.json"),&state).unwrap();
+            let ctx=paint::context(dark);
+            let snap=Snapshot::default();
+            let mut rui=RoutesUi{io:io.clone(),..Default::default()};
+            let mut time=0.0;
+            let mut render=|rui:&mut RoutesUi,events:Vec<egui::Event>| {
+                time+=0.5;
+                ctx.run_ui(egui::RawInput{
+                    screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(900.0,560.0))),
+                    time:Some(time),events,..Default::default()
+                },|ui| {
+                    assert!(matches!(show(ui,&snap,None,None,None,None,rui),RoutesAction::None));
+                })
+            };
+            fn settle(render:&mut impl FnMut(&mut RoutesUi,Vec<egui::Event>)->egui::FullOutput,
+                      rui:&mut RoutesUi)->egui::FullOutput {
+                for _ in 0..3 { render(rui,Vec::new()); }
+                render(rui,Vec::new())
+            }
+            fn click(render:&mut impl FnMut(&mut RoutesUi,Vec<egui::Event>)->egui::FullOutput,
+                     rui:&mut RoutesUi,pos:Pos2)->egui::FullOutput {
+                let button=|pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,
+                    pressed,modifiers:egui::Modifiers::NONE};
+                render(rui,vec![egui::Event::PointerMoved(pos)]);
+                render(rui,vec![button(true)]);
+                render(rui,vec![button(false)]);
+                settle(render,rui)
+            }
+            fn scroll(render:&mut impl FnMut(&mut RoutesUi,Vec<egui::Event>)->egui::FullOutput,
+                      rui:&mut RoutesUi,pos:Pos2)->egui::FullOutput {
+                let wheel=|phase,delta|egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,
+                    delta,phase,modifiers:egui::Modifiers::NONE};
+                render(rui,vec![egui::Event::PointerMoved(pos),
+                    wheel(egui::TouchPhase::Start,Vec2::ZERO),
+                    wheel(egui::TouchPhase::Move,Vec2::new(0.0,-2000.0))]);
+                render(rui,vec![wheel(egui::TouchPhase::End,Vec2::ZERO)]);
+                settle(render,rui)
+            }
+            fn action(frame:&egui::FullOutput,label:&'static str)->Rect {
+                let r=layout::text(&frame.shapes,i18n::t(label));
+                assert!(r.left()>=0.0 && r.right()<=900.0 && r.top()>=0.0 && r.bottom()<=560.0,
+                    "modal action not fully on screen: {label} {r:?}");
+                r
+            }
+            let frame=settle(&mut render,&mut rui);
+            let frame=click(&mut render,&mut rui,action(&frame,"编辑本地路由配置").center());
+            assert!(rui.local_editor_active());
+            let frame=click(&mut render,&mut rui,action(&frame,"配置").center());
+            assert!(rui.cfg.is_some());
+            let saved=action(&frame,"保存");
+            action(&frame,"取消");
+            let pos=action(&frame,"路由策略").center();
+            let frame=scroll(&mut render,&mut rui,pos);
+            action(&frame,"添加");
+            let now=action(&frame,"保存");
+            assert!((saved.center().y-now.center().y).abs()<3.0,"configuration footer scrolled");
+            let frame=click(&mut render,&mut rui,action(&frame,"取消").center());
+            assert!(rui.cfg.is_none());
+            let frame=click(&mut render,&mut rui,action(&frame,"分组管理").center());
+            assert!(rui.gm.is_some());
+            action(&frame,"关闭");
+            let frame=click(&mut render,&mut rui,action(&frame,"＋ 新增路由组").center());
+            assert!(rui.gm.as_ref().unwrap().edit.is_some());
+            let saved=action(&frame,"保存");
+            action(&frame,"取消");
+            let pos=action(&frame,"组名").center();
+            let frame=scroll(&mut render,&mut rui,pos);
+            action(&frame,"模型规则");
+            let now=action(&frame,"保存");
+            assert!((saved.center().y-now.center().y).abs()<3.0,"group footer scrolled");
+            let frame=click(&mut render,&mut rui,action(&frame,"取消").center());
+            assert!(rui.gm.as_ref().unwrap().edit.is_none());
+            click(&mut render,&mut rui,action(&frame,"关闭").center());
+            assert!(rui.gm.is_none());
+            assert_eq!(std::fs::read(io.config_path()).unwrap(),config.as_bytes());
+            assert_eq!(std::fs::read(io.dir().join("state.json")).unwrap(),state);
+        }
+    }
+
+    #[test]
+    fn runtime_route_and_group_rows_do_not_read_or_write_local_config() {
+        let temp=local_scope::tests::Temp::new();
+        temp.put(local_scope::tests::CONFIG);
+        let io=temp.io();
+        let before=std::fs::read(io.config_path()).unwrap();
+        let snap=Snapshot::default();
+        let routes=vec![
+            RouteView{name:"selected-remote".into(),kind:"provider".into(),
+                route_prefix:"/selected-remote".into(),enabled:false,reported_enabled:Some(false),..Default::default()},
+            RouteView{name:"selected-enabled".into(),kind:"provider".into(),
+                route_prefix:"/selected-enabled".into(),enabled:true,reported_enabled:Some(true),..Default::default()},
+            RouteView{name:"selected-unknown".into(),kind:"provider".into(),
+                route_prefix:"/selected-unknown".into(),enabled:true,reported_enabled:None,..Default::default()},
+        ];
+        let groups=vec![RouteGroupView{name:"selected-remote-group".into(),
+            route_prefix:"/selected-remote-group".into(),..Default::default()}];
+        let mut rui=RoutesUi{io:io.clone(),..Default::default()};
+        let ctx=egui::Context::default();
+        crate::theme::apply_light(&ctx);
+        fn contains(shapes:&[egui::epaint::ClippedShape], wanted:&str)->bool {
+            fn has(s:&egui::Shape,wanted:&str)->bool {
+                match s {
+                    egui::Shape::Text(t)=>t.galley.text()==wanted,
+                    egui::Shape::Vec(v)=>v.iter().any(|s|has(s,wanted)),
+                    _=>false,
+                }
+            }
+            shapes.iter().any(|s|has(&s.shape,wanted))
+        }
+        let render=|rui:&mut RoutesUi, rows:Option<&Vec<RouteView>>, group_rows:Option<&Vec<RouteGroupView>>| {
+            let mut action=RoutesAction::None;
+            let output=ctx.run_ui(egui::RawInput{
+                screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(1600.0,1100.0))),
+                ..Default::default()},|ui| {
+                action=show(ui,&snap,rows,group_rows,None,None,rui);
+            });
+            (output,action)
+        };
+        let (runtime,act)=render(&mut rui,Some(&routes),Some(&groups));
+        assert!(matches!(act,RoutesAction::None));
+        assert!(contains(&runtime.shapes,"selected-remote"));
+        assert!(contains(&runtime.shapes,i18n::t("运行态停用")));
+        assert!(contains(&runtime.shapes,i18n::t("运行态启用")));
+        assert!(contains(&runtime.shapes,i18n::t("运行态启停未知")));
+        assert!(!contains(&runtime.shapes,"local"));
+        let (unavailable,act)=render(&mut rui,None,None);
+        assert!(matches!(act,RoutesAction::None));
+        assert!(!contains(&unavailable.shapes,"local"));
+        assert!(contains(&unavailable.shapes,i18n::t("尚未取得所选网关运行态数据")));
+
+        rui.tab=1; rui.open.insert("selected-remote-group".into());
+        let (remote_group,act)=render(&mut rui,Some(&routes),Some(&groups));
+        assert!(matches!(act,RoutesAction::None));
+        assert!(contains(&remote_group.shapes,i18n::t("组启停状态未知（运行态接口未提供；本地配置独立编辑）")));
+        assert!(!contains(&remote_group.shapes,"group"));
+        assert!(rui.local.is_none());
+        assert_eq!(std::fs::read(io.config_path()).unwrap(),before);
+
+        rui.enter_local_editor().unwrap();
+        rui.tab=0;
+        let (local,act)=render(&mut rui,Some(&routes),Some(&groups));
+        assert!(matches!(act,RoutesAction::None));
+        assert!(contains(&local.shapes,"local"));
+        assert!(!contains(&local.shapes,"selected-remote"));
+        assert!(contains(&local.shapes,&rui.local.as_ref().unwrap().io.config_path().display().to_string()));
+        rui.cfg=Some(CfgDraft::new(RouteCfg::load(&io),&io));
+        rui.cfg_stamp=Some(rui.local.as_ref().unwrap().revision);
+        temp.put(&(local_scope::tests::CONFIG.to_owned()+"# external change\n"));
+        rui.local.as_mut().unwrap().expire_poll_for_test();
+        let (_,act)=render(&mut rui,Some(&routes),Some(&groups));
+        assert!(matches!(act,RoutesAction::Note(Err(_))));
+        assert!(rui.local.is_none() && rui.cfg.is_none() && rui.cfg_stamp.is_none());
+        assert_eq!(std::fs::read(io.config_path()).unwrap(),(local_scope::tests::CONFIG.to_owned()+"# external change\n").into_bytes());
+    }
+
+    #[test]
+    fn leaving_explicit_route_editor_clears_all_file_drafts() {
+        let temp=local_scope::tests::Temp::new();
+        temp.put(local_scope::tests::CONFIG);
+        let io=temp.io();
+        let mut rui=RoutesUi{io:io.clone(),..Default::default()};
+        rui.enter_local_editor().unwrap();
+        let stamp=rui.local.as_ref().unwrap().revision;
+        rui.cfg=Some(CfgDraft::new(RouteCfg::load(&io),&io));
+        rui.cfg_stamp=Some(stamp);
+        let mut groups=GroupMgr::load(&io);
+        groups.edit=Some(Box::new(GroupEdit::new(GroupKind::Routing)));
+        rui.gm=Some(groups);
+        rui.group_stamp=Some(stamp);
+        rui.leave_local_editor();
+        assert!(rui.local.is_none() && rui.cfg.is_none() && rui.gm.is_none()
+            && rui.cfg_stamp.is_none() && rui.group_stamp.is_none());
+    }
+
+    #[test]
+    fn route_cfg_before_write_error_preserves_draft_but_revision_conflict_discards() {
+        let temp=local_scope::tests::Temp::new();
+        temp.put("routing: {}\n");
+        let io=temp.io();
+        let mut scope=LocalRouteScope::enter(&io).unwrap();
+        let mut stamp=Some(scope.revision);
+        let mut draft=CfgDraft::new(RouteCfg::load(&io),&io);
+        draft.cur.strategy="scored".into();
+        let mut slot=None;
+        assert!(matches!(save_cfg_draft(&mut scope,&io,&mut stamp,&mut slot,draft),RoutesAction::Note(Err(_))));
+        assert!(stamp==Some(scope.revision));
+        assert_eq!(slot.as_ref().unwrap().cur.strategy,"scored");
+        assert!(slot.as_ref().unwrap().error.is_some());
+        assert_eq!(std::fs::read_to_string(io.config_path()).unwrap(),"routing: {}\n");
+        temp.put("routing: {}\n# external change\n");
+        let draft=slot.take().unwrap();
+        assert!(matches!(save_cfg_draft(&mut scope,&io,&mut stamp,&mut slot,draft),RoutesAction::Note(Err(_))));
+        assert!(slot.is_none() && stamp.is_none());
+        assert!(scope.validate(&io).is_err());
     }
 
 }

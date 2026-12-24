@@ -3,7 +3,6 @@
 
 use crate::kernel::i18n;
 use crate::config_io::ConfigIo;
-use crate::gateway::Snapshot;
 use egui::{
     Align, Id, Layout, Modal, RichText,
     Ui,
@@ -74,7 +73,8 @@ fn rows_of(m: &GroupMgr, kind: GroupKind) -> Vec<GroupRow> {
 }
 
 /// 一行 = 一个组：开关（立即落盘） + 组名 + 成员摘要 + 编辑 / 删除
-fn group_row(ui: &mut Ui, kind: GroupKind, row: GroupRow, m: &mut GroupMgr, io: &ConfigIo) {
+fn group_row(ui: &mut Ui, kind: GroupKind, row: GroupRow, m: &mut GroupMgr,
+    scope: &mut LocalRouteScope, root: &ConfigIo, expected: RouteRevision) {
     let palette = palette_for_ui(ui);
     let GroupRow { name, on, detail } = row;
     let mut flipped = None;
@@ -103,9 +103,10 @@ fn group_row(ui: &mut Ui, kind: GroupKind, row: GroupRow, m: &mut GroupMgr, io: 
         });
     });
     if let Some(next) = flipped {
-        match toggle_group(io, kind, &name, next) {
+        let mut keys=kind.path().to_vec(); keys.push(&name); keys.push("enabled");
+        match scope.apply(root, expected, &[EditPath::set(&keys)], |io| toggle_group(io, kind, &name, next)) {
             Ok(()) => {
-                m.reload(io);
+                m.reload(&scope.io);
                 m.error = None;
                 m.say(i18n::tf("已{}{} {}", &[&if next { i18n::t("已启用") } else { i18n::t("已停用") }, &kind.label(), &name]));
             }
@@ -147,11 +148,20 @@ pub(super) fn dlg_groups(
     ui: &mut Ui,
     slot: &mut Option<GroupMgr>,
     mut m: GroupMgr,
-    io: &ConfigIo,
-    snap: &Snapshot,
+    scope: &mut LocalRouteScope,
+    root: &ConfigIo,
+    draft_stamp: &mut Option<RouteRevision>,
 ) -> Option<RoutesAction> {
+    let expected = scope.revision;
+    let nested_pending = m.edit.is_some() || m.confirm.is_some();
+    if nested_pending && *draft_stamp != Some(expected) {
+        m.edit = None;
+        m.confirm = None;
+        *draft_stamp = None;
+        m.error = Some(i18n::t("本地配置草稿版本已变化，请重新编辑。").into());
+    }
     let mut close = false;
-    let names: Vec<String> = chip_names(io, snap);
+    let names: Vec<String> = scope.views.provider_names.clone();
     let gnames: Vec<String> = m.groups.iter().map(|g| g.name.clone()).collect();
     let r_rows = rows_of(&m, GroupKind::Routing);
     let a_rows = rows_of(&m, GroupKind::Agent);
@@ -160,28 +170,34 @@ pub(super) fn dlg_groups(
         .frame(route_modal_frame(ui))
         .show(ui.ctx(), |ui| graphite::scope(ui, |ui| {
             let palette = palette_for_ui(ui);
-            ui.set_width(680.0);
+            let width = route_modal_width(ui, 680.0);
+            ui.set_width(width);
+            let start_y = ui.cursor().top();
             ui.label(RichText::new(i18n::t("分组管理")).heading().strong());
             ui.add_space(4.0);
+            route_modal_path(ui, &scope.io.config_path());
             ui.label(
                 RichText::new(
-                    i18n::t("一次只管一个组：行内开关点一下就写进 config.yaml 生效；「编辑」改这个组的全部配置。"),
+                    i18n::t("一次只管一个组：开关只写本地 config.yaml，未确认网关生效。多字段保存失败可能部分落盘。"),
                 )
                 .small()
                 .color(palette.text_muted),
             );
             ui.add_space(10.0);
             if let Some(e) = &m.error {
-                ui.label(RichText::new(e).size(11.5).color(palette.red));
+                route_modal_error(ui, e);
                 ui.add_space(6.0);
             }
 
-            let max_h = (ui.ctx().content_rect().height() - 200.0).max(240.0);
+            let max_h = route_modal_body_height(ui, start_y, (ui.ctx().viewport_rect().height() - 200.0).max(240.0));
             egui::ScrollArea::vertical()
                 .id_salt("grp_list")
                 .max_height(max_h)
-                .auto_shrink([false, false])
+                .min_scrolled_height(0.0)
+                .auto_shrink([false, true])
+                .scroll_bar_visibility(egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                 .show(ui, |ui| {
+                  ui.add_enabled_ui(!nested_pending, |ui| {
                     ui.horizontal(|ui| {
                         skin::section_title(ui, i18n::t("路由组"), "routing_groups");
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -199,7 +215,7 @@ pub(super) fn dlg_groups(
                         );
                     }
                     for r in r_rows.iter() {
-                        group_row(ui, GroupKind::Routing, r.clone(), &mut m, io);
+                        group_row(ui, GroupKind::Routing, r.clone(), &mut m, scope, root, expected);
                     }
 
                     ui.add_space(14.0);
@@ -227,8 +243,9 @@ pub(super) fn dlg_groups(
                         );
                     }
                     for r in a_rows.iter() {
-                        group_row(ui, GroupKind::Agent, r.clone(), &mut m, io);
+                        group_row(ui, GroupKind::Agent, r.clone(), &mut m, scope, root, expected);
                     }
+                  });
                 });
 
             ui.add_space(12.0);
@@ -242,12 +259,22 @@ pub(super) fn dlg_groups(
         close = true;
     }
 
-    // 单组编辑弹窗叠在列表之上
+    // A nested draft is bound to the revision of the list from which it
+    // was opened. List controls are inactive while a nested draft is open.
+    if !nested_pending && (m.edit.is_some() || m.confirm.is_some()) {
+        *draft_stamp = Some(expected);
+    }
+    if (m.edit.is_some() || m.confirm.is_some()) && *draft_stamp != Some(scope.revision) {
+        m.edit = None;
+        m.confirm = None;
+        *draft_stamp = None;
+        m.error = Some(i18n::t("本地配置草稿版本已变化，请重新编辑。").into());
+    }
     let pending = m.edit.take();
     if let Some(e) = pending {
-        if let Some(label) = dlg_group_edit(ui, &mut m.edit, *e, io, &names, &gnames) {
+        if let Some(label) = dlg_group_edit(ui, &mut m.edit, *e, scope, root, expected, &names, &gnames) {
             // 保存成功：列表按磁盘真值重画，状态栏给一条回执
-            m.reload(io);
+            m.reload(&scope.io);
             m.error = None;
             m.say(label);
         }
@@ -255,14 +282,16 @@ pub(super) fn dlg_groups(
 
     let pend_del = m.confirm.take();
     if let Some((kind, name)) = pend_del {
-        if dlg_confirm_del(ui, kind, &name, io, &mut m) {
-            m.reload(io);
+        if dlg_confirm_del(ui, kind, &name, scope, root, expected, &mut m) {
+            m.reload(&scope.io);
         } else {
             m.confirm = Some((kind, name));
         }
     }
 
+    if m.edit.is_none() && m.confirm.is_none() { *draft_stamp = None; }
     if close {
+        *draft_stamp = None;
         return m.note.take().map(|msg| RoutesAction::Note(Ok(msg)));
     }
     *slot = Some(m);
@@ -274,7 +303,9 @@ fn dlg_group_edit(
     ui: &mut Ui,
     slot: &mut Option<Box<GroupEdit>>,
     mut e: GroupEdit,
-    io: &ConfigIo,
+    scope: &mut LocalRouteScope,
+    root: &ConfigIo,
+    expected: RouteRevision,
     names: &[String],
     gnames: &[String],
 ) -> Option<String> {
@@ -285,20 +316,31 @@ fn dlg_group_edit(
         .frame(route_modal_frame(ui))
         .show(ui.ctx(), |ui| graphite::scope(ui, |ui| {
             let palette = palette_for_ui(ui);
-            ui.set_width(560.0);
+            let width = route_modal_width(ui, 560.0);
+            ui.set_width(width);
+            let start_y = ui.cursor().top();
             ui.label(RichText::new(title).heading().strong());
             ui.add_space(4.0);
+            route_modal_path(ui, &scope.io.config_path());
             ui.label(
-                RichText::new(i18n::t("保存只写这一个组的配置，其它组与注释原样不动。"))
+                RichText::new(i18n::t("保存只编辑本地文件中的此组，失败时请核对文件。"))
                     .small()
                     .color(palette.text_muted),
             );
             ui.add_space(12.0);
             if let Some(err) = &e.error {
-                ui.label(RichText::new(err).size(11.5).color(palette.red));
+                route_modal_error(ui, err);
                 ui.add_space(8.0);
             }
 
+            let max_h = route_modal_body_height(ui, start_y, ui.ctx().viewport_rect().height());
+            egui::ScrollArea::vertical()
+                .id_salt("grp_edit_scroll")
+                .max_height(max_h)
+                .min_scrolled_height(0.0)
+                .auto_shrink([false, true])
+                .scroll_bar_visibility(egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .show(ui, |ui| {
             egui::Grid::new("grp_edit_grid")
                 .num_columns(2)
                 .spacing([14.0, 8.0])
@@ -320,7 +362,10 @@ fn dlg_group_edit(
                             ui.label(RichText::new(i18n::t("渠道成员")).size(11.5).color(palette.text_muted));
                             let mut ps = e.providers.clone();
                             ui.horizontal_wrapped(|ui| {
-                                for n in names {
+                                let mut choices = names.to_vec();
+                                choices.extend(e.providers.iter().cloned());
+                                choices.sort(); choices.dedup();
+                                for n in &choices {
                                     if surface::chip(ui, n, ps.contains(n)).clicked() {
                                         if ps.contains(n) {
                                             ps.retain(|x| x != n);
@@ -382,7 +427,11 @@ fn dlg_group_edit(
 
                             // 勾选式：放行清单里的模型逐个可勾，勾/取消只增删精确 id，
                             // 通配规则仍用上面文本框手填 —— 两条输入写回同一个 models_text。
-                            let universe = model_universe(io);
+                            let state = scope.io.dir().join("state.json");
+                            let universe = if local_scope::regular_file(&state) &&
+                                std::fs::metadata(&state).is_ok_and(|m| m.len() <= 16 * 1024 * 1024) {
+                                model_universe(&scope.io)
+                            } else { Vec::new() };
                             if !universe.is_empty() {
                                 ui.label(
                                     RichText::new(i18n::tf("模型勾选（{} 个可放行）", &[&universe.len()]))
@@ -391,6 +440,7 @@ fn dlg_group_edit(
                                 );
                                 let mut toks = split_csv(&e.models_text);
                                 egui::ScrollArea::vertical()
+                                    .id_salt("grp_model_scroll")
                                     .max_height(200.0)
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
@@ -460,6 +510,7 @@ fn dlg_group_edit(
                         }
                     }
                 });
+                });
 
             ui.add_space(14.0);
             ui.horizontal(|ui| {
@@ -478,8 +529,16 @@ fn dlg_group_edit(
         return None;
     }
     if saved {
-        let label = i18n::tf("已保存{} {}", &[&e.kind.label(), &e.name.trim()]);
-        return match save_group(io, &e) {
+        let name=e.name.trim();
+        // Correctable validation must not enter the possibly-partial writer.
+        if let Some(error)=local_scope::group_name_error(&e,&scope.views) {
+            e.error=Some(error);
+            *slot=Some(Box::new(e));
+            return None;
+        }
+        let label = i18n::tf("已保存{} {}", &[&e.kind.label(), &name]);
+        let edits=local_scope::group_paths(&e,&scope.views);
+        return match scope.apply(root, expected, &edits, |io| save_group(io, &e)) {
             Ok(_) => Some(label),
             Err(msg) => {
                 e.error = Some(msg);
@@ -497,7 +556,9 @@ fn dlg_confirm_del(
     ui: &mut Ui,
     kind: GroupKind,
     name: &str,
-    io: &ConfigIo,
+    scope: &mut LocalRouteScope,
+    root: &ConfigIo,
+    expected: RouteRevision,
     m: &mut GroupMgr,
 ) -> bool {
     let mut yes = false;
@@ -505,12 +566,19 @@ fn dlg_confirm_del(
     let resp = Modal::new(Id::new("dlg_group_del"))
         .frame(route_modal_frame(ui))
         .show(ui.ctx(), |ui| graphite::scope(ui, |ui| {
-            ui.set_width(430.0);
+            let width = route_modal_width(ui, 430.0);
+            ui.set_width(width);
+            let start_y = ui.cursor().top();
             ui.label(RichText::new(i18n::t("删除分组")).heading().strong());
             ui.add_space(8.0);
-            ui.label(
-                RichText::new(i18n::tf("确定删除{}「{}」？\n会移除 config.yaml 里该组的整块配置，其它组不受影响。", &[&kind.label(), &name])),
-            );
+            let max_h = route_modal_body_height(ui, start_y, ui.ctx().viewport_rect().height());
+            egui::ScrollArea::vertical().id_salt("grp_delete_scroll")
+                .max_height(max_h).min_scrolled_height(0.0).auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(i18n::tf("确定删除{}「{}」？\n会移除 config.yaml 里该组的整块配置，其它组不受影响。", &[&kind.label(), &name])),
+                    );
+                });
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 if skin::primary_button(ui, i18n::t("删除")).clicked() {
@@ -525,7 +593,8 @@ fn dlg_confirm_del(
         no = true;
     }
     if yes {
-        match delete_group(io, kind, name) {
+        let mut keys=kind.path().to_vec(); keys.push(name);
+        match scope.apply(root, expected, &[EditPath::remove(&keys)], |io| delete_group(io, kind, name)) {
             Ok(()) => {
                 m.error = None;
                 m.say(i18n::tf("已删除{} {}", &[&kind.label(), &name]));

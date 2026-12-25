@@ -17,18 +17,18 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $clean = '14ec5279d3cb960790379913dc7bc80896cb955d'
-          $base = '4c174e235c47a2e6b62f71973de1275047b3adbb'
+          $clean = '1a1f7db60af21b44c92eab292aa1f6f9b32b965f'
+          $base = '14ec5279d3cb960790379913dc7bc80896cb955d'
           $head = (git rev-parse HEAD).Trim()
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
-          if ($parents.Count -ne 4 -or $parents[1] -cne '26c95429b0112a2dc13fe242c8eae7927625103a' -or $parents[2] -cne $clean -or $parents[3] -cne '88ab73053c9dc849a5201bf0096c319428677316' -or $head -cne '${{ github.event.pull_request.head.sha }}') { throw 'Wrapper lineage mismatch' }
-          if ((git rev-parse "$clean^").Trim() -cne '4c174e235c47a2e6b62f71973de1275047b3adbb' -or (git rev-parse "$clean^{tree}").Trim() -cne '1f2d0d2aabb7f431e4eef4c6a12a3b96a0e6e38c') { throw 'Clean lineage mismatch' }
+          if ($parents.Count -ne 4 -or $parents[1] -cne 'a946352df3cc7c612003d6cad5150e77aa77afa9' -or $parents[2] -cne $clean -or $parents[3] -cne 'dd10f3ead98c6ad4f761a6a624b0c2bfd7732091' -or $head -cne '${{ github.event.pull_request.head.sha }}') { throw 'Wrapper lineage mismatch' }
+          if ((git rev-parse "$clean^").Trim() -cne '14ec5279d3cb960790379913dc7bc80896cb955d' -or (git rev-parse "$clean^{tree}").Trim() -cne '2f739e940063e8ed22b2a290caea69cba271cdc9') { throw 'Clean lineage mismatch' }
           $only = @(git diff --name-only $clean $head)
           if ($only.Count -ne 1 -or $only[0] -cne '.github/workflows/ci.yml') { throw 'Wrapper contains unrelated changes' }
           $changed = @(git diff --name-only $base $clean)
           $expected = @('src/ui/dashboard_page.rs')
           if ($changed.Count -ne $expected.Count -or @(Compare-Object ($changed | Sort-Object) ($expected | Sort-Object) -CaseSensitive).Count -ne 0) { throw 'Unexpected product scope' }
-          if ((git rev-parse "$clean`:src/ui/dashboard_page.rs").Trim() -cne '6114b018e9ba83068f04419a55a81575d3b36635') { throw 'Unexpected blob src/ui/dashboard_page.rs' }
+          if ((git rev-parse "$clean`:src/ui/dashboard_page.rs").Trim() -cne 'd613ae48cdb15fe00a6227de7dac191a69c33af6') { throw 'Unexpected blob src/ui/dashboard_page.rs' }
           if ((git rev-parse "$clean`:src/ui/keys_page.rs").Trim() -cne '757c65155b506d8db0dde55cb0c75b1d87bd1dff') { throw 'Unexpected blob src/ui/keys_page.rs' }
           if ((git rev-parse "$clean`:src/ui/trace_page.rs").Trim() -cne '6fe594533e3154c532cdfe91e2d45e1bd366e925') { throw 'Unexpected blob src/ui/trace_page.rs' }
           if ((git rev-parse "$clean`:src/ui/routes_page/dlg_groups.rs").Trim() -cne '6d9655c27e44b68b5163e7531dbc94dee341e64b') { throw 'Unexpected blob src/ui/routes_page/dlg_groups.rs' }
@@ -38,7 +38,7 @@ jobs:
           git checkout --detach $clean
           if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD).Trim() -cne $clean) { throw 'Clean checkout failed' }
           if (Test-Path src/fixture_capture.rs) { throw 'Diagnostic source in product' }
-          "HARBOR_BUILD_TAG=v0.1.2-test.34" | Add-Content -LiteralPath $env:GITHUB_ENV
+          "HARBOR_BUILD_TAG=v0.1.2-test.35" | Add-Content -LiteralPath $env:GITHUB_ENV
           "HARBOR_PACKAGE_SOURCE=$clean" | Add-Content -LiteralPath $env:GITHUB_ENV
       - run: rustup update stable
       - run: cargo +stable check --locked --all-targets
@@ -86,16 +86,16 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - name: Bind isolated native fixture to exactly the clean Test34 tree
+      - name: Bind isolated native fixture to exactly the clean Test35 tree
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $head = (git rev-parse HEAD).Trim()
-          $product = '14ec5279d3cb960790379913dc7bc80896cb955d'
-          $fixture = '88ab73053c9dc849a5201bf0096c319428677316'
+          $product = '1a1f7db60af21b44c92eab292aa1f6f9b32b965f'
+          $fixture = 'dd10f3ead98c6ad4f761a6a624b0c2bfd7732091'
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
-          if ($parents.Count -ne 4 -or $parents[1] -cne '26c95429b0112a2dc13fe242c8eae7927625103a' -or $parents[2] -cne $product -or $parents[3] -cne $fixture -or $head -cne '${{ github.event.pull_request.head.sha }}') { throw 'Wrapper lineage mismatch' }
-          if ((git rev-parse "$fixture^").Trim() -cne $product -or (git rev-parse "$fixture^{tree}").Trim() -cne 'bd9747924ff63a62e674760422507edd889d15bd' -or (git rev-parse "$product^{tree}").Trim() -cne '1f2d0d2aabb7f431e4eef4c6a12a3b96a0e6e38c') { throw 'Fixture lineage mismatch' }
+          if ($parents.Count -ne 4 -or $parents[1] -cne 'a946352df3cc7c612003d6cad5150e77aa77afa9' -or $parents[2] -cne $product -or $parents[3] -cne $fixture -or $head -cne '${{ github.event.pull_request.head.sha }}') { throw 'Wrapper lineage mismatch' }
+          if ((git rev-parse "$fixture^").Trim() -cne $product -or (git rev-parse "$fixture^{tree}").Trim() -cne '400e97a0304dc4a97a9c806afa2e80b137e5d798' -or (git rev-parse "$product^{tree}").Trim() -cne '2f739e940063e8ed22b2a290caea69cba271cdc9') { throw 'Fixture lineage mismatch' }
           $expectedBlobs = @{
             'Cargo.toml' = '7a86e843dbaa209def06e553629e73c5f6f65b2a'
             'Cargo.lock' = 'f6602cd283eeec75eabd25089871de5e3a233024'
@@ -117,9 +117,9 @@ jobs:
           foreach ($item in $expectedBlobs.GetEnumerator()) {
             if ((git rev-parse "HEAD:$($item.Key)").Trim() -cne $item.Value) { throw "Unexpected diagnostic blob: $($item.Key)" }
           }
-          if ((git rev-parse 'HEAD:src/ui/dashboard_page.rs').Trim() -cne '6114b018e9ba83068f04419a55a81575d3b36635') { throw 'Dashboard product mismatch' }
+          if ((git rev-parse 'HEAD:src/ui/dashboard_page.rs').Trim() -cne 'd613ae48cdb15fe00a6227de7dac191a69c33af6') { throw 'Dashboard product mismatch' }
           "HARBOR_FIXTURE_SOURCE=$fixture" | Add-Content -LiteralPath $env:GITHUB_ENV
-          "Internal synthetic diagnostic only: Test34 product $product, separate fixture $fixture. Not release or live-data evidence." | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          "Internal synthetic diagnostic only: Test35 product $product, separate fixture $fixture. Not release or live-data evidence." | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
       - run: rustup update stable
       - name: Validate and build the synthetic-only fixture executable
         if: ${{ env.HARBOR_FIXTURE_SOURCE != '' }}

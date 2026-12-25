@@ -17,23 +17,23 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $clean = '5bca911c060d5cf1ee857499edf39b93c428e7ae'
+          $clean = 'ba7277c5aa8cc5f7692738ff62a1751e2dd79c86'
           $base = 'e75aa64b42038b2bcecda46b28d6bc4515ce515d'
           $head = (git rev-parse HEAD).Trim()
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
-          if ($parents.Count -ne 4 -or $parents[1] -cne 'a591d750396b197c2d58e0c9eb77034b38a14af5' -or $parents[2] -cne $clean -or $parents[3] -cne '6ce25282eb117564979724a9ab4942e207bd2031' -or $head -cne '${{ github.event.pull_request.head.sha }}') { throw 'Wrapper lineage mismatch' }
-          if ((git rev-parse "$clean^").Trim() -cne 'e75aa64b42038b2bcecda46b28d6bc4515ce515d' -or (git rev-parse "$clean^{tree}").Trim() -cne 'f7bc60ade2757cfeb45dcc1b9ca33fe50e875740') { throw 'Clean lineage mismatch' }
+          if ($parents.Count -ne 4 -or $parents[1] -cne '5077df5845739f7e53b416d177ec30b3496cd44e' -or $parents[2] -cne $clean -or $parents[3] -cne '982fda71384422daf99f4ef68d203c03d84a8e26' -or $head -cne '${{ github.event.pull_request.head.sha }}') { throw 'Wrapper lineage mismatch' }
+          if ((git rev-parse "$clean^").Trim() -cne '5bca911c060d5cf1ee857499edf39b93c428e7ae' -or (git rev-parse "$clean^{tree}").Trim() -cne 'e2715d56d7d88c0a56e879926c790c767d317cb6') { throw 'Clean lineage mismatch' }
           $only = @(git diff --name-only $clean $head)
           if ($only.Count -ne 1 -or $only[0] -cne '.github/workflows/ci.yml') { throw 'Wrapper contains unrelated changes' }
           $changed = @(git diff --name-only $base $clean)
           $expected = @('src/kernel/gateway/fetcher.rs','src/ui/analytics_page.rs','src/ui/dashboard_page.rs','src/ui/live_flow_page.rs')
           if ($changed.Count -ne $expected.Count -or @(Compare-Object ($changed | Sort-Object) ($expected | Sort-Object) -CaseSensitive).Count -ne 0) { throw 'Unexpected product scope' }
-          if ((git rev-parse "$clean`:src/ui/dashboard_page.rs").Trim() -cne 'ad56c4a97785b83753cd9962d58f1d21b6e4e479') { throw 'Unexpected blob src/ui/dashboard_page.rs' }
+          if ((git rev-parse "$clean`:src/ui/dashboard_page.rs").Trim() -cne 'd39840979a749a531f4ff99ed62b425e3eae6ddd') { throw 'Unexpected blob src/ui/dashboard_page.rs' }
           if ((git rev-parse "$clean`:src/ui/keys_page.rs").Trim() -cne '757c65155b506d8db0dde55cb0c75b1d87bd1dff') { throw 'Unexpected blob src/ui/keys_page.rs' }
           if ((git rev-parse "$clean`:src/ui/trace_page.rs").Trim() -cne '6fe594533e3154c532cdfe91e2d45e1bd366e925') { throw 'Unexpected blob src/ui/trace_page.rs' }
           if ((git rev-parse "$clean`:src/ui/routes_page/dlg_groups.rs").Trim() -cne '6d9655c27e44b68b5163e7531dbc94dee341e64b') { throw 'Unexpected blob src/ui/routes_page/dlg_groups.rs' }
           if ((git rev-parse "$clean`:src/ui/routes_page/mod.rs").Trim() -cne '67171d41cc19969b3f190348b352d383d08f606d') { throw 'Unexpected blob src/ui/routes_page/mod.rs' }
-          if ((git rev-parse "$clean`:src/ui/live_flow_page.rs").Trim() -cne '4c1ca5e4db4368644db1bc638d52af9a5756d331') { throw 'Unexpected blob src/ui/live_flow_page.rs' }
+          if ((git rev-parse "$clean`:src/ui/live_flow_page.rs").Trim() -cne '125269522f556480f9bb84776eb74e617b9098e7') { throw 'Unexpected blob src/ui/live_flow_page.rs' }
           if ((git rev-parse "$clean`:src/main.rs").Trim() -cne 'bc97f07fbcb8b124707e87678d7d2e290522c42b') { throw 'Unexpected blob src/main.rs' }
           if ((git rev-parse "$clean`:src/kernel/gateway/fetcher.rs").Trim() -cne 'aa257d934c0a02c3eab66252a5d4dc2248af4c21') { throw 'Unexpected blob src/kernel/gateway/fetcher.rs' }
           if ((git rev-parse "$clean`:src/ui/analytics_page.rs").Trim() -cne '3b2f0397f3fbf75dc55df0eb98e3bb13b2c842e0') { throw 'Unexpected blob src/ui/analytics_page.rs' }
@@ -93,11 +93,11 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $head = (git rev-parse HEAD).Trim()
-          $product = '5bca911c060d5cf1ee857499edf39b93c428e7ae'
-          $fixture = '6ce25282eb117564979724a9ab4942e207bd2031'
+          $product = 'ba7277c5aa8cc5f7692738ff62a1751e2dd79c86'
+          $fixture = '982fda71384422daf99f4ef68d203c03d84a8e26'
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
-          if ($parents.Count -ne 4 -or $parents[1] -cne 'a591d750396b197c2d58e0c9eb77034b38a14af5' -or $parents[2] -cne $product -or $parents[3] -cne $fixture -or $head -cne '${{ github.event.pull_request.head.sha }}') { throw 'Wrapper lineage mismatch' }
-          if ((git rev-parse "$fixture^").Trim() -cne $product -or (git rev-parse "$fixture^{tree}").Trim() -cne 'a3375e718fa99ae6067f60a20d1b8ec966c7f640' -or (git rev-parse "$product^{tree}").Trim() -cne 'f7bc60ade2757cfeb45dcc1b9ca33fe50e875740') { throw 'Fixture lineage mismatch' }
+          if ($parents.Count -ne 4 -or $parents[1] -cne '5077df5845739f7e53b416d177ec30b3496cd44e' -or $parents[2] -cne $product -or $parents[3] -cne $fixture -or $head -cne '${{ github.event.pull_request.head.sha }}') { throw 'Wrapper lineage mismatch' }
+          if ((git rev-parse "$fixture^").Trim() -cne $product -or (git rev-parse "$fixture^{tree}").Trim() -cne '45c54d0f78c6795fea4b921421bf74c130522cab' -or (git rev-parse "$product^{tree}").Trim() -cne 'e2715d56d7d88c0a56e879926c790c767d317cb6') { throw 'Fixture lineage mismatch' }
           $expectedBlobs = @{
             'Cargo.toml' = '7a86e843dbaa209def06e553629e73c5f6f65b2a'
             'Cargo.lock' = 'f6602cd283eeec75eabd25089871de5e3a233024'
@@ -109,7 +109,7 @@ jobs:
             'src/ui/routes_page/mod.rs' = 'f528831de1186a5a9eca726bc9ec1840c480fb79'
             'src/ui/settings_page.rs' = '06184ea74ce3ca27196e591fa353398abeb94e1a'
             'src/main.rs' = '175a41b930f24e56fb2b53dffa0c825dbf2ee3dc'
-            'src/ui/live_flow_page.rs' = 'a92746ebc8a38e3d8a1fea8e5ff43a1a9c2ccb45'
+            'src/ui/live_flow_page.rs' = '503a3ea053fc0c8bdecb11bada7360de0e0db048'
             'src/fixture_capture.rs' = '4ef8adef70f89f5173b46d4830cc473be2a022a2'
           }
           $changed = @(git diff --name-only --no-renames $product $fixture)
@@ -119,7 +119,7 @@ jobs:
           foreach ($item in $expectedBlobs.GetEnumerator()) {
             if ((git rev-parse "HEAD:$($item.Key)").Trim() -cne $item.Value) { throw "Unexpected diagnostic blob: $($item.Key)" }
           }
-          if ((git rev-parse 'HEAD:src/ui/dashboard_page.rs').Trim() -cne 'ad56c4a97785b83753cd9962d58f1d21b6e4e479') { throw 'Dashboard product mismatch' }
+          if ((git rev-parse 'HEAD:src/ui/dashboard_page.rs').Trim() -cne 'd39840979a749a531f4ff99ed62b425e3eae6ddd') { throw 'Dashboard product mismatch' }
           "HARBOR_FIXTURE_SOURCE=$fixture" | Add-Content -LiteralPath $env:GITHUB_ENV
           "Internal synthetic diagnostic only: Test38 product $product, separate fixture $fixture. Not release or live-data evidence." | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
       - run: rustup update stable

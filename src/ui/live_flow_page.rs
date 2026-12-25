@@ -542,10 +542,10 @@ impl LiveUi {
             let metrics=[("在途",active.to_string()),("等待态",waiting.to_string()),
                 ("有效输出",useful.to_string()),("下游入队",returning.to_string()),
                 ("首包P95*",output_ms(first)),("保留失败",failed.to_string())];
-            let cols=if visible_width(ui)>=640.0 {6} else {3};
-            ui.columns(cols,|cols|{
+            let column_count=if visible_width(ui)>=640.0 {6} else {3};
+            ui.columns(column_count,|cols|{
                 for (i,col) in cols.iter_mut().enumerate(){
-                    for (label,value) in metrics.iter().skip(i).step_by(cols){
+                    for (label,value) in metrics.iter().skip(i).step_by(column_count){
                         col.small(*label);
                         col.label(egui::RichText::new(value).monospace().size(18.0).strong());
                     }

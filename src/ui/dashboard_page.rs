@@ -542,7 +542,7 @@ fn reference_kpis(ui:&mut Ui,usage:Option<&UsageView>,snap:&Snapshot,
             // v6: sparkline is a small right-side area chart (~124x34),
             // not a full-width bottom strip; text column stays compact.
             let graph_h=if short {24.0}else{34.0};
-            let graph_w=(if short {84.0}else{124.0}).min(inner.width()*0.40);
+            let graph_w=(if short {84.0_f32}else{124.0_f32}).min(inner.width()*0.40);
             let graph=Rect::from_min_max(Pos2::new(inner.right()-graph_w,inner.bottom()-graph_h),inner.right_bottom());
             let body=Rect::from_min_max(inner.left_top(),Pos2::new(graph.left()-8.0,inner.bottom()));
             // Use measured painted slots instead of a horizontal Layout whose

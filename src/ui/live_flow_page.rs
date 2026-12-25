@@ -539,14 +539,21 @@ impl LiveUi {
             let waiting=s.requests.iter().filter(|r|r.status=="waiting").count();
             let useful=s.requests.iter().filter(|r|r.active()&&r.useful_output_events.is_some_and(|e|e>0)).count();
             let first=p95_ms(s.requests.iter().filter_map(|r|r.first_data_ms).collect());
+            // Copy rule: full names first; only the narrow 3-column strip
+            // abbreviates, and the abbreviation carries the full name on
+            // hover. 下游入队 is already the full name at every width.
+            let column_count=if visible_width(ui)>=640.0 {6} else {3};
+            let first_label=if column_count==6 {"采样首包P95"} else {"首包P95*"};
             let metrics=[("在途",active.to_string()),("等待态",waiting.to_string()),
                 ("有效输出",useful.to_string()),("下游入队",returning.to_string()),
-                ("首包P95*",output_ms(first)),("保留失败",failed.to_string())];
-            let column_count=if visible_width(ui)>=640.0 {6} else {3};
+                (first_label,output_ms(first)),("保留失败",failed.to_string())];
             ui.columns(column_count,|cols|{
                 for (i,col) in cols.iter_mut().enumerate(){
                     for (label,value) in metrics.iter().skip(i).step_by(column_count){
-                        col.small(*label);
+                        let label_resp=col.small(*label);
+                        if *label=="首包P95*" {
+                            label_resp.on_hover_text("采样首包P95（实时样本观测，非历史 P50）");
+                        }
                         col.label(egui::RichText::new(value).monospace().size(18.0).strong());
                     }
                 }

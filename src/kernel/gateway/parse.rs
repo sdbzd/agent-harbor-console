@@ -66,6 +66,8 @@ pub(crate) fn parse_provider(p: &Value) -> ProviderView {
         models_count: u(&p["models_count"]),
         available_keys: u(&p["available_keys"]),
         total_keys: u(&p["total_keys"]),
+        total_keys_reported: p["total_keys"].as_u64(),
+        keys_reported: p["keys"].is_array(),
         last_error: p["last_error"].as_str().map(String::from),
         base_url: p["base_url"].as_str().unwrap_or("").to_string(),
         type_name: s(&p["type"]),
@@ -264,6 +266,23 @@ mod usage_total_tests {
                        "reported_tokens": 100, "estimated_tokens": 50});
         assert_eq!(parse_model_usage(&v).total_tokens, 150);
         assert_eq!(parse_summary(&v).total_tokens, 150);
+    }
+
+    #[test]
+    fn provider_key_evidence_distinguishes_missing_invalid_and_known_empty() {
+        // 缺失：total_keys 假零，但证据为 None / 未报告列表
+        let missing = parse_provider(&json!({"name": "a"}));
+        assert_eq!(missing.total_keys, 0);
+        assert_eq!(missing.total_keys_reported, None);
+        assert!(!missing.keys_reported);
+        // 非法类型同样未知，不冒充已知空
+        let invalid = parse_provider(&json!({"name": "b", "total_keys": "0", "keys": {}}));
+        assert_eq!(invalid.total_keys_reported, None);
+        assert!(!invalid.keys_reported);
+        // 已知空：明确 0 + 空数组
+        let known = parse_provider(&json!({"name": "c", "total_keys": 0, "keys": []}));
+        assert_eq!(known.total_keys_reported, Some(0));
+        assert!(known.keys_reported);
     }
 
     #[test]

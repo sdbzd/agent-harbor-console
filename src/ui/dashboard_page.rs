@@ -173,7 +173,7 @@ fn dashboard_jump_menu(ui:&mut Ui, current:Option<&UsageView>, target:&mut Optio
             (DashboardJump::Models,i18n::t("模型分布"),true),
             (DashboardJump::Channels,hourly_tr("渠道用量 Top 3","Channel usage Top 3"),has_channels),
             (DashboardJump::Activity,hourly_tr("活跃度 / 热力图","Activity / heatmap"),true),
-            (DashboardJump::Resources,i18n::t("资源与服务状态"),true),
+            (DashboardJump::Resources,hourly_tr("资源","Resources"),true),
         ] {
             if ui.add_enabled(enabled,egui::Button::new(title)).clicked() {
                 *target=Some(section);
@@ -259,8 +259,17 @@ pub(crate) fn show_with_live(
         }
         if loading && usage.is_none() {
             muted(ui, i18n::t("正在读取所选范围…"));
+        } else if ui.available_width()>=1160.0 && snap.ok && usage.is_some() {
+            // Eight metrics share the formerly over-wide KPI row. Actual
+            // values are measured; rows wrap only when identities do not fit.
+            let mut stats=usage_cards(usage.expect("usage checked")).to_vec();
+            stats.extend(gateway_cards(snap));
+            compact_stat_grid_with_capacity(ui,&stats,8);
         } else {
             metric_grid(ui, usage);
+        }
+        if ui.available_width()>=1160.0 && snap.ok && usage.is_none() {
+            gateway_summary(ui,snap);
         }
         let (changed,target) = dashboard_blocks(ui, snap, *range, usage, history,
             usage_loaded_at, rtk, heat, live,jump);
@@ -315,9 +324,8 @@ fn dashboard_blocks(
         resource_foldout(ui,resource_scope,snap,rtk,snap.ok,wide,default_open,
             jump==Some(DashboardJump::Resources));
     };
-    // Independent vertical stacks keep natural sparse heights. The desktop
-    // resource disclosure uses the available full-width footer, rather than
-    // making the right-hand column much taller and leaving two empty lanes.
+    // Keep the wide resource metrics at the top and use the spare
+    // middle lane for RTK, rather than reserving a detached full-width footer.
     if width >= 1160.0 {
         let lane = (width - gap * 2.0) / 3.0;
         ui.horizontal_top(|ui| {
@@ -326,7 +334,10 @@ fn dashboard_blocks(
                 ui.add_space(8.0);
                 heat_changed=activity(ui,heat);
             });
-            ui.allocate_ui_with_layout(Vec2::new(lane, 500.0), Layout::top_down(Align::Min),models);
+            ui.allocate_ui_with_layout(Vec2::new(lane, 500.0), Layout::top_down(Align::Min),|ui| {
+                models(ui);
+                if rtk.is_some() { ui.add_space(6.0); rtk_card(ui,rtk); }
+            });
             ui.allocate_ui_with_layout(Vec2::new(lane, 500.0), Layout::top_down(Align::Min), |ui| {
                 live_overview(ui, live);
                 ui.add_space(8.0);
@@ -335,11 +346,8 @@ fn dashboard_blocks(
                 status(ui);
             });
         });
-        ui.add_space(8.0);
-        let room=ui.clip_rect().bottom()-ui.next_widget_position().y;
-        // Default applies only on the first visit, and only where real
-        // resource data fits a meaningful footer. User closure persists.
-        resources(ui,true,room>=140.0 && (snap.ok||rtk.is_some()));
+        // No separate footer: its live metrics are already in the header
+        // and RTK is displayed exactly once in the middle lane.
     } else if width >= 760.0 {
         let lane = (width-gap)/2.0;
         ui.horizontal_top(|ui| {
@@ -356,7 +364,7 @@ fn dashboard_blocks(
                 channel_overview(ui, snap);
                 ui.add_space(8.0);
                 status(ui);
-                resources(ui,false,false);
+                resources(ui,false,!short_surface(ui)&&(snap.ok||rtk.is_some()));
             });
         });
     } else {
@@ -512,9 +520,6 @@ fn channel_usage_top(ui: &mut Ui, usage: Option<&UsageView>) {
 }
 
 fn dashboard_activity(ui: &mut Ui, history: &crate::gateway::UsageHistory, heat: &mut HeatRange) -> bool {
-    section_title(ui, i18n::t("近365天活跃统计"), "");
-    activity_metrics(ui, history.year.value.as_deref());
-    fetch_freshness(ui, &history.year);
     activity_card(ui, history, heat)
 }
 
@@ -523,7 +528,7 @@ fn resource_foldout(ui:&mut Ui,scope:egui::Id,snap:&Snapshot,rtk:Option<&RtkView
     // Same persistent disclosure when moved between the footer and right
     // column. Default open never overwrites an already chosen state.
     ui.scope_builder(egui::UiBuilder::new().id(scope),|ui| {
-        let disclosure=egui::CollapsingHeader::new(i18n::t("资源与服务状态"))
+        let disclosure=egui::CollapsingHeader::new(hourly_tr("资源","Resources"))
             .default_open(default_open).open(jump_open.then_some(true)).show(ui,|ui| {
                 if wide && snap.ok && rtk.is_some() && health_visible && ui.available_width()>=1000.0 {
                     ui.columns(2,|panels| {
@@ -848,7 +853,7 @@ fn rtk_card(ui: &mut Ui, rtk: Option<&RtkView>) {
     let rate = rtk_effective_attempt_ratio(r.attempted, r.replaced);
     let cards = [
         (
-            i18n::t("压缩尝试"),
+            hourly_tr("RTK 压缩尝试","RTK compression attempts"),
             fmt_num(r.attempted),
             i18n::tf("有效 {} 次", &[&fmt_num(r.replaced)]),
             BLUE,
@@ -874,33 +879,23 @@ fn rtk_card(ui: &mut Ui, rtk: Option<&RtkView>) {
     ];
     card(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(i18n::t("RTK 压缩累计统计")).size(14.0).strong());
-            ui.add_space(8.0);
-            let st = if r.enabled { i18n::t("已启用") } else { i18n::t("未启用") };
-            ui.label(
-                RichText::new(st)
-                    .small()
-                    .color(ink(ui, if r.enabled { GREEN } else { TEXT_MUTED })),
-            );
-        });
-        ui.add_space(8.0);
-        // Reuse the measured dashboard KPI renderer. Exact long counters
-        // remain visible and adapt naturally in a full-width footer or lane.
-        compact_stat_grid(ui,&cards);
+        // The RTK label on the first metric establishes the group without
+        // taking a separate title row. State remains available on hover.
+        let st=if r.enabled { i18n::t("已启用") } else { i18n::t("未启用") };
+        ui.scope(|ui| compact_stat_grid(ui,&cards)).response.on_hover_text(st);
     });
 }
 
 // ── ① 网关概要 ───────────────────────────────────────────────────────
 
-fn gateway_summary(ui: &mut Ui, snap: &Snapshot) {
+fn gateway_cards(snap: &Snapshot) -> [(&'static str,String,String,Color32);4] {
     let healthy = snap.healthy_count();
     let strategy = if snap.routing_strategy.is_empty() {
         "—".to_string()
     } else {
         snap.routing_strategy.clone()
     };
-    let cards = [
+    [
         (
             i18n::t("供应商"),
             snap.providers.len().to_string(),
@@ -920,8 +915,11 @@ fn gateway_summary(ui: &mut Ui, snap: &Snapshot) {
             GREEN,
         ),
         (i18n::t("路由策略"), strategy, i18n::t("运行中").to_string(), AMBER),
-    ];
-    compact_stat_grid(ui,&cards);
+    ]
+}
+
+fn gateway_summary(ui:&mut Ui,snap:&Snapshot) {
+    compact_stat_grid(ui,&gateway_cards(snap));
 }
 
 // ── ② 健康快照 ───────────────────────────────────────────────────────
@@ -1004,11 +1002,26 @@ fn health_snapshot(ui: &mut Ui, snap: &Snapshot) {
 // Keep large exact values on their own line. Measure before choosing columns,
 // rather than shrinking digits or hiding them behind ellipses.
 fn compact_stat_grid(ui: &mut Ui, stats: &[(&str, String, String, Color32)]) {
+    compact_stat_grid_with_capacity(ui,stats,4);
+}
+
+fn compact_stat_grid_with_capacity(ui:&mut Ui,stats:&[(&str,String,String,Color32)],capacity:usize) {
     let short=short_surface(ui);
-    let value_size=if short {20.0}else{21.0};
+    let value_size=if capacity>4 {18.0}else if short {20.0}else{21.0};
     let side=if short {8}else{10};
     let inset=(side*2+2) as f32;
-    let columns = widgets::stat_columns(ui, stats, egui::FontId::monospace(value_size), inset).max(1);
+    let columns = if capacity>4 {
+        let width_for=|text:&str,font:egui::FontId| ui.painter().layout_no_wrap(text.to_owned(),font,Color32::WHITE).size().x;
+        let min=stats.iter().map(|(label,value,sub,_)|
+            (width_for(value,egui::FontId::monospace(value_size))
+                .max(width_for(label,egui::FontId::proportional(11.5)))
+                .max(width_for(sub,egui::FontId::proportional(11.0)))+inset+4.0).max(145.0))
+            .fold(145.0_f32,f32::max);
+        [capacity,4,2,1].into_iter().find(|n|
+            *n<=stats.len() && ui.available_width()>=min*(*n as f32)+ui.spacing().item_spacing.x*((*n-1) as f32)).unwrap_or(1)
+    } else {
+        widgets::stat_columns(ui, stats, egui::FontId::monospace(value_size), inset).max(1)
+    };
     for row in stats.chunks(columns) {
         ui.columns(columns, |panels| {
             for (panel, (label, value, sub, color)) in panels.iter_mut().zip(row) {
@@ -1059,35 +1072,30 @@ fn metric_grid(ui: &mut Ui, usage: Option<&UsageView>) {
         });
         return;
     };
+    compact_stat_grid(ui,&usage_cards(u));
+}
+
+fn usage_cards(u:&UsageView) -> [(&'static str,String,String,Color32);4] {
     let s = &u.summary;
     let rate = success_rate_text(s.requests, s.success);
-    let cards = [
+    [
         (i18n::t("总 Token"), fmt_tokens(Some(s.total_tokens)), i18n::t("已记录合计").into(), TEXT),
         (i18n::t("请求数"), fmt_num(s.requests), i18n::tf("{} 次成功", &[&fmt_num(s.success)]), BLUE),
         (i18n::t("错误"), fmt_num(s.errors), i18n::t("次").into(), if s.errors > 0 { RED } else { TEXT }),
         (i18n::t("成功率"), rate, String::new(), TEXT),
-    ];
-    compact_stat_grid(ui, &cards);
-
+    ]
 }
 
-fn activity_metrics(ui: &mut Ui, days: Option<&[DayView]>) {
+fn activity_metrics_hint(days: Option<&[DayView]>) -> String {
     let activity = days.map(|days| {
-        let (cur, longest) = streak(days);
-        (days.iter().filter(|d| d.requests > 0).count(), cur, longest)
+        let (cur,longest)=streak(days);
+        (days.iter().filter(|d| d.requests>0).count(),cur,longest)
     });
-    let display = |n: Option<usize>| n.map(|n| fmt_num(n as u64)).unwrap_or_else(|| "—".into());
-    // The common heading already identifies the 365-day scope; three
-    // repeated KPI cards waste a full row in a monitoring column.
-    ui.horizontal_wrapped(|ui| {
-        for (label, value, tone) in [
-            (i18n::t("活跃天数"), display(activity.map(|v| v.0)), TEXT),
-            (i18n::t("当前连续"), display(activity.map(|v| v.1)), AMBER),
-            (i18n::t("最长连续"), display(activity.map(|v| v.2)), GREEN),
-        ] {
-            ui.label(RichText::new(format!("{label} {value}")).size(12.0).color(ink(ui, tone)));
-        }
-    });
+    let display=|n:Option<usize>| n.map(|n|fmt_num(n as u64)).unwrap_or_else(||"—".into());
+    format!("{}\n{} {}  {} {}  {} {}",i18n::t("近365天活跃统计"),
+        i18n::t("活跃天数"),display(activity.map(|v|v.0)),
+        i18n::t("当前连续"),display(activity.map(|v|v.1)),
+        i18n::t("最长连续"),display(activity.map(|v|v.2)))
 }
 
 /// 返回（当前连续天数, 最长连续天数）
@@ -1121,12 +1129,21 @@ fn streak(days: &[DayView]) -> (usize, usize) {
 fn activity_card(ui: &mut Ui, history: &crate::gateway::UsageHistory, heat: &mut HeatRange) -> bool {
     let mut changed = false;
     card(ui, |ui| {
+        let zoom_id=ui.id().with("dashboard_annual_heat_zoom");
+        let mut zoom=ui.ctx().data_mut(|d|d.get_temp::<f32>(zoom_id)).unwrap_or(1.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(i18n::t("活跃度")).size(14.0).strong());
+            ui.label(RichText::new(i18n::t("活跃度")).size(14.0).strong())
+                .on_hover_text(activity_metrics_hint(history.year.value.as_deref()));
             let idx = segmented(ui, &HeatRange::labels(), heat.index());
             if idx != heat.index() {
                 *heat = HeatRange::from_index(idx);
                 changed = true;
+            }
+            if *heat==HeatRange::Year {
+                ui.add(egui::Slider::new(&mut zoom,0.75..=2.0).step_by(0.25)
+                    .show_value(false).text(hourly_tr("缩放","Zoom")))
+                    .on_hover_text(format!("{}%",(zoom*100.0).round() as u32));
+                ui.ctx().data_mut(|d|d.insert_temp(zoom_id,zoom));
             }
         });
         let caption = match *heat {
@@ -1167,7 +1184,7 @@ fn activity_card(ui: &mut Ui, history: &crate::gateway::UsageHistory, heat: &mut
             muted(ui, &format!("{} {} {}", hourly_tr("已返回", "Returned"), cells.len(),
                 hourly_tr("天记录 · 空缺未返回", "day records · gaps not returned")));
         }
-        heatmap(ui, &cells, annual);
+        heatmap(ui, &cells, annual, zoom);
         ui.add_space(8.0);
         heat_legend(ui);
         if *heat == HeatRange::Day {
@@ -1297,7 +1314,17 @@ fn draw_hourly_tokens(ui: &mut Ui, rows: &[HourView]) {
 
 // Annual view remains a compact week grid even with a partial reply.
 // Only returned dates are painted: absent dates are blank, not zero.
-fn heatmap(ui: &mut Ui, cells: &[(String, u64)], annual: bool) {
+fn heat_cell_size(fit:f32,calendar:bool,zoom:f32)->Vec2 {
+    if calendar {
+        Vec2::splat((fit.clamp(5.0,16.0)*zoom.clamp(0.75,2.0)).max(4.0))
+    } else {
+        // Day, week and month share a fixed visual height; a seven-day
+        // period must never turn seven available-width squares into a tower.
+        Vec2::new(fit.clamp(8.0,64.0),20.0)
+    }
+}
+
+fn heatmap(ui: &mut Ui, cells: &[(String, u64)], annual: bool, zoom:f32) {
     use chrono::Datelike;
     let n = cells.len();
     if n == 0 { return; }
@@ -1329,9 +1356,9 @@ fn heatmap(ui: &mut Ui, cells: &[(String, u64)], annual: bool) {
     let fit = (ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32;
     // Year cells remain square and small enough to fit one desktop column.
     // At extremely narrow widths keep a usable cell and a horizontal scroll.
-    let cell = if rows == 7 { fit.clamp(5.0, 16.0) } else { fit.max(8.0) };
-    let w = cell * cols as f32 + gap * (cols as f32 - 1.0);
-    let h = cell * rows as f32 + gap * (rows as f32 - 1.0);
+    let cell=heat_cell_size(fit,rows==7,if annual {zoom}else{1.0});
+    let w = cell.x * cols as f32 + gap * (cols as f32 - 1.0);
+    let h = cell.y * rows as f32 + gap * (rows as f32 - 1.0);
     let max = cells.iter().map(|(_, v)| *v).max().unwrap_or(1).max(1);
     let paint = |ui: &mut Ui| {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
@@ -1340,9 +1367,9 @@ fn heatmap(ui: &mut Ui, cells: &[(String, u64)], annual: bool) {
             let col = start_col + pos / rows;
             let row = pos % rows;
             let cr = Rect::from_min_size(
-                Pos2::new(rect.left() + col as f32 * (cell + gap),
-                    rect.top() + row as f32 * (cell + gap)),
-                Vec2::splat(cell));
+                Pos2::new(rect.left() + col as f32 * (cell.x + gap),
+                    rect.top() + row as f32 * (cell.y + gap)),
+                cell);
             p.rect_filled(cr, 2.0, level_color(*v, max, graphite(ui)));
             ui.interact(cr, ui.id().with(("heat", i)), Sense::hover())
                 .on_hover_text(i18n::tf("{} · {} 次请求", &[&label, &v]));
@@ -1350,7 +1377,9 @@ fn heatmap(ui: &mut Ui, cells: &[(String, u64)], annual: bool) {
     };
     if w > ui.available_width() + 1.0 {
         egui::ScrollArea::horizontal().id_salt("dashboard_heatmap")
-            .auto_shrink([false, true]).show(ui, paint);
+            .auto_shrink([false, true])
+            .scroll_bar_visibility(egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .show(ui, paint);
     } else {
         paint(ui);
     }
@@ -1730,10 +1759,12 @@ mod hourly_token_tests {
                     g::scope(ui,|ui|resource_details(ui,&snap,Some(&rtk)));
                 });
                 let health=layout::card(&frame.shapes,i18n::t("健康快照"),dark);
-                let compression=layout::card(&frame.shapes,i18n::t("RTK 压缩累计统计"),dark);
-                layout::no_overlap(health,compression,paired);
+                let compression=layout::text(&frame.shapes,hourly_tr("RTK 压缩尝试","RTK compression attempts"));
+                if paired { assert!(compression.left()>=health.right()-1.0); }
+                else { assert!(compression.top()>=health.bottom()-1.0); }
                 for label in ["403,000,000","303,000,000","1,303,000,000","1.5s"] {
-                    layout::in_card(compression,layout::text(&frame.shapes,label));
+                    let value=layout::text(&frame.shapes,label);
+                    assert!(value.right()<=width+1.0);
                 }
             }
         }
@@ -1900,8 +1931,8 @@ mod hourly_token_tests {
                     if paired {
                         layout::no_overlap(overview,models,true);
                         layout::no_overlap(models,live,true);
-                        let activity=layout::text(cards,i18n::t("近365天活跃统计"));
-                        assert!(activity.top()-overview.bottom()<35.0 && activity.top()>=overview.bottom()-1.0,
+                        let activity=layout::text(cards,i18n::t("活跃度"));
+                        assert!(activity.top()-overview.bottom()<45.0 && activity.top()>=overview.bottom()-1.0,
                             "activity left a row-height blank: {activity:?} vs {overview:?}");
                         assert!(models.width()>400.0 && models.width()<600.0,"desktop model column: {models:?}");
                     } else {
@@ -1915,14 +1946,19 @@ mod hourly_token_tests {
                         let health=layout::card(cards,i18n::t("健康快照"),dark);
                         layout::no_overlap(channel,health,false);
                         assert!(models.right()<=health.left()+1.0,"health overlaps model lane");
-                        assert!(layout::text(cards,i18n::t("资源与服务状态")).top()>=health.bottom()-1.0);
+                        if paired {
+                            let resource=layout::text(cards,i18n::t("供应商"));
+                            assert!(resource.top()<overview.top(),"resource metrics must precede the charts");
+                        } else {
+                            assert!(layout::text(cards,hourly_tr("资源","Resources")).top()>=health.bottom()-1.0);
+                        }
                     }
                     assert!(requests_kpi.height()<95.0,"KPI not tightened: {requests_kpi:?}");
                     let channel_usage=layout::card(cards,hourly_tr("渠道用量 Top 3", "Channel usage Top 3"),dark);
                     layout::no_overlap(models,channel_usage,false);
                     assert!(channel_usage.top()-models.bottom()<35.0,"usage top left a row-height blank");
                     layout::text_in(cards,hourly_tr("仅返回的模型记录 · Token", "Returned model records only · Token"),Some(channel_usage));
-                    for control in [i18n::t("仪表盘"),i18n::t("刷新"),i18n::t("资源与服务状态"),i18n::t("活跃度")] {
+                    for control in [i18n::t("仪表盘"),i18n::t("刷新"),i18n::t("活跃度")] {
                         layout::text(cards,control);
                     }
                     for period in DashboardRange::ALL {
@@ -2068,10 +2104,8 @@ mod hourly_token_tests {
         }
     }
 
-    // Exercise the original clickable disclosure through a resize of the
-    // actual dashboard, rather than relying on an id equality assertion.
-    // Also test the independent RTK data while the gateway is unconfirmed:
-    // the disclosure must show its real counts, not synthesize gateway zeros.
+    // Wide metrics stay visible without a footer. A narrow layout may
+    // collapse its resource group without hiding the wide dashboard metrics.
     #[test]
     fn modular_dashboard_resource_disclosure_survives_width_change() {
         use super::compact_layout_test_support as layout;
@@ -2082,38 +2116,15 @@ mod hourly_token_tests {
                 _=>0,
             }
         }
-        fn assert_open(frame:&egui::FullOutput,dark:bool,ok:bool,width:f32,height:f32) {
-            if ok {
-                layout::text(&frame.shapes,i18n::t("供应商"));
-                assert_eq!(frame.shapes.iter().map(|s|count(&s.shape,i18n::t("健康快照"))).sum::<usize>(),1,
-                    "confirmed health snapshot duplicated in expanded resource disclosure");
-            } else {
-                let compression=layout::card(&frame.shapes,i18n::t("RTK 压缩累计统计"),dark);
-                let channel=layout::card(&frame.shapes,i18n::t("渠道健康"),dark);
-                assert!(compression.top()>=channel.bottom()-1.0 && compression.right()<=width+1.0 && compression.bottom()<=height+1.0,
-                    "expanded RTK block overlaps channel or exceeds viewport: {compression:?} vs {channel:?}");
-                for label in ["403,000,000","303,000,000","1,303,000,000","1.5s"] {
-                    layout::text_in(&frame.shapes,label,Some(compression));
-                }
-                let unconfirmed=i18n::t("当前网关状态未确认");
-                assert_eq!(frame.shapes.iter().map(|s|count(&s.shape,unconfirmed)).sum::<usize>(),2,
-                    "unconfirmed state must be visible both in channel and expanded resource disclosure");
-                for label in [i18n::t("健康快照"),i18n::t("供应商"),i18n::t("模型"),
-                    i18n::t("密钥"),i18n::t("路由策略"),"fixture-channel"] {
-                    assert_eq!(frame.shapes.iter().map(|s|count(&s.shape,label)).sum::<usize>(),0,
-                        "unconfirmed gateway fabricated live health/resource data: {label}");
-                }
-            }
-        }
+        let exists=|frame:&egui::FullOutput,label:&str| frame.shapes.iter().map(|s|count(&s.shape,label)).sum::<usize>();
+        let rtk_name=hourly_tr("RTK 压缩尝试","RTK compression attempts");
         for dark in [false,true] {
-            for (ok,rtk) in [
-                (true,None),
-                (false,Some(RtkView {enabled:true,attempted:403_000_000,replaced:100_000_000,
-                    unchanged_or_failed:303_000_000,saved_chars:1_303_000_000,elapsed_ms:1500,requests:83_000_000})),
-            ] {
+            for ok in [true,false] {
                 let snap=Snapshot {ok,version:"fixture".into(),providers:vec![
                     crate::gateway::ProviderView {name:"fixture-channel".into(),computed_status:"healthy".into(),..Default::default()}
                 ],..Default::default()};
+                let rtk=RtkView {enabled:true,attempted:403_000_000,replaced:100_000_000,
+                    unchanged_or_failed:303_000_000,saved_chars:1_303_000_000,elapsed_ms:1500,requests:83_000_000};
                 let usage=UsageView {range:DashboardRange::Day,..Default::default()};
                 let history=crate::gateway::UsageHistory::new(crate::kernel::repaint::repaint_fn(||{}));
                 let ctx=egui::Context::default();
@@ -2127,34 +2138,63 @@ mod hourly_token_tests {
                         screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(width,height))),
                         events,..Default::default()
                     },|ui| {
-                        let _=show(ui,&snap,Some(&usage),&history,false,None,None,None,None,&mut range,&mut heat,rtk.as_ref());
+                        let _=show(ui,&snap,Some(&usage),&history,false,None,None,None,None,&mut range,&mut heat,Some(&rtk));
                     })
                 };
-                // This sparse fixture has real resource data and enough
-                // room for a meaningful desktop footer. It should start
-                // expanded without inventing any unknown counters.
                 render(1600.0,1000.0,Vec::new());
                 let desktop=render(1600.0,1000.0,Vec::new());
-                assert_open(&desktop,dark,ok,1600.0,1000.0);
+                let overview=layout::card(&desktop.shapes,i18n::t("今日 Token 构成"),dark);
+                assert_eq!(exists(&desktop,i18n::t("供应商")),if ok {1}else{0});
+                assert_eq!(exists(&desktop,i18n::t("健康快照")),if ok {1}else{0});
+                assert_eq!(exists(&desktop,rtk_name),1);
+                assert_eq!(exists(&desktop,i18n::t("资源与服务状态")),0);
+                assert_eq!(exists(&desktop,i18n::t("RTK 压缩累计统计")),0);
+                assert_eq!(exists(&desktop,i18n::t("近365天活跃统计")),0);
+                if ok {
+                    let supplier=layout::card(&desktop.shapes,i18n::t("供应商"),dark);
+                    assert!(supplier.bottom()<=overview.top()+1.0,"resources must fit ahead of charts");
+                    let request=layout::card(&desktop.shapes,i18n::t("请求数"),dark);
+                    assert!((supplier.top()-request.top()).abs()<2.0,"wide KPI and resources did not share row");
+                }
+                for label in ["403,000,000","303,000,000","1,303,000,000","1.5s"] {
+                    layout::text(&desktop.shapes,label);
+                }
+                if !ok {
+                    for label in [i18n::t("供应商"),i18n::t("模型"),i18n::t("密钥"),i18n::t("路由策略"),"fixture-channel"] {
+                        assert_eq!(exists(&desktop,label),0,"fabricated live resource data: {label}");
+                    }
+                }
+                render(900.0,1100.0,Vec::new());
                 let narrow=render(900.0,1100.0,Vec::new());
-                assert_open(&narrow,dark,ok,900.0,1100.0);
-                let pos=layout::text(&narrow.shapes,i18n::t("资源与服务状态")).center();
+                let pos=layout::text(&narrow.shapes,hourly_tr("资源","Resources")).center();
                 let pointer=|pressed|egui::Event::PointerButton {pos,button:egui::PointerButton::Primary,
                     pressed,modifiers:egui::Modifiers::NONE};
-                render(900.0,1100.0,vec![egui::Event::PointerMoved(pos),pointer(true)]);
+                render(900.0,1100.0,vec![egui::Event::PointerMoved(pos)]);
+                render(900.0,1100.0,vec![pointer(true)]);
                 render(900.0,1100.0,vec![pointer(false)]);
                 let desktop=render(1600.0,1000.0,Vec::new());
-                let channel=layout::card(&desktop.shapes,i18n::t("渠道健康"),dark);
-                if ok {
-                    let health=layout::card(&desktop.shapes,i18n::t("健康快照"),dark);
-                    layout::no_overlap(channel,health,false);
-                }
-                for label in [i18n::t("供应商"),i18n::t("RTK 压缩累计统计")] {
-                    assert_eq!(desktop.shapes.iter().map(|s|count(&s.shape,label)).sum::<usize>(),0,
-                        "closed disclosure reopened after resize: {label}");
-                }
+                assert_eq!(exists(&desktop,rtk_name),1);
+                assert_eq!(exists(&desktop,i18n::t("供应商")),if ok {1}else{0});
+                let narrow=render(900.0,1100.0,Vec::new());
+                assert_eq!(exists(&narrow,rtk_name),0,"narrow group reopened after resize");
             }
         }
+    }
+
+    #[test]
+    fn dashboard_heatmap_period_height_and_annual_zoom() {
+        for fit in [8.0,18.0,64.0,240.0] {
+            let size=heat_cell_size(fit,false,1.0);
+            assert_eq!(size.y,20.0);
+            assert!(size.x>=8.0 && size.x<=64.0);
+        }
+        let normal=heat_cell_size(9.0,true,1.0);
+        let small=heat_cell_size(9.0,true,0.75);
+        let large=heat_cell_size(9.0,true,2.0);
+        assert_eq!(normal.x,normal.y);
+        assert_eq!(large,normal*2.0);
+        assert!(small.x<normal.x);
+        assert_eq!(large.x,large.y);
     }
 
     #[test]
@@ -2267,7 +2307,7 @@ mod hourly_token_tests {
             let item=layout::text(&opened.shapes,hourly_tr("活跃度 / 热力图","Activity / heatmap"));
             click(&mut render,item.center());
             let reached=render(Vec::new());
-            let activity=layout::text(&reached.shapes,i18n::t("近365天活跃统计"));
+            let activity=layout::text(&reached.shapes,i18n::t("活跃度"));
             assert!(activity.top()>=70.0 && activity.bottom()<560.0,"activity anchor not visible");
             layout::text(&reached.shapes,i18n::t("活跃度"));
             // Return to the top with normal outer-page wheel input. Avoid

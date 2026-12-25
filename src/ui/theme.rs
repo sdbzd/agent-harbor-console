@@ -17,6 +17,12 @@ pub const RED: Color32 = Color32::from_rgb(0xDC, 0x26, 0x26);
 pub const BLUE: Color32 = Color32::from_rgb(0x25, 0x63, 0xEB);
 pub const GRAY: Color32 = Color32::from_rgb(0x9C, 0xA3, 0xAF);
 
+/// 共享 token（副 Muse 判定 2026-12-25）：card 圆角统一 10、padding 阶梯 8/12/14/18；
+/// 两主题字号（Heading 18 vs 石墨 22、Body 13.5 vs 13）与圆角（window 10 vs 12、控件 6 vs 7）
+/// 保留为主题 token，不强行统一；控件高度不强制 20（现 26/28，保可用性/触控）。
+pub const CARD_RADIUS: u8 = 10;
+pub const CARD_PADDING_LADDER: [i8; 4] = [8, 12, 14, 18];
+
 /// 中文渲染：动态加载系统字体（微软雅黑 → 黑体 → 等线），exe 零增重。
 /// 只 push 到字体族末尾作为回退——拉丁字符仍走 egui 内置字体。
 pub fn install_fonts(ctx: &egui::Context) {

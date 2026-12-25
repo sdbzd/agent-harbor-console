@@ -25,10 +25,19 @@ pub(super) fn tab_groups(
     // current runtime group DTO has no independent group enabled field.
     let revision = rui.local.as_ref().map(|s| s.revision);
     let config_groups = rui.local.as_ref().map(|s| s.views.group_cfg.clone());
-    let list = groups.map(|v| v.as_slice()).unwrap_or(&[]);
+    // 未读取（None）≠ 已知空（Some 空）；本地配置 ≠ 运行态
+    let list = match groups {
+        None => {
+            skin::card(ui, |ui| {
+                skin::muted(ui, i18n::t("尚未读取运行态路由组（未知，不等于为空）。本地配置中的分组不代表运行态已生效。"));
+            });
+            return;
+        }
+        Some(v) => v.as_slice(),
+    };
     if list.is_empty() {
         skin::card(ui, |ui| {
-            skin::muted(ui, i18n::t("暂无路由组"));
+            skin::muted(ui, i18n::t("运行态已知暂无路由组。「分组管理」新建的是本地配置，运行态生效需网关重新加载后确认。"));
         });
         return;
     }

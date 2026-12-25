@@ -1465,7 +1465,7 @@ fn show_detail(ui: &mut Ui, m: &ModelView, sc: Option<&StrategyEntryView>) -> bo
     let resp = egui::Modal::new(egui::Id::new("dlg_model"))
         .frame(crate::dialogs::MODAL_FRAME())
         .show(&ctx, |ui| {
-            ui.set_width(480.0);
+            ui.set_width((ctx.viewport_rect().width() - 56.0).clamp(300.0, 480.0));
             ui.horizontal(|ui| {
                 ui.label(RichText::new(i18n::t("模型详情")).size(16.0).strong());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1475,7 +1475,7 @@ fn show_detail(ui: &mut Ui, m: &ModelView, sc: Option<&StrategyEntryView>) -> bo
                 });
             });
             ui.add_space(6.0);
-            ui.label(RichText::new(&m.model).size(13.5).strong());
+            ui.add(Label::new(RichText::new(&m.model).size(13.5).strong()).truncate()).on_hover_text(&m.model);
             ui.add_space(6.0);
 
             kv(ui, i18n::t("提供方"), &m.provider);

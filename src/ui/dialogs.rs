@@ -343,7 +343,7 @@ pub fn show(
         let resp = Modal::new(Id::new("dlg_delete"))
             .frame(MODAL_FRAME())
             .show(ctx, |ui| {
-                ui.set_width(420.0);
+                ui.set_width(dialog_width(ctx.viewport_rect().width(), 420.0));
                 ui.label(RichText::new(i18n::t("删除密钥")).heading().strong());
                 ui.monospace(&local_path);
                 ui.add_space(4.0);
@@ -364,23 +364,22 @@ pub fn show(
                 });
                 ui.add_space(14.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(
-                            Button::new(RichText::new(i18n::t("确认删除")).color(Color32::WHITE).size(13.0))
-                                .fill(RED)
-                                .corner_radius(CornerRadius::same(6)),
-                        )
-                        .clicked()
-                    {
-                        confirm = true;
-                    }
-                    if outline_button(ui, i18n::t("取消")).clicked() {
-                        cancel = true;
-                    }
+                    let identity = format!("{}/{}", del.provider, del.key_id);
+                    let choice = danger_confirm_buttons(ui, Id::new("dlg_delete"), i18n::t("确认删除"), &identity);
+                    confirm = choice.delete;
+                    cancel = choice.cancel;
                 });
             });
         if resp.should_close() {
+            // Esc/遮罩关闭恒取消，优先于同帧任何删除激活；
+            // 并清焦点初始化标记，同对象再开必须重新初始化到「取消」
             cancel = true;
+            confirm = false;
+            danger_reset_focus(ctx, Id::new("dlg_delete"));
+        }
+        // 取消总优先（不止 Esc）：同帧取消与删除同时触发也只取消
+        if cancel {
+            confirm = false;
         }
         if confirm {
             // 直写 keys.yaml（用户裁定 2026-11-03：不再走 /admin 的删除接口）
@@ -483,7 +482,9 @@ fn dlg_picker(
     let resp = Modal::new(Id::new("dlg_picker"))
         .frame(MODAL_FRAME())
         .show(ctx, |ui| {
-            ui.set_width(620.0);
+            // 900×560 短窗：宽度随视口收，列表高度预留标题/搜索/底栏，应用/取消不被推出画面
+            let viewport = ctx.viewport_rect();
+            ui.set_width(dialog_width(viewport.width(), 620.0));
             ui.horizontal(|ui| {
                 ui.label(RichText::new(i18n::t("刷新模型")).heading().strong());
                 ui.label(RichText::new(&pk.provider).small().color(TEXT_MUTED));
@@ -511,6 +512,10 @@ fn dlg_picker(
                         .small()
                         .color(TEXT_MUTED),
                 );
+                ui.add_space(10.0);
+                if outline_button(ui, i18n::t("关闭")).clicked() {
+                    close = true;
+                }
                 return;
             }
             ui.label(RichText::new(&pk.note).small().color(TEXT_MUTED));
@@ -560,8 +565,9 @@ fn dlg_picker(
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
-                    ui.set_width(600.0);
-                    ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let list_h = picker_list_height(viewport.height());
+                    ScrollArea::vertical().max_height(list_h).show(ui, |ui| {
                         if idx.is_empty() {
                             ui.label(RichText::new(i18n::t("没有匹配的模型")).small().color(TEXT_MUTED));
                             return;
@@ -1318,5 +1324,221 @@ mod provider_modal_layout_tests {
                 assert_eq!(provider_kinds().len(),7);
             }
         }
+    }
+}
+
+/// 危险确认按钮组（删 Key / 删分组共用，生产路径唯一实现）：
+/// - 每次打开（首帧或 identity 切换）无条件把焦点初始化到「取消」，
+///   清除旧页面/上次弹窗残留在「删除」上的焦点；初始化帧抑制一切按钮激活，
+///   残留焦点 + 同帧 Enter 也不会删除。
+/// - 取消总优先：Esc、点「取消」任一取消信号都压过同帧删除激活
+///   （Enter+Esc、Enter+点取消同帧都只取消）；首帧 Esc 也不被初始化抑制吃掉。
+/// - 只有用户在打开后显式把焦点移到「删除」（Tab/点击）再 Enter/点击才删除。
+/// - 任一决定后清除初始化标记，再次打开重新初始化焦点。
+/// 调用方负责 Modal 的 should_close（Esc/遮罩）：置取消、清删除，
+/// 并调用 danger_reset_focus 清初始化标记，否则同对象再开不会重新初始化。
+pub(crate) struct DangerChoice {
+    pub cancel: bool,
+    pub delete: bool,
+}
+
+/// 清除危险确认的焦点初始化标记：Modal 经 should_close（遮罩/Esc）关闭时
+/// 调用方必须调用，使同 identity 再开时首帧重新把焦点初始化到「取消」。
+pub(crate) fn danger_reset_focus(ctx: &egui::Context, modal_id: Id) {
+    ctx.data_mut(|d| d.insert_temp(modal_id.with("danger_focus_init"), String::new()));
+}
+
+pub(crate) fn danger_confirm_buttons(
+    ui: &mut egui::Ui,
+    modal_id: Id,
+    delete_label: &str,
+    identity: &str,
+) -> DangerChoice {
+    let init_id = modal_id.with("danger_focus_init");
+    let last_identity: Option<String> = ui.ctx().data(|d| d.get_temp(init_id));
+    let initializing = last_identity.as_deref() != Some(identity);
+    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let palette = crate::theme::graphite::palette_for_ui(ui);
+    let delete_resp = ui.add(
+        Button::new(RichText::new(delete_label).color(Color32::WHITE).size(13.0))
+            .fill(palette.red)
+            .corner_radius(CornerRadius::same(6)),
+    );
+    let cancel_resp = ui.add(
+        Button::new(RichText::new(i18n::t("取消")).color(palette.text).size(13.0))
+            .fill(palette.card)
+            .stroke(Stroke::new(1.0_f32, palette.border))
+            .corner_radius(CornerRadius::same(6)),
+    );
+    if initializing {
+        // 首帧/切换对象：焦点强制落取消（覆盖残留焦点），本帧不接受按钮激活；
+        // 但首帧 Esc 是明确的取消信号，不被初始化抑制吃掉，并清标记待再开重初始化
+        cancel_resp.request_focus();
+        if esc {
+            ui.ctx().data_mut(|d| d.insert_temp(init_id, String::new()));
+            return DangerChoice { cancel: true, delete: false };
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(init_id, identity.to_string()));
+        return DangerChoice { cancel: false, delete: false };
+    }
+    let mut choice = DangerChoice {
+        cancel: cancel_resp.clicked(),
+        delete: delete_resp.clicked(),
+    };
+    // 取消总优先（不止 Esc）：任一取消信号压过同帧删除激活
+    if esc || choice.cancel {
+        choice.cancel = true;
+        choice.delete = false;
+    }
+    if choice.cancel || choice.delete {
+        ui.ctx().data_mut(|d| d.insert_temp(init_id, String::new()));
+    }
+    choice
+}
+
+/// 弹窗宽度随视口收（900 短窗左右留遮罩），列表高度预留标题/搜索/底栏。
+fn dialog_width(viewport_w: f32, max_w: f32) -> f32 {
+    (viewport_w - 56.0).clamp(300.0, max_w)
+}
+fn picker_list_height(viewport_h: f32) -> f32 {
+    (viewport_h - 300.0).clamp(140.0, 360.0)
+}
+
+#[cfg(test)]
+mod polish_layout_tests {
+    use super::{danger_confirm_buttons, danger_reset_focus, dialog_width, picker_list_height};
+    use egui::{Id, Pos2, Rect, Vec2};
+    #[test]
+    fn short_window_dialogs_keep_actions_reachable() {
+        // 900×560：弹窗不贴边、模型列表不把应用/取消推出画面
+        assert_eq!(dialog_width(900.0, 620.0), 620.0);
+        assert_eq!(dialog_width(700.0, 620.0), 620.0);
+        assert_eq!(dialog_width(640.0, 620.0), 584.0);
+        assert_eq!(dialog_width(900.0, 420.0), 420.0);
+        assert_eq!(picker_list_height(560.0), 260.0);
+        assert!(picker_list_height(560.0) + 300.0 <= 560.0);
+        assert_eq!(picker_list_height(1000.0), 360.0);
+        assert_eq!(picker_list_height(400.0), 140.0);
+    }
+    #[test]
+    fn danger_dialog_raw_input_focus_and_keys_never_misfire() {
+        // 真实 egui RawInput 隔离测试：模拟数据，不写任何真实配置。
+        let ctx = egui::Context::default();
+        crate::theme::apply_light(&ctx);
+        let key = |k: egui::Key, pressed: bool| egui::Event::Key {
+            key: k, physical_key: None, pressed, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let enter = || vec![key(egui::Key::Enter, true), key(egui::Key::Enter, false)];
+        let mut render = |events: Vec<egui::Event>, identity: &str| {
+            let mut choice = (false, false);
+            let _frame = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 560.0))),
+                    events, ..Default::default()
+                },
+                |ui| {
+                    ui.horizontal(|ui| {
+                        let c = danger_confirm_buttons(ui, Id::new("dlg_delete_test"), "删除", identity);
+                        choice = (c.cancel, c.delete);
+                    });
+                },
+            );
+            choice
+        };
+        // 打开首帧不激活；焦点已初始化到取消，Enter = 取消、绝不删除
+        assert_eq!(render(Vec::new(), "fixture-a"), (false, false));
+        assert_eq!(render(enter(), "fixture-a"), (true, false));
+        // 再次打开：Tab 显式移到删除后 Enter 才删除
+        assert_eq!(render(Vec::new(), "fixture-a"), (false, false));
+        render(vec![key(egui::Key::Tab, true), key(egui::Key::Tab, false)], "fixture-a");
+        assert_eq!(render(enter(), "fixture-a"), (false, true));
+        // 焦点残留在删除时 Esc 关闭：只取消
+        assert_eq!(render(Vec::new(), "fixture-a"), (false, false));
+        render(vec![key(egui::Key::Tab, true), key(egui::Key::Tab, false)], "fixture-a");
+        assert_eq!(render(vec![key(egui::Key::Escape, true)], "fixture-a"), (true, false));
+        // 残留焦点在删除、重开首帧同帧 Enter：抑制激活且焦点重置到取消
+        assert_eq!(render(enter(), "fixture-a"), (false, false));
+        assert_eq!(render(enter(), "fixture-a"), (true, false));
+        // Enter+Esc 同帧（焦点在删除）：Esc 优先，只取消
+        assert_eq!(render(Vec::new(), "fixture-a"), (false, false));
+        render(vec![key(egui::Key::Tab, true), key(egui::Key::Tab, false)], "fixture-a");
+        let mut both = enter();
+        both.push(key(egui::Key::Escape, true));
+        assert_eq!(render(both, "fixture-a"), (true, false));
+        // identity 切换视为重新打开：首帧抑制 + 焦点重置
+        assert_eq!(render(Vec::new(), "fixture-a"), (false, false));
+        render(vec![key(egui::Key::Tab, true), key(egui::Key::Tab, false)], "fixture-a");
+        assert_eq!(render(enter(), "fixture-b"), (false, false));
+        assert_eq!(render(enter(), "fixture-b"), (true, false));
+    }
+    #[test]
+    fn danger_modal_backdrop_close_same_object_reopen_reinitializes_focus() {
+        // 实际 Modal 生命周期回归（模拟数据、不写真实配置），复刻生产调用方：
+        // should_close（遮罩/Esc）置取消、清删除并 danger_reset_focus；
+        // 同对象再开首帧必须重新初始化焦点，残留删除焦点 + Enter 不删除。
+        let ctx = egui::Context::default();
+        crate::theme::apply_light(&ctx);
+        let key = |k: egui::Key, pressed: bool| egui::Event::Key {
+            key: k, physical_key: None, pressed, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let enter = || vec![key(egui::Key::Enter, true), key(egui::Key::Enter, false)];
+        let backdrop_click = || vec![
+            egui::Event::PointerMoved(Pos2::new(8.0, 8.0)),
+            egui::Event::PointerButton {
+                pos: Pos2::new(8.0, 8.0), button: egui::PointerButton::Primary,
+                pressed: true, modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: Pos2::new(8.0, 8.0), button: egui::PointerButton::Primary,
+                pressed: false, modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let mut render_modal = |events: Vec<egui::Event>| {
+            let mut choice = (false, false);
+            let _frame = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 560.0))),
+                    events, ..Default::default()
+                },
+                |ui| {
+                    let mut cancel = false;
+                    let mut delete = false;
+                    let resp = egui::Modal::new(Id::new("dlg_delete_modal_test"))
+                        .show(ui.ctx(), |ui| {
+                            ui.horizontal(|ui| {
+                                let c = danger_confirm_buttons(
+                                    ui, Id::new("dlg_delete_modal_test"), "删除", "fixture-a");
+                                cancel = c.cancel;
+                                delete = c.delete;
+                            });
+                        });
+                    if resp.should_close() {
+                        cancel = true;
+                        delete = false;
+                        danger_reset_focus(ui.ctx(), Id::new("dlg_delete_modal_test"));
+                    }
+                    if cancel {
+                        delete = false;
+                    }
+                    choice = (cancel, delete);
+                },
+            );
+            choice
+        };
+        // 打开首帧初始化焦点到取消；Tab 显式移到删除（残留焦点在删除）
+        assert_eq!(render_modal(Vec::new()), (false, false));
+        render_modal(vec![key(egui::Key::Tab, true), key(egui::Key::Tab, false)]);
+        // 点遮罩关闭：只取消、不删除，且清初始化标记
+        assert_eq!(render_modal(backdrop_click()), (true, false));
+        // 同对象再开：残留删除焦点 + 首帧 Enter 被抑制且焦点重置到取消
+        assert_eq!(render_modal(enter()), (false, false));
+        // 下一帧 Enter 落在取消：只取消
+        assert_eq!(render_modal(enter()), (true, false));
+        // 首帧 Esc 不被初始化抑制吃掉：直接取消；之后再开仍重新初始化
+        assert_eq!(render_modal(vec![key(egui::Key::Escape, true)]), (true, false));
+        assert_eq!(render_modal(enter()), (false, false));
+        assert_eq!(render_modal(enter()), (true, false));
     }
 }

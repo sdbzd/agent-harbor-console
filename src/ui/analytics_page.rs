@@ -82,7 +82,13 @@ pub fn show(
                     muted(ui, &i18n::tf("上次成功读取：{} 秒前", &[&t.elapsed().as_secs()]));
                 }
                 if let Some(e) = history.analytics_lifetime.err.as_deref() {
-                    ui.colored_label(skin::color(ui, AMBER), i18n::tf("用量读取失败：{}", &[&e]));
+                    // value/loaded_at 区分：有保留数据才称上次成功；首次失败下方无数据，不假称保留
+                    let msg = if history.analytics_lifetime.value.is_some() || history.analytics_lifetime.loaded_at.is_some() {
+                        i18n::tf("累计用量读取失败：{}（下方累计用量为上次成功数据，可点右上「刷新」重试）", &[&e])
+                    } else {
+                        i18n::tf("累计用量首次读取失败：{}（尚无可用累计用量数据，可点右上「刷新」重试）", &[&e])
+                    };
+                    ui.add(egui::Label::new(RichText::new(msg).color(skin::color(ui, AMBER))).wrap());
                 }
             }
             egui::ScrollArea::vertical()

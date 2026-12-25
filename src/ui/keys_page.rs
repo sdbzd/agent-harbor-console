@@ -1285,6 +1285,16 @@ fn workbench_provider_rail(ui:&mut egui::Ui,visible:&[(&ProviderView,Vec<&KeyVie
     });
 }
 
+/// 密钥空态文案以 runtime 证据为准：只有 total_keys 与 keys 列表都为空
+/// 才称运行态暂无密钥；筛选后为空时明示运行态报告总数，不假称无密钥。
+fn keys_empty_text(p: &ProviderView) -> String {
+    if p.total_keys == 0 && p.keys.is_empty() {
+        i18n::t("该渠道运行态暂无密钥。可在本地配置中用「＋ 添加密钥」添加；写入本地配置不代表运行态已生效，需网关重新加载后确认").into()
+    } else {
+        i18n::tf("当前筛选下无匹配密钥（运行态报告共 {} 把）；清空筛选可查看全部", &[&p.total_keys])
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn workbench_keys(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&str,
     cmd_tx:&Sender<Cmd>,act_tx:&Sender<Result<String,String>>,picker_tx:&Sender<PickerMsg>,
@@ -1321,7 +1331,7 @@ fn workbench_keys(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&str,
         });
         ui.separator();
         if keys.is_empty() {
-            ui.label(RichText::new(i18n::t("（无密钥）")).small().color(palette.text_muted));
+            ui.label(RichText::new(keys_empty_text(p)).small().color(palette.text_muted));
             return;
         }
         workbench_scroll(ui,egui::Id::new(("keys-workbench-keys",p.name.as_str())),max_height,|ui| {
@@ -1536,7 +1546,7 @@ fn provider_section(
 
     control_card(ui, |ui| {
         if keys.is_empty() {
-            ui.label(RichText::new(i18n::t("（无密钥）")).small().color(palette.text_muted));
+            ui.label(RichText::new(keys_empty_text(p)).small().color(palette.text_muted));
         } else if ui.available_width() < 650.0 {
             for (idx, k) in keys.iter().enumerate() {
                 if idx != 0 { ui.separator(); }

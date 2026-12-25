@@ -436,6 +436,7 @@ fn live_overview(ui: &mut Ui, live: Option<crate::ui::live_flow_page::LivePrevie
             });
             return;
         }
+        let node_widths=nodes.map(|label| (measure(label,node_font.clone())+16.0).max(52.0));
         let compact = short_surface(ui);
         let (r, _) = ui.allocate_exact_size(Vec2::new(width, if compact {70.0} else {96.0}), Sense::hover());
         let p = ui.painter_at(r);
@@ -447,8 +448,8 @@ fn live_overview(ui: &mut Ui, live: Option<crate::ui::live_flow_page::LivePrevie
         let node_y=r.top()+node_h*0.5;
         let dispatch_y=r.top()+if compact {25.0}else{38.0};
         let return_y=r.top()+if compact {49.0}else{66.0};
-        for (x, label) in [(left,nodes[0]),(center,nodes[1]),(right,nodes[2])] {
-            let node_w=(measure(label,node_font.clone())+16.0).max(52.0);
+        for (i,(x, label)) in [(left,nodes[0]),(center,nodes[1]),(right,nodes[2])].into_iter().enumerate() {
+            let node_w=node_widths[i];
             let node_rect=Rect::from_center_size(Pos2::new(x,node_y),Vec2::new(node_w,node_h));
             let node_rect=node_rect.intersect(r);
             p.rect_filled(node_rect,CornerRadius::same(5),ink(ui,BORDER));

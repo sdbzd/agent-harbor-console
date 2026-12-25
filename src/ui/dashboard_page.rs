@@ -332,13 +332,13 @@ fn dashboard_blocks(
         let pair = width-gap;
         let health_w = pair*0.43;
         let flow_w = pair-health_w;
-        let canvas_h=(snap.providers.len().min(12) as f32 * 23.0 + 44.0).clamp(112.0,292.0);
+        let canvas_h=if live.is_some() { 156.0 } else { 0.0 };
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(Vec2::new(flow_w,0.0),Layout::top_down(Align::Min),|ui| {
                 live_overview_sized(ui,live,Some(canvas_h));
             });
             ui.allocate_ui_with_layout(Vec2::new(health_w,0.0),Layout::top_down(Align::Min),|ui| {
-                channel_monitor(ui,snap,alert,true);
+                channel_monitor_with_usage(ui,snap,alert,true,usage);
             });
         });
         ui.add_space(8.0);
@@ -364,19 +364,23 @@ fn dashboard_blocks(
                 }
             });
         });
-        ui.add_space(8.0);
+        ui.add_space(4.0);
+        dashboard_trends(ui,range,history);
+        ui.add_space(4.0);
         heat_changed=activity(ui,heat);
     } else if width >= 760.0 {
-        let canvas_h=if short_surface(ui){92.0}else{148.0};
+        let canvas_h=if short_surface(ui){68.0}else{128.0};
         live_overview_sized(ui,live,Some(canvas_h));
-        ui.add_space(8.0);
+        ui.add_space(3.0);
+        dashboard_trends(ui,range,history);
+        ui.add_space(3.0);
         let lane=(width-gap)*0.5;
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(Vec2::new(lane,0.0),Layout::top_down(Align::Min),|ui| {
                 usage_overview(ui,range,usage,history,usage_loaded_at);
             });
             ui.allocate_ui_with_layout(Vec2::new(lane,0.0),Layout::top_down(Align::Min),|ui| {
-                channel_monitor(ui,snap,alert,false);
+                channel_monitor_with_usage(ui,snap,alert,false,usage);
             });
         });
         ui.add_space(8.0);
@@ -400,8 +404,10 @@ fn dashboard_blocks(
             jump==Some(DashboardJump::Resources));
     } else {
         live_overview(ui, live);
-        ui.add_space(8.0);
-        channel_monitor(ui,snap,alert,false);
+        ui.add_space(4.0);
+        dashboard_trends(ui,range,history);
+        ui.add_space(4.0);
+        channel_monitor_with_usage(ui,snap,alert,false,usage);
         ui.add_space(8.0);
         usage_overview(ui, range, usage, history, usage_loaded_at);
         ui.add_space(8.0);
@@ -434,6 +440,11 @@ fn live_overview_sized(ui: &mut Ui, live: Option<crate::ui::live_flow_page::Live
         });
         let Some(s) = live else { return; };
         let width = ui.available_width();
+        if width>=560.0 && !short_surface(ui) && s.groups.iter().any(Option::is_some) {
+            draw_live_group_links(ui,&s);
+            live_sample_detail(ui,&s);
+            return;
+        }
         let counts = [
             format!("{} {}", hourly_tr("在途", "In flight"), s.active_attempts),
             format!("{} {}", hourly_tr("上游返回", "Upstream"), s.upstream_recent),
@@ -513,6 +524,85 @@ fn live_overview_sized(ui: &mut Ui, live: Option<crate::ui::live_flow_page::Live
         arrow(center+5.0,right-5.0,dispatch_y,s.active_attempts,BLUE,&counts[0],false);
         arrow(right-5.0,center+5.0,return_y,s.upstream_recent,GREEN,&counts[1],true);
         arrow(center-5.0,left+5.0,return_y,s.downstream_recent,GREEN,&counts[2],true);
+        if !compact && width>=560.0 {
+            live_sample_detail(ui,&s);
+        }
+    });
+}
+
+fn draw_live_group_links(ui:&mut Ui,s:&crate::ui::live_flow_page::LivePreview) {
+    let width=ui.available_width();
+    let groups=s.groups.iter().flatten().collect::<Vec<_>>();
+    let (r,_)=ui.allocate_exact_size(Vec2::new(width,174.0),Sense::hover());
+    let p=ui.painter_at(r);
+    let fg=ink(ui,TEXT);
+    let sub=ink(ui,TEXT_MUTED);
+    let font=egui::FontId::proportional(12.0);
+    let small=egui::FontId::proportional(11.0);
+    let node=|rect:Rect,label:&str,caption:&str|{
+        p.rect_filled(rect,CornerRadius::same(6),if graphite(ui){g::RAISED}else{SECONDARY});
+        p.rect_stroke(rect,CornerRadius::same(6),Stroke::new(1.0,ink(ui,BORDER)),egui::StrokeKind::Inside);
+        p.text(Pos2::new(rect.center().x,rect.top()+9.0),egui::Align2::CENTER_TOP,label,font.clone(),fg);
+        p.text(Pos2::new(rect.center().x,rect.bottom()-7.0),egui::Align2::CENTER_BOTTOM,caption,small.clone(),sub);
+    };
+    let arrow=|a:Pos2,b:Pos2,color:Color32,active:bool,dashed:bool|{
+        let c=if active {color}else{ink(ui,BORDER)};
+        let stroke=Stroke::new(if active{1.5}else{1.0},c);
+        let v=(b-a).normalized();
+        if dashed {
+            let len=(b-a).length(); let mut x=0.0_f32;
+            while x<len {p.line_segment([a+v*x,a+v*(x+5.0).min(len)],stroke);x+=8.0;}
+        }else {p.line_segment([a,b],stroke);}
+        let n=Vec2::new(-v.y,v.x);
+        p.line_segment([b,b-v*7.0+n*3.0],stroke);
+        p.line_segment([b,b-v*7.0-n*3.0],stroke);
+    };
+    let left=Rect::from_center_size(Pos2::new(r.left()+width*0.12,r.center().y),Vec2::new(width*0.21,52.0));
+    let hub=Rect::from_center_size(Pos2::new(r.left()+width*0.42,r.center().y),Vec2::new(width*0.19,52.0));
+    let caption=format!("{} {}",hourly_tr("下游入队","Enqueue"),s.downstream_recent);
+    node(left,hourly_tr("下游队列","Downstream"),&caption);
+    node(hub,"Harbor",&format!("{} {}",hourly_tr("在途","In flight"),s.active_attempts));
+    arrow(Pos2::new(hub.left(),hub.center().y),Pos2::new(left.right(),left.center().y),ink(ui,GREEN),s.downstream_recent>0,true);
+    let gw=width*0.31;
+    let h=48.0;
+    for (i,g) in groups.iter().enumerate() {
+        let y=r.top()+(i as f32+0.5)*r.height()/groups.len() as f32;
+        let dest=Rect::from_center_size(Pos2::new(r.right()-gw*0.5-3.0,y),Vec2::new(gw,h));
+        let label=format!("{} {}  {} {}  {} {}",hourly_tr("在途","Active"),g.active,hourly_tr("返回","Return"),g.returning,hourly_tr("失败","Failed"),g.failures);
+        let name=g.name();
+        // The original label is bounded at sampling, the box clips only visual text.
+        let gp=p.with_clip_rect(dest.shrink(2.0));
+        p.rect_filled(dest,CornerRadius::same(6),if graphite(ui){g::RAISED}else{SECONDARY});
+        p.rect_stroke(dest,CornerRadius::same(6),Stroke::new(1.0,ink(ui,if g.failures>0{AMBER}else{BORDER})),egui::StrokeKind::Inside);
+        gp.text(dest.left_top()+Vec2::new(8.0,7.0),egui::Align2::LEFT_TOP,name,font.clone(),fg);
+        gp.text(dest.left_bottom()+Vec2::new(8.0,-6.0),egui::Align2::LEFT_BOTTOM,&label,small.clone(),sub);
+        let inbound=Pos2::new(dest.left(),y-8.0);
+        let outbound=Pos2::new(dest.left(),y+8.0);
+        arrow(Pos2::new(hub.right(),hub.center().y-8.0),inbound,ink(ui,BLUE),g.active>0,false);
+        arrow(outbound,Pos2::new(hub.right(),hub.center().y+8.0),ink(ui,GREEN),g.returning>0,true);
+        ui.interact(dest,ui.id().with(("live_overview_group",i)),Sense::hover()).on_hover_text(format!("{name}\n{label}"));
+    }
+}
+
+fn live_sample_detail(ui:&mut Ui,s:&crate::ui::live_flow_page::LivePreview) {
+    ui.separator();
+    ui.columns(4,|cols| {
+        for (col,(label,value)) in cols.iter_mut().zip([
+            (hourly_tr("采样在途请求","Sample active"),s.active_requests),
+            (hourly_tr("等待态","Waiting"),s.waiting_requests),
+            (hourly_tr("已观察有效输出","Useful output observed"),s.active_useful_output_observed),
+            (hourly_tr("保留失败请求","Retained failures"),s.failed_requests_retained),
+        ]) {
+            col.label(RichText::new(label).size(11.0).color(ink(col,TEXT_MUTED)));
+            col.label(RichText::new(fmt_num(value as u64)).monospace().size(16.0).strong());
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        muted(ui,&format!("{} {}",hourly_tr("已观察首包","First data observed"),s.active_first_data_observed));
+        if let Some(ms)=s.sample_first_data_p95_ms {muted(ui,&format!("{} {} ms",hourly_tr("采样首包P95","Sample first data P95"),ms));}
+        if s.remaining_groups>0 {muted(ui,&format!("{} {} / {} {}",hourly_tr("其余组","Other groups"),s.remaining_groups,hourly_tr("在途","Active"),s.remaining_group_active));}
+        if s.unassigned_active_requests>0 {muted(ui,&format!("{} {}",hourly_tr("未归属在途","Unassigned active"),s.unassigned_active_requests));}
+        if s.dropped>0 {muted(ui,&format!("{} {}",hourly_tr("丢弃记录","Dropped records"),s.dropped));}
     });
 }
 
@@ -549,14 +639,14 @@ fn channel_usage_top(ui: &mut Ui, usage: Option<&UsageView>) {
             ui.horizontal(|ui| {
                 let number_width = ui.painter().layout_no_wrap(display.clone(),
                     egui::FontId::monospace(12.0), Color32::WHITE).size().x + 4.0;
-                let label_width = (ui.available_width() - number_width - ui.spacing().item_spacing.x).max(1.0);
+                let bar_width=(ui.available_width()*0.20).clamp(20.0,68.0);
+                let label_width = (ui.available_width() - number_width - bar_width - ui.spacing().item_spacing.x*2.0).max(1.0);
                 let height=ui.spacing().interact_size.y;
                 dashboard_aligned_cell(ui, label_width, height, false,
                     Label::new(RichText::new(provider).small()).truncate()).on_hover_text(provider);
+                metric_strip(ui, bar_width, (value as f64 / max) as f32, BLUE);
                 ui.label(RichText::new(&display).monospace().size(12.0)).on_hover_text(fmt_num(value));
             });
-            let width = ui.available_width();
-            metric_strip(ui, width, (value as f64 / max) as f32, BLUE);
         }
     });
 }
@@ -764,11 +854,254 @@ fn draw_daily_tokens(ui: &mut Ui, days: &[DayView]) {
     }
 }
 
+
+// A history trend is deliberately independent of the summary fetcher's
+// successful receipt. In particular the hourly endpoint is rolling local
+// hours, NOT the gateway-calendar Today summary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DashboardTrendBucket {
+    label: String,
+    token: Option<(u64,u64)>,
+    requests: Option<u64>,
+    errors: Option<u64>,
+}
+
+fn trend_day_buckets(days: &[DayView], count: usize) -> Vec<DashboardTrendBucket> {
+    use chrono::NaiveDate;
+    use std::collections::BTreeMap;
+    // The gateway date, not the client's clock, sets the chart's right edge.
+    // Missing dates and duplicate buckets must remain unknown, never zero.
+    let mut by_date = BTreeMap::<NaiveDate,Option<&DayView>>::new();
+    for row in days {
+        if let Ok(date) = NaiveDate::parse_from_str(&row.date,"%Y-%m-%d") {
+            by_date.entry(date).and_modify(|known|*known=None).or_insert(Some(row));
+        }
+    }
+    let Some((&last,_))=by_date.last_key_value() else { return Vec::new(); };
+    let count=count.min(365);
+    (0..count).rev().filter_map(|offset| {
+        let date=last.checked_sub_days(chrono::Days::new(offset as u64))?;
+        let row=by_date.get(&date).copied().flatten();
+        Some(DashboardTrendBucket {
+            label:date.format("%Y-%m-%d").to_string(),
+            token:row.and_then(|r|r.prompt_tokens.checked_add(r.completion_tokens)
+                .map(|_|(r.prompt_tokens,r.completion_tokens))),
+            requests:row.map(|r|r.requests),
+            errors:row.map(|r|r.errors),
+        })
+    }).collect()
+}
+
+fn trend_hour_buckets(hours: &[HourView]) -> Vec<DashboardTrendBucket> {
+    // Preserve the existing DST guard, including counts because the API can
+    // return duplicate labels for the repeated local hour.
+    let tokens=hour_token_buckets(hours);
+    let first=hours.len().saturating_sub(24);
+    hours[first..].iter().zip(&tokens[first..]).map(|(row,bucket)| {
+        let ambiguous=*bucket==HourTokenBucket::AmbiguousLocalHour;
+        DashboardTrendBucket {
+            label: row.hour.clone(),
+            token:match *bucket {
+                HourTokenBucket::Known {input,output,..}=>Some((input,output)),
+                _=>None,
+            },
+            requests:(!ambiguous).then_some(row.requests),
+            errors:(!ambiguous).then_some(row.errors),
+        }
+    }).collect()
+}
+
+fn trend_scope(history:&crate::gateway::UsageHistory, range:DashboardRange)
+    -> (Vec<DashboardTrendBucket>,Option<std::time::Instant>,bool,bool) {
+    if range==DashboardRange::Day {
+        let src=&history.hours;
+        (trend_hour_buckets(src.value.as_deref().unwrap_or(&[])),src.loaded_at,src.loading,src.err.is_some())
+    }else{
+        let src=&history.year;
+        (trend_day_buckets(src.value.as_deref().unwrap_or(&[]),range.days() as usize),
+            src.loaded_at,src.loading,src.err.is_some())
+    }
+}
+
+fn dashboard_trends(ui:&mut Ui,range:DashboardRange,history:&crate::gateway::UsageHistory) {
+    let (buckets,loaded,loading,failed)=trend_scope(history,range);
+    let short=short_surface(ui);
+    // The painter contains its own one-line legend/freshness. No wrapped
+    // paragraphs and no hidden second scroll area.
+    Frame::new()
+        .fill(if graphite(ui){g::CARD}else{CARD})
+        .stroke(Stroke::new(1.0,ink(ui,BORDER)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10,5))
+        .show(ui,|ui| {
+            let width=ui.available_width();
+            let height=if short {42.0}else{58.0};
+            let (rect,response)=ui.allocate_exact_size(Vec2::new(width,height),Sense::hover());
+            let painter=ui.painter_at(rect);
+            let fg=ink(ui,TEXT);
+            let sub=ink(ui,TEXT_MUTED);
+            let font=egui::FontId::proportional(11.0);
+            let scope=if range==DashboardRange::Day {
+                hourly_tr("近24h（独立）","Last 24h (independent)").to_owned()
+            }else{
+                format!("{} · {}",range.label(),hourly_tr("日桶","day bins"))
+            };
+            let state=if failed {hourly_tr("读取失败","Read failed").to_owned()}
+                else if loading {hourly_tr("加载中","Loading").to_owned()}
+                else if let Some(t)=loaded{format!("{}s",t.elapsed().as_secs())}
+                else{hourly_tr("未读取","Not loaded").to_owned()};
+            let title=format!("{} · {} · {}",hourly_tr("趋势","Trend"),scope,state);
+            painter.text(rect.left_top(),egui::Align2::LEFT_TOP,title.clone(),font.clone(),fg);
+            let hint=hourly_tr("独立历史快照，非同一统计请求。输入/输出含估算，未拆分；实线请求、点划错误，各自峰值；顶边灰点为未知、基线刻度为零。",
+                "Independent history receipt, not the summary request. Input/output include estimates without a source split; requests solid, errors dotted, separately scaled. Grey top dot = unknown; baseline tick = recorded zero.");
+            response.on_hover_text(hint);
+            if buckets.is_empty() {
+                painter.text(rect.left_bottom(),egui::Align2::LEFT_BOTTOM,
+                    hourly_tr("暂无趋势记录","No trend records"),font,sub);
+                return;
+            }
+            let area=Rect::from_min_max(rect.left_top()+Vec2::new(0.0,15.0),rect.right_bottom()-Vec2::new(0.0,0.0));
+            if area.width()<80.0 {return;}
+            // Separate axes prevent tiny errors from becoming an invisible
+            // requests-relative trace; both maxima are exposed on hover.
+            let token_width=area.width()*0.54-4.0;
+            let token_area=Rect::from_min_size(area.left_top(),Vec2::new(token_width,area.height()));
+            let req_area=Rect::from_min_max(Pos2::new(token_area.right()+8.0,area.top()),area.right_bottom());
+            let token_peak=buckets.iter().filter_map(|b|b.token.map(|(a,z)|a+z)).max().unwrap_or(0).max(1);
+            let req_peak=buckets.iter().filter_map(|b|b.requests).max();
+            let err_peak=buckets.iter().filter_map(|b|b.errors).max();
+            for part in [token_area,req_area] {
+                painter.hline(part.left()..=part.right(),part.bottom()-1.0,Stroke::new(1.0,ink(ui,BORDER)));
+            }
+            let legend=hourly_tr("蓝/绿 输入/输出 · 实线请求/点状错误（各轴）",
+                                "Blue/green input/output · solid requests/dotted errors (own axes)");
+            let legend_width=painter.layout_no_wrap(legend.to_owned(),font.clone(),sub).size().x;
+            let title_width=painter.layout_no_wrap(title,font.clone(),fg).size().x;
+            if legend_width+title_width+10.0<width {
+                painter.text(rect.right_top(),egui::Align2::RIGHT_TOP,legend,font.clone(),sub);
+            }
+            let unit=token_area.width()/buckets.len() as f32;
+            let unit_r=req_area.width()/buckets.len() as f32;
+            let y_bottom=area.bottom()-1.0;
+            let plot_h=(area.height()-4.0).max(1.0);
+            let y=|v:u64,peak:u64|y_bottom-(v as f64/peak as f64*plot_h as f64) as f32;
+            let mut prev_req: Option<Pos2>=None;
+            let mut prev_err: Option<Pos2>=None;
+            let count=|v:Option<u64>|v.map(fmt_num).unwrap_or_else(||"—".to_owned());
+            for (i,b) in buckets.iter().enumerate() {
+                let x=token_area.left()+unit*(i as f32+0.5);
+                let xr=req_area.left()+unit_r*(i as f32+0.5);
+                let w=(unit*0.72).max(0.35).min(unit);
+                match b.token {
+                    Some((input,output))=>{
+                        let mid=y(input,token_peak);
+                        let top=y(input+output,token_peak);
+                        if input>0 {painter.rect_filled(Rect::from_min_max(Pos2::new(x-w*0.5,mid),Pos2::new(x+w*0.5,y_bottom)),0.0,ink(ui,BLUE));}
+                        if output>0 {painter.rect_filled(Rect::from_min_max(Pos2::new(x-w*0.5,top),Pos2::new(x+w*0.5,mid)),0.0,ink(ui,GREEN));}
+                        if input==0&&output==0 {painter.vline(x,y_bottom-2.0..=y_bottom,Stroke::new(1.0,sub));}
+                    }
+                    None=>{
+                        // A gap rather than an artificial zero. Dotted
+                        // markers are small even for 365 daily bins.
+                        painter.circle_filled(Pos2::new(x,area.top()+2.0),0.8,sub);
+                    }
+                }
+                let req=b.requests.map(|v|Pos2::new(xr,y(v,req_peak.unwrap_or(0).max(1))));
+                let err=b.errors.map(|v|Pos2::new(xr,y(v,err_peak.unwrap_or(0).max(1))));
+                if let Some(at)=req {
+                    if let Some(before)=prev_req {painter.line_segment([before,at],Stroke::new(1.25,ink(ui,BLUE)));}
+                    else{painter.circle_filled(at,1.2,ink(ui,BLUE));}
+                }
+                if let Some(at)=err {
+                    painter.circle_filled(at,1.2,ink(ui,RED));
+                }
+                prev_req=req;
+                // Errors are plotted as points rather than connected through
+                // absent observations. Preserve unknown discontinuities.
+                if let (Some(before),Some(at))=(prev_err,err) {
+                    if unit_r>=5.0 {
+                        let delta=at-before;
+                        let n=(delta.length()/4.0).ceil().max(1.0) as usize;
+                        for j in 0..n {
+                            let f=j as f32/n as f32;
+                            painter.circle_filled(before+delta*f,0.7,ink(ui,RED));
+                        }
+                    }
+                }
+                prev_err=err;
+                let tip=format!("{} · {} {} · {} {} · {} {} · {} {}\n{} {} / {} {}\n{}",
+                    b.label,hourly_tr("输入","Input"),count(b.token.map(|t|t.0)),hourly_tr("输出","Output"),count(b.token.map(|t|t.1)),
+                    hourly_tr("请求","Requests"),count(b.requests),hourly_tr("错误","Errors"),count(b.errors),
+                    hourly_tr("请求峰值","Request peak"),count(req_peak),hourly_tr("错误峰值","Error peak"),count(err_peak),hint);
+                for (slot,part,center,step) in [(0,token_area,x,unit),(1,req_area,xr,unit_r)] {
+                    let hit=Rect::from_center_size(Pos2::new(center,part.center().y),Vec2::new(step,part.height()));
+                    ui.interact(hit,ui.id().with(("dashboard_trend",slot,i)),Sense::hover()).on_hover_text(tip.clone());
+                }
+            }
+        });
+}
+
+#[cfg(test)]
+mod dashboard_trend_tests {
+    use super::*;
+    #[test]
+    fn trend_daily_preserves_window_gap_duplicate_zero_overflow() {
+        let mk=|date:&str,p:u64,c:u64|DayView{date:date.into(),prompt_tokens:p,completion_tokens:c,requests:7,errors:3,..Default::default()};
+        let rows=vec![mk("2026-12-18",1,2),mk("2026-12-20",0,0),mk("2026-12-22",1,2),
+            mk("2026-12-22",3,4),mk("2026-12-24",u64::MAX,1)];
+        let b=trend_day_buckets(&rows,7);
+        assert_eq!(b.len(),7);
+        assert_eq!(b[0].label,"2026-12-18");
+        assert_eq!(b[0].token,Some((1,2)));
+        assert_eq!(b[1].requests,None);
+        assert_eq!(b[2].token,Some((0,0)));
+        assert_eq!(b[4].requests,None);
+        assert_eq!(b[6].token,None);
+        assert_eq!(b[6].errors,Some(3));
+    }
+    #[test]
+    fn trend_hour_preserves_optional_token_and_repeated_hour() {
+        let mk=|label:&str,p:Option<u64>|HourView{hour:label.into(),prompt_tokens:p,completion_tokens:Some(0),requests:7,errors:2};
+        let b=trend_hour_buckets(&[mk("2026-12-24 01:00:00",None),mk("2026-12-24 02:00:00",Some(0)),
+            mk("2026-12-24 03:00:00",Some(1)),mk("2026-12-24 03:00:00",Some(0))]);
+        assert_eq!(b[0].token,None);
+        assert_eq!(b[0].requests,Some(7));
+        assert_eq!(b[1].token,Some((0,0)));
+        assert_eq!((b[2].token,b[2].errors,b[3].requests),(None,None,None));
+    }
+    #[test]
+    fn trend_native_legend_scope_and_compact_height() {
+        for dark in [false,true] {
+            for (w,h,max_height) in [(900.0,560.0,56.0),(1600.0,1000.0,72.0)] {
+                let ctx=egui::Context::default();
+                theme::apply_light(&ctx);
+                theme::set_graphite(&ctx,dark);
+                let mut history=crate::gateway::UsageHistory::new(crate::kernel::repaint::repaint_fn(||{}));
+                history.year.value=Some(vec![DayView{date:"2026-12-24".into(),requests:42,errors:2,prompt_tokens:500,completion_tokens:90,..Default::default()}]);
+                let frame=ctx.run_ui(egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(w,h))),..Default::default()},|ui|{
+                    g::scope(ui,|ui|{
+                        let before=ui.next_widget_position().y;
+                        dashboard_trends(ui,DashboardRange::Week,&history);
+                        assert!(ui.next_widget_position().y-before<=max_height+ui.spacing().item_spacing.y+2.0);
+                    });
+                });
+                let title=format!("{} · {} · {} · {}",hourly_tr("趋势","Trend"),DashboardRange::Week.label(),hourly_tr("日桶","day bins"),hourly_tr("未读取","Not loaded"));
+                compact_layout_test_support::text(&frame.shapes,&title);
+            }
+        }
+    }
+}
+
+
 fn channel_overview(ui: &mut Ui, snap: &Snapshot) {
     channel_monitor(ui,snap,None,false);
 }
 
 fn channel_monitor(ui:&mut Ui,snap:&Snapshot,alert:Option<&BreakerAlert>,include_snapshot:bool) {
+    channel_monitor_with_usage(ui,snap,alert,include_snapshot,None);
+}
+
+fn channel_monitor_with_usage(ui:&mut Ui,snap:&Snapshot,alert:Option<&BreakerAlert>,include_snapshot:bool,usage:Option<&UsageView>) {
     section_card(ui,|ui| {
         section_title(ui,i18n::t("渠道健康"),"");
         if let Some(alert)=alert {
@@ -797,6 +1130,36 @@ fn channel_monitor(ui:&mut Ui,snap:&Snapshot,alert:Option<&BreakerAlert>,include
         providers.sort_by(|a, b| rank(&a.computed_status).cmp(&rank(&b.computed_status))
             .then_with(|| a.name.cmp(&b.name)));
         let visible_rows=if short_surface(ui) {4} else if ui.available_width()>=590.0 {12}else{5};
+        // Model-row attribution is a partial subtotal, never a provider total.
+        // A missing provider row is unknown, not a measured zero.
+        let mut attributed=std::collections::BTreeMap::<&str,Option<u64>>::new();
+        if let Some(view)=usage {
+            for row in &view.models {
+                if row.provider.is_empty(){continue;}
+                let value=attributed.entry(row.provider.as_str()).or_insert(Some(0));
+                *value=value.and_then(|n|n.checked_add(row.requests));
+            }
+        }
+        let rich=usage.is_some()&&ui.available_width()>=375.0;
+        let extended=rich&&ui.available_width()>=590.0;
+        if rich && !short_surface(ui) {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(hourly_tr("渠道 / 状态","Channel / status")).small().color(ink(ui,TEXT_MUTED)));
+                ui.with_layout(Layout::right_to_left(Align::Center),|ui| {
+                    if extended {
+                        ui.label(RichText::new(hourly_tr("冷却余时","Cooldown")).small().color(ink(ui,TEXT_MUTED)));
+                        ui.label(RichText::new(hourly_tr("在途租约","Leases")).small().color(ink(ui,TEXT_MUTED)));
+                    }
+                    ui.label(RichText::new(hourly_tr("归属请求","Attributed req")).small().color(ink(ui,TEXT_MUTED)))
+                        .on_hover_text(hourly_tr("仅所选范围返回的模型记录，不含未归属请求。","Selected range, returned model records only; unattributed requests excluded."));
+                });
+            });
+        }
+        let show_row=|ui:&mut Ui,p:&crate::gateway::ProviderView,stacked:bool,row_h:f32| {
+            if rich && !stacked {
+                dense_channel_row_stats(ui,p,row_h,attributed.get(p.name.as_str()).copied().flatten(),extended);
+            } else { dense_channel_row(ui,p,stacked,row_h); }
+        };
         // The wide integrated health card owns twelve compact rows. Keep
         // standalone/narrow density unchanged, but do not let the default
         // interaction height consume the lower ranking row.
@@ -836,7 +1199,7 @@ fn channel_monitor(ui:&mut Ui,snap:&Snapshot,alert:Option<&BreakerAlert>,include
                     }
                 }
                 let rendered=scroll.show_rows(ui,row_height,providers.len(),|ui,rows| {
-                    for provider in &providers[rows] {dense_channel_row(ui,provider,stacked,row_height);}
+                    for provider in &providers[rows] {show_row(ui,provider,stacked,row_height);}
                 });
                 let offset=rendered.state.offset.y;
                 let end=(rendered.content_size.y-rendered.inner_rect.height()).max(0.0);
@@ -847,7 +1210,7 @@ fn channel_monitor(ui:&mut Ui,snap:&Snapshot,alert:Option<&BreakerAlert>,include
             let line_height=ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Body));
             let stacked=ui.available_width()<190.0;
             let row_height=if stacked {line_height*2.0+ui.spacing().item_spacing.y}else{line_height};
-            for provider in providers { dense_channel_row(ui,provider,stacked,row_height); }
+            for provider in providers { show_row(ui,provider,stacked,row_height); }
         }
         // Count is useful even when a wide viewport shows all seven to
         // twelve channels and therefore needs no scroll area.
@@ -858,6 +1221,37 @@ fn channel_monitor(ui:&mut Ui,snap:&Snapshot,alert:Option<&BreakerAlert>,include
             ui.separator();
             health_snapshot_body(ui,snap);
         }
+    });
+}
+
+fn dense_channel_row_stats(ui:&mut Ui,p:&crate::gateway::ProviderView,row_height:f32,requests:Option<u64>,extended:bool) {
+    let (status,color)=provider_status_meta(&p.computed_status);
+    let color=ink(ui,color);
+    let active=if p.keys.is_empty(){None}else{p.keys.iter().try_fold(0_u64,|a,k|a.checked_add(k.in_flight?))};
+    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d|d.as_secs());
+    let cooldown=now.and_then(|now|p.keys.iter().filter_map(|k|k.cooldown_until)
+        .filter(|until|*until>now).min().map(|until|until-now));
+    let number=|n:Option<u64>|n.map(fmt_num).unwrap_or_else(||"—".into());
+    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(),row_height),Layout::top_down(Align::Min),|ui| {
+        ui.set_min_height(row_height);
+        ui.horizontal(|ui| {
+            let gap=ui.spacing().item_spacing.x;
+            let req_w=92.0;
+            let extra=if extended {62.0+72.0+gap*2.0}else{0.0};
+            let status_w=ui.painter().layout_no_wrap(status.to_owned(),egui::TextStyle::Body.resolve(ui.style()),color).size().x+16.0;
+            let name_w=(ui.available_width()-req_w-extra-status_w-gap*2.0).max(36.0);
+            dashboard_aligned_cell(ui,name_w,row_height,false,Label::new(RichText::new(&p.name).strong()).truncate()).on_hover_text(&p.name);
+            dashboard_aligned_cell(ui,status_w,row_height,false,Label::new(RichText::new(status).color(color)).truncate());
+            dashboard_aligned_cell(ui,req_w,row_height,true,Label::new(RichText::new(number(requests)).monospace().size(11.0)))
+                .on_hover_text(hourly_tr("渠道归属请求：返回模型记录的部分合计","Attributed requests: partial total of returned model rows"));
+            if extended {
+                dashboard_aligned_cell(ui,62.0,row_height,true,Label::new(RichText::new(number(active)).monospace().size(11.0)))
+                    .on_hover_text(hourly_tr("当前运行态 Key 租约；缺字段不合计","Current runtime Key leases; unknown if any key is missing"));
+                let display=cooldown.map(|s|format!("{}:{:02}",s/60,s%60)).unwrap_or_else(||"—".into());
+                dashboard_aligned_cell(ui,72.0,row_height,true,Label::new(RichText::new(display).monospace().size(11.0)))
+                    .on_hover_text(hourly_tr("已知 Key 中最早剩余冷却；— 无已知未来截止时间","Earliest known remaining key cooldown; — no known future deadline"));
+            }
+        });
     });
 }
 
@@ -1049,7 +1443,7 @@ fn health_snapshot_body(ui:&mut Ui,snap:&Snapshot) {
                     &i18n::tf("v{} · 运行 {} · 本次运行 {} 次请求", &[&snap.version, &fmt_uptime(snap.uptime_seconds), &fmt_num(snap.total_requests)]),
                 );
         });
-        ui.add_space(8.0);
+        ui.add_space(4.0);
 
         // 状态条：按供应商数比例分配
         let height = if graphite(ui) { 4.0 } else { 8.0 };
@@ -1073,9 +1467,9 @@ fn health_snapshot_body(ui:&mut Ui,snap:&Snapshot) {
             ui.painter().rect_filled(rect, 0.0, ink(ui, BORDER));
         }
 
-        ui.add_space(9.0);
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 18.0;
+            ui.spacing_mut().item_spacing.x = 12.0;
             for (label, c, color) in items {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
@@ -1343,7 +1737,7 @@ fn activity_card(ui: &mut Ui, history: &crate::gateway::UsageHistory, heat: &mut
             }
             return;
         }
-        ui.add_space(8.0);
+        ui.add_space(3.0);
         let annual = *heat == HeatRange::Year;
         if annual && cells.len() < 365 {
             muted(ui, &format!("{} {} {}", hourly_tr("已返回", "Returned"), cells.len(),
@@ -1543,6 +1937,7 @@ fn heatmap(ui: &mut Ui, cells: &[(String, u64)], annual: bool, zoom:f32) {
     let fit = (ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32;
     // Year cells remain square and small enough to fit one desktop column.
     // At extremely narrow widths keep a usable cell and a horizontal scroll.
+    let fit=if annual && ui.available_width()>=900.0 {fit.min(9.0)}else{fit};
     let cell=heat_cell_size(fit,rows==7,if annual {zoom}else{1.0});
     let w = cell.x * cols as f32 + gap * (cols as f32 - 1.0);
     let h = cell.y * rows as f32 + gap * (rows as f32 - 1.0);
@@ -2233,7 +2628,7 @@ mod hourly_token_tests {
                         },|ui| {
                             let _=show_with_live(ui,&snap,Some(&usage),&history,false,None,None,None,None,
                                 &mut range,&mut heat,None,Some(crate::ui::live_flow_page::LivePreview {
-                                    active_attempts:3,upstream_recent:2,downstream_recent:1,age_ms:700
+                                    active_attempts:3,upstream_recent:2,downstream_recent:1,age_ms:700,..Default::default()
                                 }));
                         });
                         let live=layout::card(&short.shapes,hourly_tr("实时流摘要", "Live flow"),dark);
@@ -2469,7 +2864,7 @@ mod hourly_token_tests {
             prompt_tokens:100,completion_tokens:10,
         }).collect());
         let live=crate::ui::live_flow_page::LivePreview {active_attempts:3,upstream_recent:2,
-            downstream_recent:1,age_ms:700};
+            downstream_recent:1,age_ms:700,..Default::default()};
         for dark in [false,true] {
             let ctx=egui::Context::default();
             theme::apply_light(&ctx);

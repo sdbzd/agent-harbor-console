@@ -279,13 +279,64 @@ impl SnapshotReceipt {
     }
 }
 
-/// Counts from the fresh sampled request list, not throughput or delivery receipts.
+/// Bounded, display-only provider summary from actual dispatched attempts.
+/// Names are UTF-8 safe but potentially shortened; do not use them as route keys.
 #[derive(Clone, Copy)]
+pub(crate) struct PreviewGroup {
+    name: [u8; 96],
+    name_len: u8,
+    pub active: usize,
+    pub returning: usize,
+    pub failures: usize,
+    pub rate: Option<f64>,
+}
+
+impl PreviewGroup {
+    pub(crate) fn from_sample(name: &str, active: usize, returning: usize,
+        failures: usize, rate: Option<f64>) -> Self {
+        let mut bytes = [0; 96];
+        let len = if name.len() <= bytes.len() {
+            bytes[..name.len()].copy_from_slice(name.as_bytes());
+            name.len()
+        } else {
+            let mut end = bytes.len() - "…".len();
+            while !name.is_char_boundary(end) { end -= 1; }
+            bytes[..end].copy_from_slice(&name.as_bytes()[..end]);
+            bytes[end..end + "…".len()].copy_from_slice("…".as_bytes());
+            end + "…".len()
+        };
+        Self { name: bytes, name_len: len as u8, active, returning, failures, rate }
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        std::str::from_utf8(&self.name[..usize::from(self.name_len)]).unwrap_or("—")
+    }
+}
+
+/// All request counts describe one retained fresh sample, not throughput,
+/// complete history, unique dispatch totals, or client delivery receipts.
+/// Optional global rates are real measured deltas over a compatible interval.
+#[derive(Clone, Copy, Default)]
 pub(crate) struct LivePreview {
     pub active_attempts: usize,
     pub upstream_recent: usize,
     pub downstream_recent: usize,
     pub age_ms: u64,
+    pub active_requests: usize,
+    pub waiting_requests: usize,
+    pub active_first_data_observed: usize,
+    pub active_useful_output_observed: usize,
+    pub failed_requests_retained: usize,
+    pub dropped: u64,
+    pub groups: [Option<PreviewGroup>; 3],
+    pub remaining_groups: usize,
+    pub remaining_group_active: usize,
+    pub unassigned_active_requests: usize,
+    pub sample_started_per_second: Option<f64>,
+    pub sample_upstream_bps: Option<f64>,
+    pub sample_downstream_bps: Option<f64>,
+    pub sample_first_data_p95_ms: Option<u64>,
+    pub sample_useful_first_p95_ms: Option<u64>,
 }
 
 #[derive(Default)]
@@ -390,12 +441,45 @@ impl LiveUi {
         }
         let s = self.snapshot.as_ref()?;
         if !s.available { return None; }
-        Some(LivePreview {
+        let mut preview = LivePreview {
             active_attempts: s.requests.iter().filter(|r| r.active_attempt().is_some()).count(),
             upstream_recent: s.requests.iter().filter(|r| r.upstream_returning(age_ms)).count(),
             downstream_recent: s.requests.iter().filter(|r| r.returning(age_ms)).count(),
             age_ms,
-        })
+            active_requests: s.requests.iter().filter(|r| r.active()).count(),
+            // "waiting" is Core's published request state, not proof that no
+            // first byte was ever received on a previous attempt.
+            waiting_requests: s.requests.iter().filter(|r| r.status == "waiting").count(),
+            active_first_data_observed: s.requests.iter()
+                .filter(|r| r.active() && r.first_data_ms.is_some()).count(),
+            active_useful_output_observed: s.requests.iter()
+                .filter(|r| r.active() && r.useful_output_events.is_some_and(|events| events > 0)).count(),
+            failed_requests_retained: s.requests.iter().filter(|r| r.status == "failed").count(),
+            dropped: s.dropped,
+            sample_started_per_second: self.interval.as_ref().map(|v| v.started as f64 / v.seconds),
+            sample_upstream_bps: self.interval.as_ref().map(|v| v.upstream_bps),
+            sample_downstream_bps: self.interval.as_ref().map(|v| v.downstream_bps),
+            sample_first_data_p95_ms: p95_ms(s.requests.iter().filter_map(|r| r.first_data_ms).collect()),
+            sample_useful_first_p95_ms: p95_ms(s.requests.iter().filter_map(Request::useful_first_ms).collect()),
+            ..Default::default()
+        };
+        preview.unassigned_active_requests = preview.active_requests.saturating_sub(preview.active_attempts);
+        // Share LiveFlow's actual attribution rules (positive dispatch IDs,
+        // no upstream return attribution across attempts without byte delta).
+        let rows = channel_rows(&s.requests, &self.rates, age_ms, true);
+        let mut ordered: Vec<_> = rows.iter().collect();
+        ordered.sort_by(|(a_name, a), (b_name, b)|
+            b.failures.cmp(&a.failures).then_with(|| b.active.cmp(&a.active))
+                .then_with(|| a_name.cmp(b_name)));
+        for (index, (name, row)) in ordered.into_iter().enumerate() {
+            if let Some(slot) = preview.groups.get_mut(index) {
+                *slot = Some(PreviewGroup::from_sample(name, row.active, row.returning, row.failures, row.rate));
+            } else {
+                preview.remaining_groups += 1;
+                preview.remaining_group_active += row.active;
+            }
+        }
+        Some(preview)
     }
 
     pub fn show(&mut self, ui: &mut Ui, base: &str) {
@@ -990,6 +1074,52 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_preview_retained_evidence_bounds_group_attribution() {
+        let row = |id: &str, provider: &str| request_with(serde_json::json!({
+            "id":id, "status":"waiting", "last_response_ms":null, "last_upstream_ms":null,
+            "first_data_ms":null, "useful_output_events":null, "first_useful_output_ms":null,
+            "attempts":[{"provider":provider,"model":"m","status":"waiting","index":1}]
+        }));
+        let long = "渠".repeat(60);
+        let mut requests: Vec<_> = [("a","alpha"), ("b","beta"), ("c","gamma"), ("d","delta")]
+            .into_iter().map(|(id,p)| row(id,p)).collect();
+        requests.push(request_with(serde_json::json!({
+            "id":"active-with-evidence", "status":"responding", "first_data_ms":7,
+            "first_useful_output_ms":11, "useful_output_events":2,
+            "last_response_ms":0, "last_upstream_ms":0,
+            "attempts":[{"provider":long,"model":"m","status":"upstream_ready","index":1}]
+        })));
+        requests.push(request_with(serde_json::json!({
+            "id":"not-dispatched", "status":"waiting", "first_data_ms":null,
+            "last_response_ms":null, "last_upstream_ms":null,
+            "attempts":[{"provider":"skipped","model":"m","status":"waiting","index":0}]
+        })));
+        requests.push(request_with(serde_json::json!({
+            "id":"failed", "status":"failed", "first_data_ms":null,
+            "attempts":[{"provider":long,"model":"m","status":"rate_limited","index":1}]
+        })));
+        let ui = LiveUi {
+            snapshot: Some(Snapshot { available:true, counters:None, dropped:3, requests }),
+            received:Some(Instant::now()), ..Default::default()
+        };
+        let got=ui.fresh_dashboard_preview().unwrap();
+        assert_eq!((got.active_requests,got.active_attempts,got.waiting_requests),(6,5,5));
+        assert_eq!((got.active_first_data_observed,got.active_useful_output_observed),(1,1));
+        assert_eq!((got.upstream_recent,got.downstream_recent,got.failed_requests_retained),(1,1,1));
+        assert_eq!((got.dropped,got.unassigned_active_requests),(3,1));
+        let group=got.groups[0].unwrap();
+        assert!(group.name().ends_with('…'));
+        assert_eq!((group.active,group.returning,group.failures),(1,1,1));
+        assert!(group.rate.is_none());
+        assert_eq!(got.groups[1].unwrap().name(),"alpha");
+        assert_eq!(got.groups[2].unwrap().name(),"beta");
+        assert_eq!((got.remaining_groups,got.remaining_group_active),(2,2));
+        assert_eq!(got.sample_first_data_p95_ms,Some(7));
+        assert_eq!(got.sample_useful_first_p95_ms,Some(11));
+        assert_eq!((got.sample_started_per_second,got.sample_upstream_bps,got.sample_downstream_bps),(None,None,None));
+    }
+
+    #[test]
     fn sse_provider_rate_distinguishes_unobserved_and_measured_zero() {
         let waiting = request_with(serde_json::json!({
             "status": "waiting", "upstream_bytes": 0, "last_upstream_ms": null,
@@ -1559,34 +1689,4 @@ mod tests {
             assert!(!row.upstream_returning(0));
         }
     }
-}
-
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-pub(crate) fn fixture_live_frozen(ui: &mut Ui) {
-    // Paused and isolated: no polling, exact-trace fetch or live freshness claim.
-    // The fixture's raw-input guard prevents the pause control being toggled.
-    let snapshot: Snapshot=serde_json::from_value(serde_json::json!({
-        "available":true,"dropped":0,
-        "requests":[
-            {"id":"synthetic-flow-wait","elapsed_ms":880,"last_response_ms":null,
-             "chunks":0,"bytes":0,"status":"waiting","attempts":[
-                {"provider":"fixture-primary","model":"fixture/text-model","status":"waiting","index":1}]},
-            {"id":"synthetic-flow-return","elapsed_ms":1800,"first_data_ms":400,
-             "first_useful_output_ms":410,"max_useful_output_gap_ms":200,"useful_output_events":4,
-             "last_response_ms":100,"last_upstream_ms":80,"upstream_bytes":18000,
-             "chunks":4,"bytes":12000,"status":"responding","attempts":[
-                {"provider":"fixture-backup","model":"fixture/reasoning-model","status":"upstream_ready","index":1}]},
-            {"id":"synthetic-flow-limited","elapsed_ms":520,"last_response_ms":null,
-             "chunks":0,"bytes":0,"status":"failed","attempts":[
-                {"provider":"fixture-limited","model":"fixture/text-model","status":"failed","index":1,
-                 "upstream_response_status":429}]},
-            {"id":"synthetic-flow-dispatch","elapsed_ms":900,"last_response_ms":null,
-             "chunks":0,"bytes":0,"status":"failed","attempts":[
-                {"provider":"fixture-offline","model":"fixture/text-model","status":"failed","index":1}]}
-        ]
-    })).expect("fixed synthetic LiveFlow DTO");
-    let mut state=LiveUi {snapshot:Some(snapshot),paused:true,
-        base:"fixture-only".into(),motion:false,selected:Some("synthetic-flow-limited".into()),
-        ..Default::default()};
-    state.show(ui,"fixture-only");
 }

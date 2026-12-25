@@ -8,10 +8,6 @@ mod ready_marker;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod update_paint;
-#[cfg(all(not(windows), feature = "fixture-frame-export"))]
-compile_error!("fixture-frame-export is a Windows-only synthetic diagnostic");
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-mod fixture_capture;
 
 // 内核层（纯逻辑，零 egui）。用 `pub use` 把旧路径原样保留，
 // 让 UI 文件在 Phase 1 一行都不用改：
@@ -1719,6 +1715,9 @@ impl eframe::App for App {
                     self.circ.ensure(&self.base_url, gateway::fetch_circuits);
                     if !self.usage_loading && self.fetch_due("usage", 30) { self.spawn_usage(); }
                     self.usage_history.ensure_dashboard(&self.base_url, self.heat_range);
+                    if self.dash_range == gateway::DashboardRange::Day && self.heat_range != gateway::HeatRange::Day {
+                        self.usage_history.hours.ensure(&self.base_url,gateway::fetch_usage_hours);
+                    }
                 }
                 Page::Reliability => {
                     let base = self.base_url.clone();
@@ -1806,6 +1805,9 @@ impl eframe::App for App {
                 Page::Dashboard => {
                     self.spawn_usage();
                     self.usage_history.force_dashboard(&self.base_url, self.heat_range);
+                    if self.dash_range == gateway::DashboardRange::Day && self.heat_range != gateway::HeatRange::Day {
+                        self.usage_history.hours.force(&self.base_url,gateway::fetch_usage_hours);
+                    }
                     self.spawn_rtk();
                     self.circ.force(&self.base_url, gateway::fetch_circuits);
                 }
@@ -1941,10 +1943,16 @@ impl eframe::App for App {
                 if refresh {
                     let _ = self.cmd_tx.send(Cmd::Refresh);
                     self.usage_history.force_dashboard(&self.base_url, self.heat_range);
+                    if self.dash_range == gateway::DashboardRange::Day && self.heat_range != gateway::HeatRange::Day {
+                        self.usage_history.hours.force(&self.base_url,gateway::fetch_usage_hours);
+                    }
                     self.spawn_rtk();
                     self.circ.force(&self.base_url, gateway::fetch_circuits);
-                } else if heat_changed && self.conn_ok {
+                } else if (heat_changed || range_changed) && self.conn_ok {
                     self.usage_history.ensure_dashboard(&self.base_url, self.heat_range);
+                    if self.dash_range == gateway::DashboardRange::Day && self.heat_range != gateway::HeatRange::Day {
+                        self.usage_history.hours.ensure(&self.base_url,gateway::fetch_usage_hours);
+                    }
                 }
             }
             Page::Keys => {
@@ -3052,10 +3060,6 @@ mod connection_notice_tests {
     }
 }
 
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-fn main() -> Result<(), eframe::Error> { fixture_capture::run() }
-
-#[cfg(not(all(windows, feature = "fixture-frame-export")))]
 fn main() -> Result<(), eframe::Error> {
     // 诊断开关：打印控制台实际会读写的那份配置目录，然后退出。
     // 用来核对「写的是哪份 config.yaml」—— 部署目录和仓库目录不是一回事，

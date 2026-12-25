@@ -247,6 +247,14 @@ pub(crate) fn show_with_live(
                 ui.label(RichText::new(i18n::t("仪表盘")).size(if short {17.0} else {20.0}).strong().color(ink(ui,TEXT)));
                 ui.add_space(4.0);
                 range_changed = range_bar(ui, range, true);
+                if !short {
+                    let state=if snap.ok {hourly_tr("网关在线","Gateway online")}else{hourly_tr("状态未确认","State unavailable")};
+                    ui.colored_label(ink(ui,if snap.ok{GREEN}else{TEXT_MUTED}),state);
+                    if snap.ok {
+                        let affected=snap.providers.iter().filter(|p|matches!(p.computed_status.as_str(),"unhealthy"|"exhausted"|"degraded")).count();
+                        muted(ui,&format!("{} {}",hourly_tr("待处理","Attention"),affected));
+                    }
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if refresh_button(ui, i18n::t("刷新")).clicked() { refresh = true; }
                     if short { dashboard_jump_menu(ui,usage.filter(|view|view.range==*range),has_resources,&mut jump); }
@@ -266,7 +274,7 @@ pub(crate) fn show_with_live(
         }
         let alert=breaker_alert(circuits);
         if !inline_period { range_changed = range_bar(ui, range, false); }
-        ui.add_space(if short {4.0} else {8.0});
+        ui.add_space(if short {2.0} else {8.0});
         let usage = usage.filter(|view| view.range == *range);
         if let Some(e) = usage_err {
             ui.colored_label(ink(ui, AMBER), i18n::t("读取失败")).on_hover_text(i18n::tf("用量读取失败：{}", &[&e]));
@@ -386,21 +394,21 @@ fn dashboard_blocks(
         if short {
             let total=width-gap*2.0;
             ui.horizontal_top(|ui| {
-                reference_lane(ui,total*(0.92/3.18),182.0,|ui| {
+                reference_lane(ui,total*(0.92/3.18),164.0,|ui| {
                     reference_trend_panel(ui,range,usage,history,usage_loaded_at);
                 });
-                reference_lane(ui,total*(0.98/3.18),182.0,|ui| {
+                reference_lane(ui,total*(0.98/3.18),164.0,|ui| {
                     reference_activity_summary(ui,history,None,None,true);
                 });
-                reference_lane(ui,total*(1.28/3.18),182.0,|ui| {
+                reference_lane(ui,total*(1.28/3.18),164.0,|ui| {
                     reference_anomaly_panel(ui,snap,alert,live,None);
                 });
             });
-            ui.add_space(5.0);
+            ui.add_space(3.0);
             ui.horizontal_top(|ui| {
-                reference_lane(ui,total/3.0,112.0,|ui| reference_model_summary(ui,usage));
-                reference_lane(ui,total/3.0,112.0,|ui| reference_health_summary(ui,snap));
-                reference_lane(ui,total/3.0,112.0,|ui| reference_key_summary(ui,snap));
+                reference_lane(ui,total/3.0,104.0,|ui| reference_model_summary(ui,usage));
+                reference_lane(ui,total/3.0,104.0,|ui| reference_health_summary(ui,snap));
+                reference_lane(ui,total/3.0,104.0,|ui| reference_key_summary(ui,snap));
             });
             ui.add_space(8.0);
             reference_short_live(ui,live);
@@ -487,10 +495,12 @@ fn reference_lane(ui:&mut Ui,width:f32,min_h:f32,render:impl FnOnce(&mut Ui)) {
     let (rect,_)=ui.allocate_exact_size(Vec2::new(width,min_h),Sense::hover());
     ui.painter().rect_filled(rect,8.0,if graphite(ui){g::CARD}else{CARD});
     ui.painter().rect_stroke(rect,8.0,Stroke::new(1.0,ink(ui,BORDER)),egui::StrokeKind::Inside);
-    let inner=rect.shrink(if short_surface(ui){7.0}else{12.0});
+    let short=short_surface(ui);
+    let inner=rect.shrink(if short{5.0}else{10.0});
     let mut child=ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
     child.set_clip_rect(child.clip_rect().intersect(inner));
-    child.spacing_mut().item_spacing.y=3.0;
+    child.spacing_mut().item_spacing.y=if short {1.0}else{2.0};
+    if short {child.spacing_mut().interact_size.y=17.0;}
     let id=egui::Id::new("dashboard_reference_panel_height");
     child.ctx().data_mut(|d|d.insert_temp(id,1.0_f32));
     render(&mut child);
@@ -509,7 +519,7 @@ fn reference_kpis(ui:&mut Ui,usage:Option<&UsageView>,snap:&Snapshot,
     let short=short_surface(ui);
     ui.horizontal_top(|ui| {
         for i in 0..4 {
-            let (r,_)=ui.allocate_exact_size(Vec2::new(w,if short {112.0}else{128.0}),Sense::hover());
+            let (r,_)=ui.allocate_exact_size(Vec2::new(w,if short {92.0}else{128.0}),Sense::hover());
             ui.painter().rect_filled(r,8.0,if graphite(ui){g::CARD}else{CARD});
             ui.painter().rect_stroke(r,8.0,Stroke::new(1.0,ink(ui,BORDER)),egui::StrokeKind::Inside);
             {
@@ -564,7 +574,7 @@ fn reference_kpis(ui:&mut Ui,usage:Option<&UsageView>,snap:&Snapshot,
             }
         }
     });
-    ui.add_space(7.0);
+    ui.add_space(if short {3.0}else{7.0});
 }
 
 fn reference_health_bar(ui:&mut Ui,snap:&Snapshot,height:f32) {
@@ -619,7 +629,7 @@ fn reference_sparkline(ui:&mut Ui,buckets:&[DashboardTrendBucket],errors:bool,wi
     let painter=ui.painter_at(r);
     let mut prev=None;
     let n=(buckets.len()-1).max(1) as f32;
-    let color=ink(ui,if errors{RED}else{BLUE});
+    let color=ink(ui,if errors{RED}else if graphite(ui){TEXT_MUTED}else{BLUE});
     for (i,b) in buckets.iter().enumerate() {
         let point=get(b).map(|v|Pos2::new(r.left()+r.width()*i as f32/n,r.bottom()-2.0-(r.height()-4.0)*v as f32/scale as f32));
         if let (Some(before),Some(after))=(prev,point){painter.line_segment([before,after],Stroke::new(1.4,color));}
@@ -644,7 +654,7 @@ fn reference_trend_panel(ui:&mut Ui,range:DashboardRange,_usage:Option<&UsageVie
             muted(ui,hourly_tr("暂无趋势记录","No trend records"));
         } else {
             let width=ui.available_width();
-            let (r,_)=ui.allocate_exact_size(Vec2::new(width,if short_surface(ui){92.0}else{220.0}),Sense::hover());
+            let (r,_)=ui.allocate_exact_size(Vec2::new(width,if short_surface(ui){75.0}else{220.0}),Sense::hover());
             let p=ui.painter_at(r);
             let font=egui::FontId::monospace(10.0);
             let plot=Rect::from_min_max(r.left_top()+Vec2::new(48.0,6.0),r.right_bottom()-Vec2::new(2.0,19.0));
@@ -663,8 +673,8 @@ fn reference_trend_panel(ui:&mut Ui,range:DashboardRange,_usage:Option<&UsageVie
                 let bar=(step*0.68).clamp(0.2,15.0);
                 let y=|v:u64|plot.bottom()-plot.height()*(v as f64/peak as f64) as f32;
                 if let Some((a,z))=b.token {
-                    if a>0 {p.rect_filled(Rect::from_min_max(Pos2::new(x-bar/2.0,y(a)),Pos2::new(x+bar/2.0,plot.bottom())),0.0,ink(ui,TEXT_MUTED));}
-                    if z>0 {p.rect_filled(Rect::from_min_max(Pos2::new(x-bar/2.0,y(a+z)),Pos2::new(x+bar/2.0,y(a))),0.0,ink(ui,TEXT));}
+                    if a>0 {p.rect_filled(Rect::from_min_max(Pos2::new(x-bar/2.0,y(a)),Pos2::new(x+bar/2.0,plot.bottom())),0.0,if graphite(ui){Color32::from_rgb(0x46,0x53,0x6b)}else{ink(ui,TEXT_MUTED)});}
+                    if z>0 {p.rect_filled(Rect::from_min_max(Pos2::new(x-bar/2.0,y(a+z)),Pos2::new(x+bar/2.0,y(a))),0.0,if graphite(ui){Color32::from_rgb(0xe6,0xeb,0xf2)}else{ink(ui,TEXT)});}
                     if a==0&&z==0 {p.vline(x,plot.bottom()-2.0..=plot.bottom(),Stroke::new(1.0,ink(ui,TEXT_MUTED)));}
                 }else {p.circle_filled(Pos2::new(x,plot.top()+2.0),1.1,ink(ui,TEXT_MUTED));}
                 let hit=Rect::from_center_size(Pos2::new(x,plot.center().y),Vec2::new(step,plot.height()));
@@ -713,14 +723,14 @@ fn reference_trend_panel(ui:&mut Ui,range:DashboardRange,_usage:Option<&UsageVie
 fn reference_activity_summary(ui:&mut Ui,history:&crate::gateway::UsageHistory,
     usage:Option<&UsageView>,rtk:Option<&RtkView>,compact:bool) {
     section_title(ui,hourly_tr("近30天活动","30-day activity"),"");
-    reference_month_activity(ui,history,if compact{86.0}else{132.0});
+    reference_month_activity(ui,history,if compact{69.0}else{108.0});
     if compact{return;}
             ui.separator();
             ui.label(RichText::new(i18n::t("今日 Token 构成")).size(12.0).strong());
             if let Some(u)=usage {
                 let sum=&u.summary;
                 let composition=token_composition(Some(sum.total_tokens),Some(sum.reported_tokens),Some(sum.estimated_tokens));
-                let mut parts=vec![(i18n::t("上游实报"),sum.reported_tokens,BLUE),(i18n::t("本地估算"),sum.estimated_tokens,GRAY)];
+                let mut parts=vec![(i18n::t("上游实报"),sum.reported_tokens,if graphite(ui){TEXT_MUTED}else{BLUE}),(i18n::t("本地估算"),sum.estimated_tokens,GRAY)];
                 if let TokenComposition::Valid{unclassified}=&composition {
                     if *unclassified>0 {parts.push((unclassified_source_label(i18n::is_zh()),*unclassified,AMBER));}
                 }
@@ -742,9 +752,8 @@ fn reference_activity_summary(ui:&mut Ui,history:&crate::gateway::UsageHistory,
     if let Some(r)=rtk {
         ui.separator();
         ui.horizontal_wrapped(|ui|{
-            muted(ui,"RTK");
             for (label,value) in [
-                (hourly_tr("尝试","Attempts"),fmt_num(r.attempted)),
+                (hourly_tr("RTK 压缩尝试","RTK compression attempts"),fmt_num(r.attempted)),
                 (hourly_tr("未变化/失败","Unchanged/failed"),fmt_num(r.unchanged_or_failed)),
                 (hourly_tr("节省字符","Saved chars"),fmt_num(r.saved_chars)),
                 (hourly_tr("耗时","Elapsed"),format!("{:.1}s",r.elapsed_ms as f64/1000.0))
@@ -769,7 +778,7 @@ fn reference_model_summary(ui:&mut Ui,usage:Option<&UsageView>) {
             let bar_w=(width*0.16).clamp(12.0,45.0);
             dashboard_aligned_cell(ui,(width-value_w-bar_w-gap*2.0).max(1.0),21.0,false,
                 Label::new(RichText::new(&m.model_id).small()).truncate()).on_hover_text(&m.model_id);
-            metric_strip(ui,bar_w,m.total_tokens as f32/peak as f32,BLUE);
+            metric_strip(ui,bar_w,m.total_tokens as f32/peak as f32,if graphite(ui){TEXT_MUTED}else{BLUE});
             dashboard_aligned_cell(ui,value_w,21.0,true,
                 Label::new(RichText::new(v).small().monospace())).on_hover_text(fmt_num(m.total_tokens));
         });
@@ -807,9 +816,9 @@ fn reference_anomaly_panel(ui:&mut Ui,snap:&Snapshot,alert:Option<&BreakerAlert>
             let mut rows:Vec<_>=snap.providers.iter().filter(|p|matches!(p.computed_status.as_str(),"unhealthy"|"exhausted"|"degraded")).collect();
             rows.sort_by_key(|p|match p.computed_status.as_str(){"unhealthy"=>0,"exhausted"=>1,_=>2});
             if rows.is_empty(){muted(ui,hourly_tr("无已确认异常渠道","No confirmed unhealthy channels"));}
-            let limit=if short_surface(ui){2}else{4};
+            let limit=if short_surface(ui){2}else{3};
             for p in rows.iter().take(limit) {
-                ui.separator();
+                if !short_surface(ui) {ui.separator();}
                 ui.horizontal(|ui| {
                     let (state,color)=provider_status_meta(&p.computed_status);
                     status_dot(ui,ink(ui,color));
@@ -825,7 +834,7 @@ fn reference_anomaly_panel(ui:&mut Ui,snap:&Snapshot,alert:Option<&BreakerAlert>
             let metrics=[
                 (hourly_tr("采样在途","Sample active"),fmt_num(l.active_requests as u64)),
                 (hourly_tr("等待态","Waiting"),fmt_num(l.waiting_requests as u64)),
-                (hourly_tr("观察有效输出","Useful output observed"),fmt_num(l.active_useful_output_observed as u64)),
+                (hourly_tr("有效输出","Useful output"),fmt_num(l.active_useful_output_observed as u64)),
                 (hourly_tr("下游入队","Enqueue"),fmt_num(l.downstream_recent as u64)),
                 (hourly_tr("采样首包P95","Sample first data P95"),l.sample_first_data_p95_ms.map(|ms|format!("{ms}ms")).unwrap_or_else(||"—".into())),
                 (hourly_tr("保留失败","Retained failures"),fmt_num(l.failed_requests_retained as u64)),
@@ -833,8 +842,9 @@ fn reference_anomaly_panel(ui:&mut Ui,snap:&Snapshot,alert:Option<&BreakerAlert>
             ui.columns(3,|cols| {
                 for (i,col) in cols.iter_mut().enumerate(){
                     for (label,value) in metrics.iter().skip(i).step_by(3) {
-                        col.label(RichText::new(*label).size(10.5).color(ink(col,TEXT_MUTED)));
-                        col.label(RichText::new(value).monospace().size(16.0).strong());
+                        let short=short_surface(col);
+                        col.add(Label::new(RichText::new(*label).size(if short {9.5}else{11.0}).color(ink(col,TEXT_MUTED))).truncate()).on_hover_text(*label);
+                        col.label(RichText::new(value).monospace().size(if short {14.0}else{20.0}).strong());
                     }
                 }
             });
@@ -1094,7 +1104,7 @@ fn channel_usage_top_body(ui: &mut Ui, usage: Option<&UsageView>) {
                 let height=ui.spacing().interact_size.y;
                 dashboard_aligned_cell(ui, label_width, height, false,
                     Label::new(RichText::new(provider).small()).truncate()).on_hover_text(provider);
-                metric_strip(ui, bar_width, (value as f64 / max) as f32, BLUE);
+                metric_strip(ui, bar_width, (value as f64 / max) as f32, if graphite(ui){TEXT_MUTED}else{BLUE});
                 ui.label(RichText::new(&display).monospace().size(12.0)).on_hover_text(fmt_num(value));
             });
         }
@@ -1141,8 +1151,8 @@ fn resource_foldout(ui:&mut Ui,scope:egui::Id,snap:&Snapshot,rtk:Option<&RtkView
 
 /// Four summary scopes; activity heatmap has its own selector.
 fn range_bar(ui: &mut Ui, range: &mut DashboardRange, inline: bool) -> bool {
-    const ORDER: [DashboardRange; 4] = [
-        DashboardRange::Day, DashboardRange::Week, DashboardRange::Month, DashboardRange::Year,
+    const ORDER: [DashboardRange; 3] = [
+        DashboardRange::Day, DashboardRange::Week, DashboardRange::Month,
     ];
     let current = ORDER.iter().position(|item| *item == *range).unwrap_or_default();
     let labels = ORDER.map(DashboardRange::label);
@@ -1151,16 +1161,16 @@ fn range_bar(ui: &mut Ui, range: &mut DashboardRange, inline: bool) -> bool {
         let dark=graphite(ui);
         for (index,label) in labels.iter().enumerate() {
             let selected=index==current;
-            let fg=if selected {if dark {g::ON_ACCENT} else {Color32::WHITE}} else {ink(ui,TEXT_MUTED)};
-            let bg=if selected {ink(ui,PRIMARY)} else if dark {g::CARD}else{CARD};
-            let stroke=if selected {ink(ui,PRIMARY)}else{ink(ui,BORDER)};
+            let fg=if selected {if dark {g::CARD} else {Color32::WHITE}} else {ink(ui,TEXT_MUTED)};
+            let bg=if selected {ink(ui,TEXT)} else if dark {g::CARD}else{CARD};
+            let stroke=if selected {ink(ui,TEXT)}else{ink(ui,BORDER)};
             if ui.add(egui::Button::new(RichText::new(*label).size(12.0).color(fg))
                 .fill(bg).stroke(Stroke::new(1.0,stroke)).min_size(Vec2::new(44.0,24.0))
                 .corner_radius(CornerRadius::same(6))).clicked() {chosen=index;}
         }
         chosen
     } else { segmented(ui, &labels, current) };
-    if next != current {
+    if ORDER[next] != *range {
         *range = ORDER[next];
         true
     } else {
@@ -1613,8 +1623,8 @@ fn channel_monitor_with_usage(ui:&mut Ui,snap:&Snapshot,alert:Option<&BreakerAle
         // standalone/narrow density unchanged, but do not let the default
         // interaction height consume the lower ranking row.
         if include_snapshot && visible_rows>=8 {
-            ui.spacing_mut().interact_size.y=20.0;
-            ui.spacing_mut().item_spacing.y=3.0;
+            ui.spacing_mut().interact_size.y=17.0;
+            ui.spacing_mut().item_spacing.y=2.0;
         }
         if providers.len() > visible_rows {
             // Keep the anomaly-first sort, but let the user reach every channel.
@@ -2149,7 +2159,7 @@ fn reference_month_activity(ui:&mut Ui,history:&crate::gateway::UsageHistory,hei
         if let Some(n)=b.requests {
             if n>0 {
                 let h=plot.height()*n as f32/peak.max(1) as f32;
-                p.rect_filled(Rect::from_min_size(Pos2::new(x-w/2.0,plot.bottom()-h),Vec2::new(w,h)),1.0,ink(ui,BLUE));
+                p.rect_filled(Rect::from_min_size(Pos2::new(x-w/2.0,plot.bottom()-h),Vec2::new(w,h)),1.0,ink(ui,if graphite(ui){TEXT_MUTED}else{BLUE}));
             }else {p.vline(x,plot.bottom()-2.0..=plot.bottom(),Stroke::new(1.0,ink(ui,TEXT_MUTED)));}
         } else {p.circle_filled(Pos2::new(x,plot.top()+2.0),1.2,ink(ui,TEXT_MUTED));}
         if let Some(n)=b.errors.filter(|n|*n>0) {
@@ -2671,8 +2681,8 @@ fn model_distribution_ext(ui:&mut Ui,usage:Option<&UsageView>,include_channels:b
                 for (column,panel) in panels.iter_mut().enumerate() {
                     // A native double row is 16+16 points with a two-point
                     // gap, instead of inheriting full-sized control heights.
-                    panel.spacing_mut().interact_size.y=16.0;
-                    panel.spacing_mut().item_spacing.y=2.0;
+                    panel.spacing_mut().interact_size.y=if include_channels {14.0}else{16.0};
+                    panel.spacing_mut().item_spacing.y=if include_channels {1.0}else{2.0};
                     for m in top.iter().skip(column*6).take(6) {
                         let label=match sort {DistSort::Tokens=>fmt_tokens(Some(m.total_tokens)),DistSort::Requests=>fmt_num(m.requests)};
                         dist_row_double(panel,&m.model_id,&m.provider,val(m,sort),max,&label);
@@ -2711,6 +2721,8 @@ fn model_distribution_ext(ui:&mut Ui,usage:Option<&UsageView>,include_channels:b
             rows(ui);
         }
         if include_channels {
+            ui.spacing_mut().interact_size.y=17.0;
+            ui.spacing_mut().item_spacing.y=2.0;
             ui.separator();
             channel_usage_top_body(ui,usage);
         }
@@ -2735,7 +2747,7 @@ fn dist_row_double(ui:&mut Ui,model:&str,provider:&str,value:u64,max:f64,label:&
     ui.horizontal(|ui| {
         dashboard_aligned_cell(ui,(width-bar_w-gap).max(1.0),14.0,false,
             Label::new(RichText::new(provider).small().color(ink(ui,TEXT_MUTED))).truncate()).on_hover_text(provider);
-        metric_strip(ui,bar_w,(value as f64/max.max(1.0)) as f32,BLUE);
+        metric_strip(ui,bar_w,(value as f64/max.max(1.0)) as f32,if graphite(ui){TEXT_MUTED}else{BLUE});
     });
 }
 
@@ -3172,7 +3184,7 @@ mod hourly_token_tests {
                     for control in [i18n::t("仪表盘"),i18n::t("刷新"),if paired{hourly_tr("近30天活动","30-day activity")}else{i18n::t("活跃度")}] {
                         layout::text(cards,control);
                     }
-                    for period in DashboardRange::ALL {
+                    for period in [DashboardRange::Day, DashboardRange::Week, DashboardRange::Month] {
                         let period_rect=layout::text(cards,period.label());
                         if width>=1600.0 {
                             let title=layout::text(cards,i18n::t("仪表盘"));
@@ -3468,7 +3480,7 @@ mod hourly_token_tests {
             let heading=layout::text(shapes,i18n::t("仪表盘"));
             let refresh=layout::text(shapes,i18n::t("刷新"));
             assert!((heading.center().y-refresh.center().y).abs()<18.0,"refresh escaped compact toolbar");
-            for period in DashboardRange::ALL {
+            for period in [DashboardRange::Day, DashboardRange::Week, DashboardRange::Month] {
                 // Header scope label must be on this line, not the lower
                 // independent activity control of the same localized name.
                 let bounds=layout::text(shapes,period.label());

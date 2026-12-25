@@ -367,7 +367,7 @@ fn dashboard_blocks(
         ui.add_space(8.0);
         heat_changed=activity(ui,heat);
     } else if width >= 760.0 {
-        let canvas_h=if short_surface(ui){126.0}else{148.0};
+        let canvas_h=if short_surface(ui){112.0}else{148.0};
         live_overview_sized(ui,live,Some(canvas_h));
         ui.add_space(8.0);
         let lane=(width-gap)*0.5;
@@ -797,6 +797,13 @@ fn channel_monitor(ui:&mut Ui,snap:&Snapshot,alert:Option<&BreakerAlert>,include
         providers.sort_by(|a, b| rank(&a.computed_status).cmp(&rank(&b.computed_status))
             .then_with(|| a.name.cmp(&b.name)));
         let visible_rows=if short_surface(ui) {4} else if ui.available_width()>=590.0 {12}else{5};
+        // The wide integrated health card owns twelve compact rows. Keep
+        // standalone/narrow density unchanged, but do not let the default
+        // interaction height consume the lower ranking row.
+        if include_snapshot && visible_rows==12 {
+            ui.spacing_mut().interact_size.y=20.0;
+            ui.spacing_mut().item_spacing.y=3.0;
+        }
         if providers.len() > visible_rows {
             // Keep the anomaly-first sort, but let the user reach every channel.
             // Virtualized rows bound paint work even if a configuration is large.
@@ -836,12 +843,16 @@ fn channel_monitor(ui:&mut Ui,snap:&Snapshot,alert:Option<&BreakerAlert>,include
                 ui.ctx().data_mut(|d|d.insert_temp(layout_id,
                     (providers.len(),step,viewport_h,offset,end>0.0 && offset>=end-1.0)));
             });
-            muted(ui, &i18n::tf("{} 个渠道", &[&providers.len()]));
         } else {
             let line_height=ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Body));
             let stacked=ui.available_width()<190.0;
             let row_height=if stacked {line_height*2.0+ui.spacing().item_spacing.y}else{line_height};
             for provider in providers { dense_channel_row(ui,provider,stacked,row_height); }
+        }
+        // Count is useful even when a wide viewport shows all seven to
+        // twelve channels and therefore needs no scroll area.
+        if snap.providers.len()>5 || snap.providers.len()>visible_rows {
+            muted(ui,&i18n::tf("{} 个渠道",&[&snap.providers.len()]));
         }
         if include_snapshot {
             ui.separator();
@@ -1691,12 +1702,16 @@ fn model_distribution(ui: &mut Ui, usage: Option<&UsageView>) {
         };
         let short=short_surface(ui);
         let visible_rows=if short {4} else {6};
-        let two_lanes=!short && ui.available_width()>=680.0;
+        let two_lanes=!short && ui.available_width()>=640.0;
         if two_lanes && top.len()>6 {
             // Wide all-TOP12 display. Keep the narrow scroll state untouched
             // so returning to the narrow viewport preserves its position.
             ui.columns(2,|panels| {
                 for (column,panel) in panels.iter_mut().enumerate() {
+                    // A native double row is 16+16 points with a two-point
+                    // gap, instead of inheriting full-sized control heights.
+                    panel.spacing_mut().interact_size.y=16.0;
+                    panel.spacing_mut().item_spacing.y=2.0;
                     for m in top.iter().skip(column*6).take(6) {
                         let label=match sort {DistSort::Tokens=>fmt_tokens(Some(m.total_tokens)),DistSort::Requests=>fmt_num(m.requests)};
                         dist_row_double(panel,&m.model_id,&m.provider,val(m,sort),max,&label);
@@ -2510,7 +2525,7 @@ mod hourly_token_tests {
             assert!(channels.bottom()<=550.0 && token.bottom()<=550.0,
                 "short window monitoring row clipped");
             assert!(flow.bottom()<=token.top()+1.0 && flow.bottom()<340.0,
-                "live strip must precede and not overlap monitoring row");
+                "live strip must precede and not overlap monitoring row: flow={flow:?} token={token:?}");
             // The jump is an actual short toolbar menu interaction, not
             // merely a geometry calculation or the presence of an offscreen
             // shape. It must move the outer page, not a nested model list.

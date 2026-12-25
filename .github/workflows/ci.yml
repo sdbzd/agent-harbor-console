@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 5
+          fetch-depth: 0
       - name: Bind exact clean Console follow-up source
         shell: pwsh
         run: |
@@ -21,7 +21,7 @@ jobs:
           $base = 'ef28dc0ed25bf715bdb02e78f68afce3783b3e7f'
           $head = (git rev-parse HEAD).Trim()
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
-          if ($parents.Count -ne 3 -or $parents[1] -cne '7af244fbe6fab146d57901cf814ce77242cfbb9a' -or $parents[2] -cne $clean -or $head -cne '${{ github.event.pull_request.head.sha }}') { throw 'Wrapper lineage mismatch' }
+          if ($parents.Count -ne 3 -or $parents[1] -cne '64a95a622ef53f252ffc379fd09193148eb72db0' -or $parents[2] -cne $clean -or $head -cne '${{ github.event.pull_request.head.sha }}') { throw 'Wrapper lineage mismatch' }
           if ((git rev-parse "$clean^").Trim() -cne '2d6e6d27f9d37bfbdd7b39fe6f52ab5bb2bbfecf' -or (git rev-parse "$clean^{tree}").Trim() -cne 'bd4fce2084ea05e4aab3b69445cf499281f40a51') { throw 'Clean lineage mismatch' }
           $only = @(git diff --name-only $clean $head)
           if ($only.Count -ne 1 -or $only[0] -cne '.github/workflows/ci.yml') { throw 'Wrapper contains unrelated changes' }

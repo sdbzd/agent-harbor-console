@@ -324,41 +324,51 @@ fn dashboard_blocks(
         resource_foldout(ui,resource_scope,snap,rtk,snap.ok,wide,default_open,
             jump==Some(DashboardJump::Resources));
     };
-    // Keep the wide resource metrics at the top and use the spare
-    // middle lane for RTK, rather than reserving a detached full-width footer.
+    // Muse layout: align independent monitoring blocks by actual rows.
+    // Use natural content height rather than three fixed-height columns.
+    // RTK shares the top strip; the second row is reserved for rankings
+    // and the independent activity calendar.
     if width >= 1160.0 {
         let lane = (width - gap * 2.0) / 3.0;
+        if rtk.is_some() { rtk_card(ui,rtk); ui.add_space(6.0); }
         ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(Vec2::new(lane, 500.0), Layout::top_down(Align::Min), |ui| {
+            ui.allocate_ui_with_layout(Vec2::new(lane, 0.0), Layout::top_down(Align::Min), |ui| {
                 usage_overview(ui, range, usage, history, usage_loaded_at);
-                ui.add_space(8.0);
-                heat_changed=activity(ui,heat);
             });
-            ui.allocate_ui_with_layout(Vec2::new(lane, 500.0), Layout::top_down(Align::Min),|ui| {
-                models(ui);
-                if rtk.is_some() { ui.add_space(6.0); rtk_card(ui,rtk); }
-            });
-            ui.allocate_ui_with_layout(Vec2::new(lane, 500.0), Layout::top_down(Align::Min), |ui| {
+            ui.allocate_ui_with_layout(Vec2::new(lane, 0.0), Layout::top_down(Align::Min), |ui| {
                 live_overview(ui, live);
-                ui.add_space(8.0);
+            });
+            ui.allocate_ui_with_layout(Vec2::new(lane, 0.0), Layout::top_down(Align::Min), |ui| {
                 channel_overview(ui, snap);
-                ui.add_space(8.0);
-                status(ui);
             });
         });
-        // No separate footer: its live metrics are already in the header
-        // and RTK is displayed exactly once in the middle lane.
+        ui.add_space(8.0);
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(Vec2::new(lane, 0.0), Layout::top_down(Align::Min), |ui| {
+                anchor(ui,DashboardJump::Models);
+                model_distribution(ui,usage);
+            });
+            ui.allocate_ui_with_layout(Vec2::new(lane, 0.0), Layout::top_down(Align::Min), |ui| {
+                anchor(ui,DashboardJump::Channels);
+                channel_usage_top(ui,usage);
+                ui.add_space(6.0);
+                status(ui);
+            });
+            ui.allocate_ui_with_layout(Vec2::new(lane, 0.0), Layout::top_down(Align::Min), |ui| {
+                heat_changed=activity(ui,heat);
+            });
+        });
     } else if width >= 760.0 {
         let lane = (width-gap)/2.0;
         ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(Vec2::new(lane, 500.0), Layout::top_down(Align::Min), |ui| {
+            ui.allocate_ui_with_layout(Vec2::new(lane, 0.0), Layout::top_down(Align::Min), |ui| {
                 usage_overview(ui, range, usage, history, usage_loaded_at);
                 ui.add_space(8.0);
                 models(ui);
                 ui.add_space(8.0);
                 heat_changed=activity(ui,heat);
             });
-            ui.allocate_ui_with_layout(Vec2::new(lane, 500.0), Layout::top_down(Align::Min), |ui| {
+            ui.allocate_ui_with_layout(Vec2::new(lane, 0.0), Layout::top_down(Align::Min), |ui| {
                 live_overview(ui, live);
                 ui.add_space(8.0);
                 channel_overview(ui, snap);
@@ -426,17 +436,25 @@ fn live_overview(ui: &mut Ui, live: Option<crate::ui::live_flow_page::LivePrevie
             });
             return;
         }
-        let (r, _) = ui.allocate_exact_size(Vec2::new(width, 70.0), Sense::hover());
+        let node_widths=nodes.map(|label| (measure(label,node_font.clone())+16.0).max(52.0));
+        let compact = short_surface(ui);
+        let (r, _) = ui.allocate_exact_size(Vec2::new(width, if compact {70.0} else {96.0}), Sense::hover());
         let p = ui.painter_at(r);
         let muted_color = ink(ui, TEXT_MUTED);
         let left = r.left()+left_inset;
         let center = r.center().x;
         let right = r.right()-right_inset;
-        let node_y=r.top()+7.0;
-        let dispatch_y=r.top()+24.0;
-        let return_y=r.top()+49.0;
-        for (x, label) in [(left,nodes[0]),(center,nodes[1]),(right,nodes[2])] {
+        let node_h=if compact {19.0}else{26.0};
+        let node_y=r.top()+node_h*0.5;
+        let dispatch_y=r.top()+if compact {25.0}else{38.0};
+        let return_y=r.top()+if compact {49.0}else{66.0};
+        for (i,(x, label)) in [(left,nodes[0]),(center,nodes[1]),(right,nodes[2])].into_iter().enumerate() {
+            let node_w=node_widths[i];
+            let node_rect=Rect::from_center_size(Pos2::new(x,node_y),Vec2::new(node_w,node_h));
+            let node_rect=node_rect.intersect(r);
+            p.rect_filled(node_rect,CornerRadius::same(5),ink(ui,BORDER));
             p.text(Pos2::new(x,node_y),egui::Align2::CENTER_CENTER,label,node_font.clone(),fg);
+            p.line_segment([Pos2::new(x,node_rect.bottom()),Pos2::new(x,return_y)],Stroke::new(1.0,muted_color));
         }
         // Explicit terminal spines make arrows meet their actual nodes.
         // The left side is only the downstream *queue*, not a client receipt
@@ -1929,11 +1947,17 @@ mod hourly_token_tests {
                     let channel=layout::card(cards,i18n::t("渠道健康"),dark);
                     let live=layout::card(cards,hourly_tr("实时流摘要", "Live flow"),dark);
                     if paired {
-                        layout::no_overlap(overview,models,true);
-                        layout::no_overlap(models,live,true);
+                        layout::no_overlap(overview,live,true);
+                        layout::no_overlap(live,channel,true);
+                        layout::no_overlap(overview,models,false);
+                        assert!((overview.top()-live.top()).abs()<2.0 &&
+                            (live.top()-channel.top()).abs()<2.0,"monitor row was not aligned");
+                        let bottom=overview.bottom().max(live.bottom()).max(channel.bottom());
+                        assert!(models.top()>=bottom-1.0 && models.top()-bottom<42.0,
+                            "second grid row left a blank: {models:?} vs {bottom}");
                         let activity=layout::text(cards,i18n::t("活跃度"));
-                        assert!(activity.top()-overview.bottom()<45.0 && activity.top()>=overview.bottom()-1.0,
-                            "activity left a row-height blank: {activity:?} vs {overview:?}");
+                        assert!(activity.top()>=bottom-1.0 && activity.top()-models.top()<45.0,
+                            "activity escaped the second aligned grid row: {activity:?} vs {models:?}");
                         assert!(models.width()>400.0 && models.width()<600.0,"desktop model column: {models:?}");
                     } else {
                         layout::no_overlap(overview,live,true);
@@ -1941,7 +1965,7 @@ mod hourly_token_tests {
                         assert!(models.top()-overview.bottom()<35.0,"model stack left a row-height blank");
                         assert!(models.width()>340.0 && models.width()<480.0,"narrow model column: {models:?}");
                     }
-                    layout::no_overlap(live,channel,false);
+                    if !paired { layout::no_overlap(live,channel,false); }
                     if ok {
                         let health=layout::card(cards,i18n::t("健康快照"),dark);
                         layout::no_overlap(channel,health,false);
@@ -1955,8 +1979,13 @@ mod hourly_token_tests {
                     }
                     assert!(requests_kpi.height()<95.0,"KPI not tightened: {requests_kpi:?}");
                     let channel_usage=layout::card(cards,hourly_tr("渠道用量 Top 3", "Channel usage Top 3"),dark);
-                    layout::no_overlap(models,channel_usage,false);
-                    assert!(channel_usage.top()-models.bottom()<35.0,"usage top left a row-height blank");
+                    if paired {
+                        layout::no_overlap(models,channel_usage,true);
+                        assert!((channel_usage.top()-models.top()).abs()<20.0,"rankings escaped the second row");
+                    } else {
+                        layout::no_overlap(models,channel_usage,false);
+                        assert!(channel_usage.top()-models.bottom()<35.0,"usage top left a row-height blank");
+                    }
                     layout::text_in(cards,hourly_tr("仅返回的模型记录 · Token", "Returned model records only · Token"),Some(channel_usage));
                     for control in [i18n::t("仪表盘"),i18n::t("刷新"),i18n::t("活跃度")] {
                         layout::text(cards,control);

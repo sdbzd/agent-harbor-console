@@ -846,7 +846,7 @@ impl App {
             fetch_attempts: HashMap::new(),
             rtk: Fetcher::with_repaint(repaint.clone()),
             dash_range: gateway::DashboardRange::default(),
-            heat_range: gateway::HeatRange::default(),
+            heat_range: gateway::HeatRange::Month,
             logs_tx,
             trace_rx,
             trace_tx,

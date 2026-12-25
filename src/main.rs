@@ -1715,6 +1715,9 @@ impl eframe::App for App {
                     self.circ.ensure(&self.base_url, gateway::fetch_circuits);
                     if !self.usage_loading && self.fetch_due("usage", 30) { self.spawn_usage(); }
                     self.usage_history.ensure_dashboard(&self.base_url, self.heat_range);
+                    if self.dash_range == gateway::DashboardRange::Day && self.heat_range != gateway::HeatRange::Day {
+                        self.usage_history.hours.ensure(&self.base_url,gateway::fetch_usage_hours);
+                    }
                 }
                 Page::Reliability => {
                     let base = self.base_url.clone();
@@ -1802,6 +1805,9 @@ impl eframe::App for App {
                 Page::Dashboard => {
                     self.spawn_usage();
                     self.usage_history.force_dashboard(&self.base_url, self.heat_range);
+                    if self.dash_range == gateway::DashboardRange::Day && self.heat_range != gateway::HeatRange::Day {
+                        self.usage_history.hours.force(&self.base_url,gateway::fetch_usage_hours);
+                    }
                     self.spawn_rtk();
                     self.circ.force(&self.base_url, gateway::fetch_circuits);
                 }
@@ -1937,10 +1943,16 @@ impl eframe::App for App {
                 if refresh {
                     let _ = self.cmd_tx.send(Cmd::Refresh);
                     self.usage_history.force_dashboard(&self.base_url, self.heat_range);
+                    if self.dash_range == gateway::DashboardRange::Day && self.heat_range != gateway::HeatRange::Day {
+                        self.usage_history.hours.force(&self.base_url,gateway::fetch_usage_hours);
+                    }
                     self.spawn_rtk();
                     self.circ.force(&self.base_url, gateway::fetch_circuits);
-                } else if heat_changed && self.conn_ok {
+                } else if (heat_changed || range_changed) && self.conn_ok {
                     self.usage_history.ensure_dashboard(&self.base_url, self.heat_range);
+                    if self.dash_range == gateway::DashboardRange::Day && self.heat_range != gateway::HeatRange::Day {
+                        self.usage_history.hours.ensure(&self.base_url,gateway::fetch_usage_hours);
+                    }
                 }
             }
             Page::Keys => {

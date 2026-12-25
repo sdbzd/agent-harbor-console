@@ -367,7 +367,7 @@ fn dashboard_blocks(
         ui.add_space(8.0);
         heat_changed=activity(ui,heat);
     } else if width >= 760.0 {
-        let canvas_h=if short_surface(ui){112.0}else{148.0};
+        let canvas_h=if short_surface(ui){92.0}else{148.0};
         live_overview_sized(ui,live,Some(canvas_h));
         ui.add_space(8.0);
         let lane=(width-gap)*0.5;

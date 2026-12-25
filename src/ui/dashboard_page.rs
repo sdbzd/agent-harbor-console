@@ -1554,10 +1554,12 @@ fn model_distribution(ui: &mut Ui, usage: Option<&UsageView>) {
                 }
                 let row_height = ui.spacing().interact_size.y.max(18.0) + ui.spacing().item_spacing.y;
                 ui.style_mut().spacing.scroll = crate::theme::readable_solid_scroll();
+                // Keep the dense viewport stable across parent layout/width changes.
+                let viewport_h = row_height * visible_rows as f32;
                 egui::ScrollArea::vertical()
                     .id_salt(("dashboard_model_distribution_rows", sort.index()))
-                    .max_height(row_height * visible_rows as f32)
-                    .min_scrolled_height(0.0)
+                    .max_height(viewport_h)
+                    .min_scrolled_height(viewport_h)
                     .auto_shrink([false, true])
                     .scroll_bar_visibility(egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                     .show(ui, rows);

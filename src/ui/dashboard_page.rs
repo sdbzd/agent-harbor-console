@@ -1600,57 +1600,51 @@ pub fn breaker_alert(circuits: Option<&Vec<CircuitView>>) -> Option<BreakerAlert
     }
 }
 
-/// 警示卡：红=已打开，琥珀=半开探测中；不推测是否已切到兜底。只读展示，
-/// 重置/强制操作留在「可靠性」页（单一控制点，不在首页重复）。
+/// Compact default disclosure: preserve all individual circuit rows on demand.
+/// Only actual open/half-open data is shown; control actions stay on Reliability.
+fn breaker_alert_summary(alert: &BreakerAlert) -> String {
+    format!("{}: {} {}  ·  {} {}",
+        i18n::t("熔断器"), i18n::t("已打开"), alert.open.len(),
+        i18n::t("半开探测中"), alert.half_open.len())
+}
+
 fn breaker_alert_card(ui: &mut Ui, alert: &BreakerAlert) {
+    let severity = if alert.open.is_empty() { AMBER } else { RED };
+    let color = ink(ui, severity);
+    let fill = if alert.open.is_empty() {
+        color.gamma_multiply(0.08)
+    } else if graphite(ui) { GRAPHITE_ALERT } else { Color32::from_rgb(0xFF, 0xF2, 0xF2) };
+    let border = if alert.open.is_empty() {
+        color.gamma_multiply(0.35)
+    } else if graphite(ui) { GRAPHITE_ALERT_BORDER } else { Color32::from_rgb(0xFE, 0xCA, 0xCA) };
     Frame::new()
-        .fill(if graphite(ui) { GRAPHITE_ALERT } else { Color32::from_rgb(0xFF, 0xF2, 0xF2) })
-        .stroke(Stroke::new(1.0, if graphite(ui) { GRAPHITE_ALERT_BORDER } else { Color32::from_rgb(0xFE, 0xCA, 0xCA) }))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(14))
+        .fill(fill)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(6))
         .show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            status_dot(ui, ink(ui, RED));
-            ui.label(
-                RichText::new(i18n::t("模型级熔断开启中"))
-                    .strong()
-                    .color(ink(ui, RED)),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(i18n::t(
-                        "详情与重置见「可靠性」页",
-                    ))
-                    .small()
-                    .color(ink(ui, TEXT_MUTED)),
-                );
-            });
+            ui.set_width(ui.available_width());
+            egui::CollapsingHeader::new(RichText::new(breaker_alert_summary(alert)).strong().color(color))
+                .id_salt("dashboard_breaker_alert")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.label(RichText::new(i18n::t("详情与重置见「可靠性」页"))
+                        .small().color(ink(ui, TEXT_MUTED)));
+                    for (rows, status, severity) in [
+                        (&alert.open, "已打开", RED),
+                        (&alert.half_open, "半开探测中", AMBER),
+                    ] {
+                        for (key, n) in rows {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(i18n::t(status)).small().color(ink(ui,severity)));
+                                ui.label(RichText::new(key).small().strong());
+                                ui.label(RichText::new(format!("{}{}", i18n::t("连败"), n))
+                                    .small().color(ink(ui,severity)));
+                            });
+                        }
+                    }
+                });
         });
-        ui.add_space(6.0);
-        for (key, n) in &alert.open {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(i18n::t("已打开")).small().color(ink(ui, RED)));
-                ui.label(RichText::new(key).small().strong());
-                ui.label(
-                    RichText::new(format!("{}{}", i18n::t("连败"), n))
-                        .small()
-                        .color(ink(ui, RED)),
-                );
-            });
-        }
-        for (key, n) in &alert.half_open {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(i18n::t("半开探测中")).small().color(ink(ui, AMBER)));
-                ui.label(RichText::new(key).small().strong());
-                ui.label(
-                    RichText::new(format!("{}{}", i18n::t("连败"), n))
-                        .small()
-                        .color(ink(ui, AMBER)),
-                );
-            });
-        }
-    });
 }
 
 
@@ -2413,6 +2407,31 @@ mod breaker_alert_tests {
 
     fn cv(key: &str, state: &str, n: u64) -> CircuitView {
         CircuitView { key: key.into(), state: state.into(), failure_count: n }
+    }
+
+    #[test]
+    fn breaker_alert_default_disclosure_keeps_many_circuits_to_one_row() {
+        use super::compact_layout_test_support as layout;
+        let circuits: Vec<_> = (0..16).map(|i| cv(&format!("fixture::model::key-{i}"), "open", 4)).collect();
+        let alert = breaker_alert(Some(&circuits)).unwrap();
+        for dark in [false, true] {
+            for width in [900.0,1600.0] {
+                let ctx=egui::Context::default();
+                theme::apply_light(&ctx);
+                theme::set_graphite(&ctx,dark);
+                let frame=ctx.run_ui(egui::RawInput {
+                    screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(width,560.0))),
+                    ..Default::default()
+                },|ui| g::scope(ui,|ui| {
+                    breaker_alert_card(ui,&alert);
+                    ui.label("fixture-after-alert");
+                }));
+                let heading=layout::text(&frame.shapes,&breaker_alert_summary(&alert));
+                let next=layout::text(&frame.shapes,"fixture-after-alert");
+                assert!(next.top()-heading.top() < 48.0,
+                    "collapsed alert displaces dashboard: {heading:?}, {next:?}");
+            }
+        }
     }
 
     #[test]

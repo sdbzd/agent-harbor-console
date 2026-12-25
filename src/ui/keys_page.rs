@@ -1210,10 +1210,9 @@ fn workspace_current_key<'a>(kui:&mut KeysUi,keys:&[&'a KeyView])->Option<&'a Ke
 // Tighten only the short-window runtime cards; local file mode and shared
 // control_card users retain their own spacing.
 fn workbench_card(ui:&mut egui::Ui,compact:bool,add:impl FnOnce(&mut egui::Ui)) {
-    if !compact { control_card(ui,add); return; }
     let p=theme::graphite::palette(ui.ctx());
     Frame::new().fill(p.card).stroke(Stroke::new(1.0,p.border))
-        .corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(8,4))
+        .corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(8,if compact{4}else{6}))
         .show(ui,|ui| {ui.set_width(ui.available_width());add(ui);});
 }
 
@@ -1267,7 +1266,7 @@ fn workbench_provider_rail(ui:&mut egui::Ui,visible:&[(&ProviderView,Vec<&KeyVie
                     let selected=kui.workspace_provider.as_deref()==Some(p.name.as_str());
                     let (status,_)=theme::provider_status_meta(&p.computed_status);
                     Frame::new().fill(if selected {palette.selected}else{Color32::TRANSPARENT})
-                        .corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(6,if compact{1}else{4}))
+                        .corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(6,if compact{1}else{2}))
                         .show(ui,|ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
@@ -1326,12 +1325,12 @@ fn workbench_keys(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&str,
             return;
         }
         workbench_scroll(ui,egui::Id::new(("keys-workbench-keys",p.name.as_str())),max_height,|ui| {
-            if compact {
+            {
                 let spacing=ui.spacing_mut();
                 spacing.item_spacing.y=2.0;
                 spacing.item_spacing.x=5.0;
-                spacing.interact_size.y=20.0;
-                spacing.button_padding=egui::vec2(6.0,1.0);
+                spacing.interact_size.y=if compact{20.0}else{24.0};
+                spacing.button_padding=egui::vec2(6.0,if compact{1.0}else{2.0});
             }
             for (idx,k) in keys.iter().enumerate() {
                 let k=*k;
@@ -1340,7 +1339,7 @@ fn workbench_keys(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&str,
                     let selected=kui.workspace_key.as_deref()==Some(k.key_id.as_str()) &&
                         workspace_unique_key(keys,&k.key_id);
                     Frame::new().fill(if selected {palette.selected}else{Color32::TRANSPARENT})
-                        .corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(6,if compact{1}else{4}))
+                        .corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(6,if compact{1}else{2}))
                         .show(ui,|ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
@@ -1433,8 +1432,8 @@ fn runtime_workspace(ui:&mut egui::Ui,visible:&[(&ProviderView,Vec<&KeyView>)],b
     // Short headers/rows reclaim 40 logical points of list viewport. This
     // bound depends on clip height, not scroll position, avoiding resize
     // feedback when the outer page scrolls.
-    let rows_h=(ui.clip_rect().height()-if compact{210.0}else{250.0}).clamp(180.0,500.0);
-    let hint=rows_h+if compact{110.0}else{180.0};
+    let rows_h=(ui.clip_rect().height()-if compact{210.0}else{250.0}).clamp(180.0,if compact{500.0}else{740.0});
+    let hint=rows_h+if compact{110.0}else{160.0};
     let middle=|ui:&mut egui::Ui,kui:&mut KeysUi| {
         let idx=workspace_provider_index(kui,visible);
         let (p,keys)=&visible[idx];
@@ -2523,9 +2522,4 @@ mod runtime_workbench_tests {
             assert!(cmd_rx.try_recv().is_err() && act_rx.try_recv().is_err() && picker_rx.try_recv().is_err());
         }
     }
-}
-
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-pub(crate) fn fixture_workbench_state() -> KeysUi {
-    KeysUi { workspace_provider: Some("fixture-channel-00".into()), workspace_key: Some("synthetic-id-00-00".into()), ..Default::default() }
 }

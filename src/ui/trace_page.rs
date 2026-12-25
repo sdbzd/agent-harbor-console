@@ -359,8 +359,24 @@ fn summary(ui: &mut Ui, traces: &[RequestTrace]) {
         (i18n::t("多次尝试有成功"), traces.iter().filter(|r| outcome(r) == Outcome::Recovered).count(), theme::AMBER),
         (i18n::t("尚无成功记录"), traces.iter().filter(|r| outcome(r) == Outcome::NoSuccess).count(), theme::RED),
     ];
-    let cards: Vec<_> = stats.iter().map(|(label, value, color)| (*label, value.to_string(), String::new(), *color)).collect();
-    skin::stat_grid(ui, &cards);
+    // A single compact summary surface; the request list and attempt chain
+    // remain the primary workspace. Preserve exact sample/outcome counts.
+    let cols = if ui.available_width() >= 600.0 { 4 } else { 2 };
+    egui::Frame::new()
+        .fill(skin::color(ui, theme::CARD))
+        .stroke(egui::Stroke::new(1.0, skin::color(ui, theme::BORDER)))
+        .corner_radius(6.0).inner_margin(egui::Margin::same(6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for row in stats.chunks(cols) {
+                ui.columns(cols, |columns| {
+                    for (col, (label, value, color)) in columns.iter_mut().zip(row) {
+                        skin::muted(col, label);
+                        col.label(RichText::new(value.to_string()).size(18.0).monospace().strong().color(skin::color(col, *color)));
+                    }
+                });
+            }
+        });
     let unknown = traces.iter().filter(|r| outcome(r) == Outcome::Unknown).count();
     if unknown > 0 { skin::muted(ui, &i18n::tf("{} 条请求结果未知", &[&unknown])); }
     ui.add_space(6.0);
@@ -646,6 +662,32 @@ fn traffic(ui: &mut Ui, traces: &[RequestTrace]) -> Option<TrafficScope> {
 #[cfg(test)]
 mod trace_tests {
     use super::*;
+
+    #[test]
+    fn trace_sample_summary_is_compact_and_retains_all_counts() {
+        use crate::dashboard_page::compact_layout_test_support as layout;
+        let traces = vec![RequestTrace::default(); 17];
+        for dark in [false, true] {
+            let ctx = egui::Context::default();
+            theme::apply_light(&ctx);
+            theme::set_graphite(&ctx, dark);
+            let output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0,560.0))),
+                ..Default::default()
+            }, |ui| {
+                summary(ui, &traces);
+                ui.label("fixture-after-summary");
+            });
+            let first = layout::text(&output.shapes, i18n::t("样本请求"));
+            for label in ["单次成功","多次尝试有成功","尚无成功记录"] {
+                let row = layout::text(&output.shapes, i18n::t(label));
+                assert!((row.top()-first.top()).abs() < 4.0, "summary is not a single strip");
+            }
+            layout::text(&output.shapes,"17");
+            let next=layout::text(&output.shapes,"fixture-after-summary");
+            assert!(next.top()-first.top() < 86.0, "summary consumes request workspace");
+        }
+    }
 
     #[test]
     fn graph_draws_real_dispatches_in_sequence() {

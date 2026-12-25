@@ -17,18 +17,18 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $clean = 'ce2462a53aa215c8a43f9d4f8197c77dd9e3f3d6'
+          $clean = '5a00a4d88049fe173b2a8bbb1675eb43a787c2fa'
           $base = '41e499134b243ef7b9a611dc6aa25fe41bb4cd23'
           $head = (git rev-parse HEAD).Trim()
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
-          if ($parents.Count -ne 4 -or $parents[1] -cne 'b51f257aa818456620e67f81a87c869178894959' -or $parents[2] -cne $clean -or $parents[3] -cne '6cdb809ceb267ec3c95be4610087ba0ae4be3e0e' -or $head -cne '${{ github.event.pull_request.head.sha }}') { throw 'Wrapper lineage mismatch' }
-          if ((git rev-parse "$clean^").Trim() -cne '41e499134b243ef7b9a611dc6aa25fe41bb4cd23' -or (git rev-parse "$clean^{tree}").Trim() -cne '343bc3c3f844250c8d3d9d22e8a3ca5ba8c6f8be') { throw 'Clean lineage mismatch' }
+          if ($parents.Count -ne 3 -or $parents[1] -cne '96abdebf2cb98212d852883ab210df9d1b64070e' -or $parents[2] -cne $clean -or $head -cne '${{ github.event.pull_request.head.sha }}') { throw 'Wrapper lineage mismatch' }
+          if ((git rev-parse "$clean^").Trim() -cne 'ce2462a53aa215c8a43f9d4f8197c77dd9e3f3d6' -or (git rev-parse "$clean^{tree}").Trim() -cne '2b938523b1934c9882e0762795be9f68dc2d7488') { throw 'Clean lineage mismatch' }
           $only = @(git diff --name-only $clean $head)
           if ($only.Count -ne 1 -or $only[0] -cne '.github/workflows/ci.yml') { throw 'Wrapper contains unrelated changes' }
           $changed = @(git diff --name-only $base $clean)
           $expected = @('src/ui/dashboard_page.rs')
           if ($changed.Count -ne $expected.Count -or @(Compare-Object ($changed | Sort-Object) ($expected | Sort-Object) -CaseSensitive).Count -ne 0) { throw 'Unexpected product scope' }
-          if ((git rev-parse "$clean`:src/ui/dashboard_page.rs").Trim() -cne '175f8de7aa4d62d15901a440b755854aa4a9f65b') { throw 'Unexpected blob src/ui/dashboard_page.rs' }
+          if ((git rev-parse "$clean`:src/ui/dashboard_page.rs").Trim() -cne '51ac8935617e3dae3a0751f68ebd14fe7c5659f7') { throw 'Unexpected blob src/ui/dashboard_page.rs' }
           if ((git rev-parse "$clean`:src/ui/keys_page.rs").Trim() -cne '757c65155b506d8db0dde55cb0c75b1d87bd1dff') { throw 'Unexpected blob src/ui/keys_page.rs' }
           if ((git rev-parse "$clean`:src/ui/trace_page.rs").Trim() -cne '6fe594533e3154c532cdfe91e2d45e1bd366e925') { throw 'Unexpected blob src/ui/trace_page.rs' }
           if ((git rev-parse "$clean`:src/ui/routes_page/dlg_groups.rs").Trim() -cne '6d9655c27e44b68b5163e7531dbc94dee341e64b') { throw 'Unexpected blob src/ui/routes_page/dlg_groups.rs' }
@@ -77,123 +77,3 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  native-fixture:
-    if: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' }}
-    runs-on: windows-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-      - name: Bind isolated native fixture to exactly the clean Test36 tree
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $head = (git rev-parse HEAD).Trim()
-          $product = 'ce2462a53aa215c8a43f9d4f8197c77dd9e3f3d6'
-          $fixture = '6cdb809ceb267ec3c95be4610087ba0ae4be3e0e'
-          $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
-          if ($parents.Count -ne 4 -or $parents[1] -cne 'b51f257aa818456620e67f81a87c869178894959' -or $parents[2] -cne $product -or $parents[3] -cne $fixture -or $head -cne '${{ github.event.pull_request.head.sha }}') { throw 'Wrapper lineage mismatch' }
-          if ((git rev-parse "$fixture^").Trim() -cne $product -or (git rev-parse "$fixture^{tree}").Trim() -cne '9e879507ab7773986933f87c139c71893defb705' -or (git rev-parse "$product^{tree}").Trim() -cne '343bc3c3f844250c8d3d9d22e8a3ca5ba8c6f8be') { throw 'Fixture lineage mismatch' }
-          $expectedBlobs = @{
-            'Cargo.toml' = '7a86e843dbaa209def06e553629e73c5f6f65b2a'
-            'Cargo.lock' = 'f6602cd283eeec75eabd25089871de5e3a233024'
-            'src/ui/analytics_page.rs' = 'c849e759949e608bb72cd16f443b45a69d20bfa0'
-            'src/ui/context_inspector.rs' = '0e2f4b405f2efda6deee5b922e821f47f0a4857e'
-            'src/ui/dialogs.rs' = 'b1251a46dbe1b834db38a80d2d49a4e146b37987'
-            'src/ui/keys_page.rs' = 'a88fb0fcc0fef4fde5cfcaa86010957c9fec15f9'
-            'src/ui/models_page.rs' = 'd4cf3fade5da5b0faacd2ead307cdbd0e85960ed'
-            'src/ui/routes_page/mod.rs' = 'f528831de1186a5a9eca726bc9ec1840c480fb79'
-            'src/ui/settings_page.rs' = '06184ea74ce3ca27196e591fa353398abeb94e1a'
-            'src/main.rs' = '175a41b930f24e56fb2b53dffa0c825dbf2ee3dc'
-            'src/ui/live_flow_page.rs' = '09cfc015c269f513f46e69f500b6c095dd51931f'
-            'src/fixture_capture.rs' = '4ef8adef70f89f5173b46d4830cc473be2a022a2'
-          }
-          $changed = @(git diff --name-only --no-renames $product $fixture)
-          if ($changed.Count -ne $expectedBlobs.Count -or (Compare-Object $changed @($expectedBlobs.Keys) -CaseSensitive)) { throw 'Unexpected diagnostic-only paths' }
-          git checkout --detach $fixture
-          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD).Trim() -cne $fixture) { throw 'Fixture checkout failed' }
-          foreach ($item in $expectedBlobs.GetEnumerator()) {
-            if ((git rev-parse "HEAD:$($item.Key)").Trim() -cne $item.Value) { throw "Unexpected diagnostic blob: $($item.Key)" }
-          }
-          if ((git rev-parse 'HEAD:src/ui/dashboard_page.rs').Trim() -cne '175f8de7aa4d62d15901a440b755854aa4a9f65b') { throw 'Dashboard product mismatch' }
-          "HARBOR_FIXTURE_SOURCE=$fixture" | Add-Content -LiteralPath $env:GITHUB_ENV
-          "Internal synthetic diagnostic only: Test36 product $product, separate fixture $fixture. Not release or live-data evidence." | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-      - run: rustup update stable
-      - name: Validate and build the synthetic-only fixture executable
-        if: ${{ env.HARBOR_FIXTURE_SOURCE != '' }}
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $env:CARGO_TERM_COLOR = 'never'
-          $env:GITHUB_SHA = $env:HARBOR_FIXTURE_SOURCE
-          if ($env:HARBOR_BUILD_TAG -or $env:HARBOR_PACKAGE_SOURCE) { throw 'A release identity is not allowed for the diagnostic artifact' }
-          $log = Join-Path $env:RUNNER_TEMP 'harbor-console-fixture-tests.log'
-          & cargo +stable test --locked --features fixture-frame-export --bin fag-console 'fixture_capture::tests::' 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -FilePath $log
-          if ($LASTEXITCODE -ne 0) { throw 'Fixture feature tests failed' }
-          $lines = Get-Content -LiteralPath $log
-          foreach ($test in @('fixed_fixture_arguments_are_strict','output_path_accepts_only_fresh_adjacent_directory','frame_oracle_rejects_blank_or_wrong_geometry','fixture_identity_request_is_exact_and_compile_time_only','fixture_fit_preserves_logical_size_within_physical_monitor_budget','fixture_geometry_requires_settled_scale_and_native_pixels','fixture_input_guard_keeps_only_native_screenshot_receipts','key_fixture_dense_case_has_eight_keys_and_preserves_sparse_backdrop')) {
-            if (@($lines | Where-Object { $_ -cmatch ('^test fixture_capture::tests::' + [regex]::Escape($test) + ' \.\.\. ok$') }).Count -ne 1) {
-              throw "Missing exact fixture regression: $test"
-            }
-          }
-          cargo +stable build --locked --release --features fixture-frame-export
-          if ($LASTEXITCODE -ne 0) { throw 'Fixture feature build failed' }
-          $expectedLabel = "v0.1.2-test.$env:GITHUB_RUN_ID$($env:GITHUB_RUN_ATTEMPT.PadLeft(4,'0'))"
-          $dest = New-Item -ItemType Directory -Path fixture-dist
-          $exe = Join-Path $dest.FullName 'fag-console-fixture.exe'
-          Copy-Item -LiteralPath target/release/fag-console.exe -Destination $exe
-          $bytes = [IO.File]::ReadAllBytes($exe)
-          if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4d -or $bytes[1] -ne 0x5a) { throw 'Fixture executable is not a PE' }
-          $pe = [BitConverter]::ToInt32($bytes,60)
-          if ($pe -lt 64 -or $pe -gt ($bytes.Length-26) -or [BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or
-              [BitConverter]::ToUInt16($bytes,$pe+4) -ne 0x8664 -or [BitConverter]::ToUInt16($bytes,$pe+24) -ne 0x20b) { throw 'Fixture executable is not Windows x64 PE32+' }
-          # Release optimization need not leave string comparison operands as
-          # contiguous PE bytes. Query the exact freshly built executable.
-          $start = [Diagnostics.ProcessStartInfo]::new()
-          $start.FileName = $exe
-          $start.ArgumentList.Add('--fixture-build-identity')
-          $start.WorkingDirectory = $dest.FullName
-          $start.UseShellExecute = $false
-          $start.RedirectStandardOutput = $true
-          $child = [Diagnostics.Process]::Start($start)
-          try {
-            if (!$child.WaitForExit(5000)) {
-              if (!$child.HasExited) { $child.Kill() }
-              throw 'Fixture build identity probe timed out'
-            }
-            if ($child.ExitCode -ne 0) { throw 'Fixture build identity probe failed' }
-            $seen = $child.StandardOutput.ReadToEnd()
-          } finally { $child.Dispose() }
-          if ($seen.Length -lt 1 -or $seen.Length -gt 1024) { throw 'Invalid fixture identity output size' }
-          $identity = ConvertFrom-Json -InputObject $seen -AsHashtable -ErrorAction Stop
-          if ($identity -isnot [System.Collections.IDictionary] -or
-              $identity.Count -ne 5 -or (Compare-Object @($identity.Keys) @('schema','synthetic_only','build_version','build_sha','fixture_command') -CaseSensitive) -or
-              $identity.schema -isnot [string] -or $identity.schema -cne 'harbor-console-fixture-build-v1' -or
-              $identity.synthetic_only -isnot [bool] -or !$identity.synthetic_only -or
-              $identity.build_version -isnot [string] -or $identity.build_version -cne $expectedLabel -or
-              $identity.build_sha -isnot [string] -or $identity.build_sha -cne $env:HARBOR_FIXTURE_SOURCE -or
-              $identity.fixture_command -isnot [string] -or $identity.fixture_command -cne '--fixture-frame-export') {
-            throw 'Unexpected runtime fixture build identity'
-          }
-          "Verified internal synthetic runtime identity: $($identity.build_version) / $($identity.build_sha)" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-          # No arguments: must exit 2 promptly and never start the normal app.
-          $proc = Start-Process -FilePath $exe -WorkingDirectory $dest.FullName -WindowStyle Hidden -PassThru
-          try {
-            if (!$proc.WaitForExit(5000)) { if (!$proc.HasExited) { $proc.Kill() }; throw 'Fixture artifact entered an unexpected app mode' }
-            if ($proc.ExitCode -ne 2) { throw 'Fixture artifact did not reject absent arguments' }
-          } finally { $proc.Dispose() }
-          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  fag-console-fixture.exe" | Set-Content -Encoding ascii (Join-Path $dest.FullName 'SHA256SUMS.txt')
-          $env:HARBOR_FIXTURE_SOURCE | Set-Content -Encoding ascii (Join-Path $dest.FullName 'SOURCE.txt')
-          $expectedLabel | Set-Content -Encoding ascii (Join-Path $dest.FullName 'BUILD_LABEL.txt')
-          'Internal synthetic diagnostic only; not a portable release or update asset.' | Set-Content -Encoding ascii (Join-Path $dest.FullName 'DIAGNOSTIC_ONLY.txt')
-          Copy-Item -LiteralPath LICENSE -Destination $dest.FullName
-      - uses: actions/upload-artifact@v4
-        if: ${{ env.HARBOR_FIXTURE_SOURCE != '' }}
-        with:
-          name: harbor-console-fixture-frame-${{ github.run_id }}-windows-x64-internal
-          path: fixture-dist/
-          if-no-files-found: error
-          retention-days: 7

@@ -3913,8 +3913,28 @@ mod hourly_token_tests {
             layout::text_in(&frame.shapes,"1,266,000,000",Some(requests));
             layout::text_in(&frame.shapes,&i18n::tf("{} 次成功",&[&fmt_num(usage.summary.success)]),Some(requests));
             layout::text_in(&frame.shapes,"1,000",Some(errors));
-            // Mini chart plots error counts; the label is explicit.
-            layout::text_in(&frame.shapes,hourly_tr("错误数","Errors"),Some(rate));
+        }
+        // The explicit error-count mini-chart label lives only in the
+        // reference KPI wall, not the legacy metric_grid above; assert it
+        // against the actual reference_kpis render, inside its own card.
+        let snap=Snapshot::default();
+        let history=crate::gateway::UsageHistory::new(crate::kernel::repaint::repaint_fn(||{}));
+        for dark in [false,true] {
+            for (width,height) in [(1600.0,1000.0),(900.0,560.0)] {
+                let ctx=egui::Context::default();
+                theme::apply_light(&ctx);
+                theme::set_graphite(&ctx,dark);
+                let frame=ctx.run_ui(egui::RawInput {
+                    screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(width,height))),
+                    ..Default::default()
+                },|ui| g::scope(ui,|ui| reference_kpis(ui,Some(&usage),&snap,&history,DashboardRange::Day)));
+                let rate=layout::card(&frame.shapes,i18n::t("成功率"),dark);
+                layout::text_in(&frame.shapes,">99.9%",Some(rate));
+                layout::text_in(&frame.shapes,"1,000",Some(rate));
+                // Mini chart plots error counts; the label is explicit and
+                // visible inside the success-rate card, not only on hover.
+                layout::text_in(&frame.shapes,hourly_tr("错误数","Errors"),Some(rate));
+            }
         }
     }
 

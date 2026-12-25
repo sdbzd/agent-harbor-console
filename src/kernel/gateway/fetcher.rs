@@ -365,12 +365,17 @@ impl UsageHistory {
         }
     }
     pub fn ensure_analytics(&mut self, base: &str) {
+        // Month/Year activity reads the shared year cache; entering
+        // Analytics directly must populate it too (same 300s TTL as
+        // the dashboard, no duplicate polling).
+        self.year.ensure_every(base, super::api::fetch_usage_year, Duration::from_secs(300));
         self.analytics_lifetime.ensure(base, super::api::fetch_analytics_lifetime);
         self.model_week.ensure_every(base, super::api::fetch_model_usage_week, Duration::from_secs(60));
         self.week.ensure(base, super::api::fetch_usage_week);
         self.hours.ensure(base, super::api::fetch_usage_hours);
     }
     pub fn force_analytics(&mut self, base: &str) {
+        self.year.force(base, super::api::fetch_usage_year);
         self.analytics_lifetime.force(base, super::api::fetch_analytics_lifetime);
         self.model_week.force(base, super::api::fetch_model_usage_week);
         self.week.force(base, super::api::fetch_usage_week);
@@ -430,6 +435,29 @@ mod tests {
         assert!(h.analytics_lifetime.loaded_at.is_none());
         assert!(h.analytics_lifetime.err.is_none());
         assert!(!h.analytics_lifetime.loading);
+    }
+
+    #[test]
+    fn analytics_entry_populates_shared_year_cache_within_ttl() {
+        let mut h = UsageHistory::new(crate::kernel::repaint::repaint_fn(|| {}));
+        // Direct entry into Analytics starts the shared year fetch.
+        h.ensure_analytics("http://127.0.0.1:9");
+        assert!(h.year.loading, "direct analytics entry must fetch year");
+        // Manual refresh coalesces behind the in-flight year read.
+        h.force_analytics("http://127.0.0.1:9");
+        assert!(h.year.pending.is_some(), "refresh must queue one year reload");
+        // Month -> Year within the 300s TTL reuses the cache, no refetch.
+        h.year.loading = false;
+        h.year.pending = None;
+        h.year.last_finished = Some(Instant::now() - Duration::from_secs(60));
+        h.ensure_analytics("http://127.0.0.1:9");
+        assert!(!h.year.loading, "fresh year cache must be reused");
+        // Past the TTL the next ensure refetches exactly once.
+        h.year.last_finished = Some(Instant::now() - Duration::from_secs(301));
+        h.ensure_analytics("http://127.0.0.1:9");
+        assert!(h.year.loading, "stale year cache must refetch");
+        h.ensure_analytics("http://127.0.0.1:9");
+        assert!(h.year.pending.is_none(), "ensure must not duplicate polling");
     }
 
     #[test]

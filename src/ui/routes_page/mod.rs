@@ -807,3 +807,37 @@ mod responsive_route_layout_tests {
     }
 
 }
+
+// Synthetic native screenshot entry; not compiled in product builds.
+// This explicitly constructs the same production local-editor state without
+// ConfigIo::default(), so even temporary discovery cannot inspect user paths.
+#[cfg(all(windows, feature = "fixture-frame-export"))]
+pub(crate) fn fixture_state(tab: usize, io: ConfigIo) -> RoutesUi {
+    RoutesUi { tab, io, search: String::new(), open: Default::default(),
+        cfg: None, gm: None, local: None, cfg_stamp: None, group_stamp: None }
+}
+
+#[cfg(all(windows, feature = "fixture-frame-export"))]
+pub(crate) fn fixture_route_editor(ui: &mut Ui, snap: &Snapshot, dir: &std::path::Path,
+    group: bool) -> bool
+{
+    let mut rui = fixture_state(0, ConfigIo::new(dir));
+    if rui.enter_local_editor().is_err() { return false; }
+    let Some(scope) = rui.local.as_ref() else { return false; };
+    let revision = scope.revision;
+    if group {
+        let mut manager = GroupMgr::load(&scope.io);
+        let Some(row) = manager.groups.iter().find(|g| g.name == "fixture-group") else { return false; };
+        manager.edit = Some(Box::new(GroupEdit::of_group(row)));
+        rui.gm = Some(manager);
+        rui.group_stamp = Some(revision);
+    } else {
+        let cfg = RouteCfg::load(&scope.io);
+        if cfg.error.is_some() { return false; }
+        rui.cfg = Some(CfgDraft::new(cfg, &scope.io));
+        rui.cfg_stamp = Some(revision);
+    }
+    let action = show(ui, snap, None, None, None, None, &mut rui);
+    matches!(action, RoutesAction::None) && rui.local_editor_active() &&
+        if group { rui.gm.as_ref().is_some_and(|m| m.edit.is_some()) } else { rui.cfg.is_some() }
+}

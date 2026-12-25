@@ -3213,10 +3213,12 @@ mod hourly_token_tests {
                         let _=show(ui,&snap,Some(&usage),&history,false,None,None,None,None,&mut range,&mut heat,None);
                     });
                     let cards=&frame.shapes;
-                    // The shared KPI column policy must preserve the full numeric
-                    // value in the real Dashboard, not only in isolated widgets.
+                    // Wide reference cards show compact values with the exact
+                    // value attached to the hover region; the legacy tall
+                    // narrow layout continues to display the full count.
                     let requests_kpi=layout::card(cards,i18n::t("请求数"),dark);
-                    layout::text_in(cards,"1,303,000,000",Some(requests_kpi));
+                    assert_eq!(kpi_abbreviation("1,303,000,000").as_deref(),Some("1.3B"));
+                    layout::text_in(cards,if paired {"1.3B"}else{"1,303,000,000"},Some(requests_kpi));
                     let overview=layout::card(cards,if paired {hourly_tr("Token 趋势","Token trend")}else{i18n::t("今日 Token 构成")},dark);
                     let models=layout::card(cards,i18n::t("模型分布"),dark);
                     let channel=layout::card(cards,i18n::t("渠道健康"),dark);

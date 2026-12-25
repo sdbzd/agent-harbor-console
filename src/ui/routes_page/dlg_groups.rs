@@ -629,16 +629,24 @@ fn dlg_confirm_del(
                 });
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                if skin::primary_button(ui, i18n::t("删除")).clicked() {
-                    yes = true;
-                }
-                if skin::outline_button(ui, i18n::t("取消")).clicked() {
-                    no = true;
-                }
+                // 删除不可逆：与删 Key 共用危险确认组件（首帧焦点取消、Esc 优先）
+                let identity = format!("{:?}/{}", kind, name);
+                let choice = crate::dialogs::danger_confirm_buttons(
+                    ui, Id::new("dlg_group_del"), i18n::t("删除"), &identity);
+                yes = choice.delete;
+                no = choice.cancel;
             });
         }));
     if resp.should_close() {
+        // Esc/遮罩关闭恒取消，优先于同帧任何删除激活；
+        // 并清焦点初始化标记，同对象再开必须重新初始化到「取消」
         no = true;
+        yes = false;
+        crate::dialogs::danger_reset_focus(ui.ctx(), Id::new("dlg_group_del"));
+    }
+    // 取消总优先（不止 Esc）：同帧取消与删除同时触发也只取消
+    if no {
+        yes = false;
     }
     if yes {
         let mut keys=kind.path().to_vec(); keys.push(name);

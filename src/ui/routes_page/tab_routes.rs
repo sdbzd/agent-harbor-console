@@ -48,8 +48,16 @@ pub(super) fn tab_routes(
     ui.add_space(10.0);
 
     if filtered.is_empty() {
+        // 未读取 ≠ 已知空 ≠ 筛选空；config.yaml 本地配置 ≠ 运行态
+        let msg = if routes.is_none() {
+            i18n::t("尚未读取运行态路由（未知，不等于为空）。本地 config.yaml 不代表运行态已生效。")
+        } else if list.is_empty() {
+            i18n::t("运行态已知暂无路由。检查 config.yaml 的 routes 是本地配置，生效需网关重新加载后确认。")
+        } else {
+            i18n::t("筛选无匹配路由。清空上方筛选即可查看全部运行态路由。")
+        };
         skin::card(ui, |ui| {
-            skin::muted(ui, i18n::t("暂无路由"));
+            skin::muted(ui, msg);
         });
         return;
     }

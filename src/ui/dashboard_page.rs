@@ -528,63 +528,56 @@ fn reference_kpis(ui:&mut Ui,usage:Option<&UsageView>,snap:&Snapshot,
             let graph_h=if short {19.0}else{28.0};
             let graph=Rect::from_min_max(Pos2::new(inner.left(),inner.bottom()-graph_h),inner.right_bottom());
             let body=Rect::from_min_max(inner.left_top(),Pos2::new(inner.right(),graph.top()-3.0));
-            {
-                let mut child=ui.new_child(egui::UiBuilder::new().max_rect(body).layout(Layout::top_down(Align::Min)));
-                let ui=&mut child;
-                ui.set_clip_rect(ui.clip_rect().intersect(body));
-                ui.spacing_mut().item_spacing.y=2.0;
-                if i<3 {
-                    let index=[1,3,0][i];
-                    let label=[i18n::t("请求数"),i18n::t("成功率"),i18n::t("总 Token")][i];
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(label).size(12.0).strong());
-                        if short && i==1 {
-                            if let Some(a)=u.as_ref() {
-                                ui.add(egui::Label::new(RichText::new(format!("{} {}",i18n::t("错误"),a[2].1)).size(10.0).color(ink(ui,a[2].3))).truncate()).on_hover_text(&a[2].1);
+            // Use measured painted slots instead of a horizontal Layout whose
+            // minimum interact height can exceed the clipped text body.
+            let title_h=18.0;
+            let value_h=if short {body.height()-title_h}else{34.0};
+            let title=Rect::from_min_size(body.min,Vec2::new(body.width(),title_h));
+            let value=Rect::from_min_size(Pos2::new(body.left(),title.bottom()),Vec2::new(body.width(),value_h));
+            let sub=Rect::from_min_max(Pos2::new(body.left(),value.bottom()),body.max);
+            if i<3 {
+                let index=[1,3,0][i];
+                let label=[i18n::t("请求数"),i18n::t("成功率"),i18n::t("总 Token")][i];
+                let label_rect=if short && i==1 {Rect::from_min_size(title.min,Vec2::new(title.width()*0.4,title.height()))}else{title};
+                reference_kpi_text(ui,label_rect,label,12.0,false,ink(ui,TEXT));
+                if let Some(a)=u.as_ref() {
+                    let (_,number,secondary,_)=&a[index];
+                    reference_kpi_text(ui,value,number,if short {23.0}else{35.0},true,ink(ui,TEXT));
+                    ui.interact(value,ui.id().with(("reference_kpi_value",i)),Sense::hover()).on_hover_text(number);
+                    if i==1 {
+                        let error_rect=if short {Rect::from_min_max(Pos2::new(label_rect.right(),title.top()),title.max)}else{sub};
+                        let left=Rect::from_min_size(error_rect.min,Vec2::new(error_rect.width()*0.27,error_rect.height()));
+                        reference_kpi_text(ui,left,i18n::t("错误"),11.0,false,ink(ui,TEXT_MUTED));
+                        reference_kpi_text(ui,Rect::from_min_max(Pos2::new(left.right(),left.top()),error_rect.max),&a[2].1,12.0,true,ink(ui,a[2].3));
+                    }else if !short && i==0 && !secondary.is_empty() {
+                        reference_kpi_text(ui,sub,secondary,12.0,false,ink(ui,TEXT_MUTED));
+                    }else if !short && i==2 && range==DashboardRange::Day {
+                        if let Some(v)=usage {
+                            let pairs=[(i18n::t("上游实报"),fmt_num(v.summary.reported_tokens)),(i18n::t("本地估算"),fmt_num(v.summary.estimated_tokens))];
+                            for (j,(label,number)) in pairs.iter().enumerate() {
+                                let x=sub.left()+sub.width()*j as f32/2.0;
+                                let w=sub.width()/2.0;
+                                reference_kpi_text(ui,Rect::from_min_size(Pos2::new(x,sub.top()),Vec2::new(w*0.38,sub.height())),label,11.0,false,ink(ui,TEXT_MUTED));
+                                reference_kpi_text(ui,Rect::from_min_size(Pos2::new(x+w*0.38,sub.top()),Vec2::new(w*0.62,sub.height())),number,12.0,true,ink(ui,TEXT));
                             }
                         }
-                    });
-                    if let Some(a)=u.as_ref(){
-                        let (_,value,sub,_)=&a[index];
-                        ui.horizontal(|ui| {
-                            let font_size=if short {23.0}else{35.0};
-                            let font=egui::FontId::monospace(font_size);
-                            let need=ui.painter().layout_no_wrap(value.clone(),font,ink(ui,TEXT)).size().x;
-                            let adjusted=(font_size*ui.available_width()/need.max(1.0)).min(font_size).max(12.0);
-                            ui.label(RichText::new(value).monospace().size(adjusted).strong()).on_hover_text(value);
-                        });
-                        if i==1 && !short {
-                            ui.horizontal(|ui| {
-                                ui.label(i18n::t("错误"));
-                                ui.label(RichText::new(&a[2].1).color(ink(ui,a[2].3)).monospace().strong());
-                            });
-                        }else if !sub.is_empty() && !short && i!=2 {muted(ui,sub);}
-                        if i==2 && range==DashboardRange::Day && !short {
-                            if let Some(v)=usage {
-                                ui.horizontal_wrapped(|ui| {
-                                    muted(ui,i18n::t("上游实报"));
-                                    ui.label(RichText::new(fmt_num(v.summary.reported_tokens)).monospace().small());
-                                    muted(ui,i18n::t("本地估算"));
-                                    ui.label(RichText::new(fmt_num(v.summary.estimated_tokens)).monospace().small());
-                                });
-                            }
-                        }
-                    }else {muted(ui,"—");}
-                } else if snap.ok {
-                    ui.label(RichText::new(hourly_tr("健康渠道","Healthy channels")).size(12.0).strong());
-                    let resource_hint=gateway_cards(snap).iter().map(|(label,value,_,_)|format!("{label} {value}")).collect::<Vec<_>>().join(" · ");
-                    ui.label(RichText::new(format!("{} / {}",snap.healthy_count(),snap.providers.len())).monospace().size(if short {23.0}else{35.0}).strong()).on_hover_text(resource_hint);
-                    if !short {
-                        ui.horizontal_wrapped(|ui| {
-                            for (label,value,sub,_) in gateway_cards(snap) {
-                                ui.label(RichText::new(label).small().color(ink(ui,TEXT_MUTED)));
-                                ui.label(RichText::new(value).monospace().small().strong()).on_hover_text(sub);
-                            }
-                        });
                     }
-                } else {
-                    muted(ui,i18n::t("当前网关状态未确认"));
+                }else{reference_kpi_text(ui,value,"—",20.0,true,ink(ui,TEXT_MUTED));}
+            }else if snap.ok {
+                reference_kpi_text(ui,title,hourly_tr("健康渠道","Healthy channels"),12.0,false,ink(ui,TEXT));
+                reference_kpi_text(ui,value,&format!("{} / {}",snap.healthy_count(),snap.providers.len()),if short {23.0}else{35.0},true,ink(ui,TEXT));
+                let resources=gateway_cards(snap);
+                ui.interact(value,ui.id().with("reference_health_resources"),Sense::hover()).on_hover_text(resources.iter().map(|(label,v,_,_)|format!("{label} {v}")).collect::<Vec<_>>().join(" · "));
+                if !short {
+                    for (j,(label,number,_,_)) in resources.iter().enumerate() {
+                        let w=sub.width()/4.0;
+                        let x=sub.left()+w*j as f32;
+                        reference_kpi_text(ui,Rect::from_min_size(Pos2::new(x,sub.top()),Vec2::new(w*0.53,sub.height())),label,11.0,false,ink(ui,TEXT_MUTED));
+                        reference_kpi_text(ui,Rect::from_min_size(Pos2::new(x+w*0.53,sub.top()),Vec2::new(w*0.47,sub.height())),number,12.0,true,ink(ui,TEXT));
+                    }
                 }
+            }else{
+                reference_kpi_text(ui,title,i18n::t("当前网关状态未确认"),12.0,false,ink(ui,TEXT_MUTED));
             }
             let mut footer=ui.new_child(egui::UiBuilder::new().max_rect(graph).layout(Layout::top_down(Align::Min)));
             footer.set_clip_rect(footer.clip_rect().intersect(graph));
@@ -597,6 +590,21 @@ fn reference_kpis(ui:&mut Ui,usage:Option<&UsageView>,snap:&Snapshot,
         }
     });
     ui.add_space(if short {3.0}else{7.0});
+}
+
+// Exact text bounds are measured using the active theme's font atlas.
+fn reference_kpi_text(ui:&Ui,r:Rect,text:&str,size:f32,mono:bool,color:Color32) {
+    if r.width()<=2.0 || r.height()<=2.0 || text.is_empty(){return;}
+    let p=ui.painter_at(r);
+    let font=|s|if mono {egui::FontId::monospace(s)}else{egui::FontId::proportional(s)};
+    let mut g=p.layout_no_wrap(text.to_owned(),font(size),color);
+    let mut fitted=size;
+    while (g.size().x>r.width()-1.0 || g.size().y>r.height()-1.0) && fitted>5.0 {
+        fitted=(fitted*0.88).max(5.0);
+        g=p.layout_no_wrap(text.to_owned(),font(fitted),color);
+    }
+    let pos=Pos2::new(r.left(),r.center().y-g.size().y/2.0);
+    p.galley(pos,g,color);
 }
 
 fn reference_health_bar(ui:&mut Ui,snap:&Snapshot,height:f32) {

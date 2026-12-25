@@ -834,7 +834,11 @@ fn reference_activity_summary(ui:&mut Ui,history:&crate::gateway::UsageHistory,
                 (hourly_tr("未变化/失败","Unchanged/failed"),fmt_num(r.unchanged_or_failed)),
                 (hourly_tr("节省字符","Saved chars"),fmt_num(r.saved_chars)),
                 (hourly_tr("耗时","Elapsed"),format!("{:.1}s",r.elapsed_ms as f64/1000.0))
-            ] {muted(ui,label);ui.label(RichText::new(value).small().monospace());}
+            ] {
+                muted(ui,label);
+                let display=kpi_abbreviation(&value).unwrap_or_else(||value.clone());
+                ui.label(RichText::new(display).small().monospace()).on_hover_text(value);
+            }
         });
     }
 }
@@ -881,6 +885,13 @@ fn reference_key_summary(ui:&mut Ui,snap:&Snapshot) {
 fn reference_anomaly_panel(ui:&mut Ui,snap:&Snapshot,alert:Option<&BreakerAlert>,
     live:Option<crate::ui::live_flow_page::LivePreview>,rtk:Option<&RtkView>) {
     section_card(ui,|ui| {
+        // The seven exception rows and both metric rows must coexist in
+        // the fixed-height reference card. Do not inherit tall button rows.
+        let short=short_surface(ui);
+        if !short {
+            ui.spacing_mut().interact_size.y=16.0;
+            ui.spacing_mut().item_spacing.y=2.0;
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(hourly_tr("异常待处理","Exceptions")).size(15.0).strong());
             if snap.ok {
@@ -898,13 +909,12 @@ fn reference_anomaly_panel(ui:&mut Ui,snap:&Snapshot,alert:Option<&BreakerAlert>
                 ui.horizontal(|ui| {
                     let (state,color)=provider_status_meta(&p.computed_status);
                     status_dot(ui,ink(ui,color));
-                    ui.add(Label::new(RichText::new(&p.name).strong()).truncate()).on_hover_text(&p.name);
+                    ui.add(Label::new(RichText::new(&p.name).size(if short{14.0}else{12.0}).strong()).truncate()).on_hover_text(&p.name);
                     ui.with_layout(Layout::right_to_left(Align::Center),|ui| {ui.colored_label(ink(ui,color),state);});
                 });
             }
             if rows.len()>limit && !short_surface(ui) {muted(ui,&format!("{} {}",hourly_tr("另有异常","More exceptions"),rows.len()-limit));}
         }
-        if !short_surface(ui) {if let Some(a)=alert {breaker_alert_disclosure(ui,a,ink(ui,if a.open.is_empty(){AMBER}else{RED}));}}
         if let Some(l)=live {
             ui.separator();
             let metrics=[
@@ -927,6 +937,15 @@ fn reference_anomaly_panel(ui:&mut Ui,snap:&Snapshot,alert:Option<&BreakerAlert>
             muted(ui,&format!("{} {:.1}s",hourly_tr("采样年龄","Sample age"),l.age_ms as f64/1000.0));
             if l.dropped>0 {muted(ui,&format!("{} {}",hourly_tr("丢弃记录","Dropped records"),l.dropped));}
         }
+        // Expanding circuit details must not cover any live metric. Keep
+        // the existing disclosure reachable via a bounded internal scroll.
+        if !short {if let Some(a)=alert {
+            let height=ui.available_height().max(18.0);
+            egui::ScrollArea::vertical().id_salt("reference_breaker_details").max_height(height)
+                .auto_shrink([false,true]).show(ui,|ui| {
+                    breaker_alert_disclosure(ui,a,ink(ui,if a.open.is_empty(){AMBER}else{RED}));
+                });
+        }}
         if rtk.is_some() {
             ui.separator();
             rtk_card_body(ui,rtk);
@@ -1777,8 +1796,10 @@ fn dense_channel_row_stats(ui:&mut Ui,p:&crate::gateway::ProviderView,row_height
             let name_w=(ui.available_width()-req_w-extra-status_w-gap*2.0).max(36.0);
             dashboard_aligned_cell(ui,name_w,row_height,false,Label::new(RichText::new(&p.name).strong()).truncate()).on_hover_text(&p.name);
             dashboard_aligned_cell(ui,status_w,row_height,false,Label::new(RichText::new(status).color(color)).truncate());
-            dashboard_aligned_cell(ui,req_w,row_height,true,Label::new(RichText::new(number(requests)).monospace().size(11.0)))
-                .on_hover_text(hourly_tr("渠道归属请求：返回模型记录的部分合计","Attributed requests: partial total of returned model rows"));
+            let exact=number(requests);
+            let display=kpi_abbreviation(&exact).unwrap_or_else(||exact.clone());
+            dashboard_aligned_cell(ui,req_w,row_height,true,Label::new(RichText::new(display).monospace().size(11.0)))
+                .on_hover_text(format!("{}\n{}",hourly_tr("渠道归属请求：返回模型记录的部分合计","Attributed requests: partial total of returned model rows"),exact));
             if extended {
                 dashboard_aligned_cell(ui,62.0,row_height,true,Label::new(RichText::new(number(active)).monospace().size(11.0)))
                     .on_hover_text(hourly_tr("当前运行态 Key 租约；缺字段不合计","Current runtime Key leases; unknown if any key is missing"));
@@ -3462,7 +3483,7 @@ mod hourly_token_tests {
                     let request=layout::card(&desktop.shapes,i18n::t("请求数"),dark);
                     assert!((supplier.top()-request.top()).abs()<2.0,"wide KPI and resources did not share row");
                 }
-                for label in ["403,000,000","303,000,000","1,303,000,000","1.5s"] {
+                for label in ["403M","303M","1.3B","1.5s"] {
                     layout::text(&desktop.shapes,label);
                 }
                 if !ok {
@@ -3483,6 +3504,40 @@ mod hourly_token_tests {
                 assert_eq!(exists(&desktop,i18n::t("供应商")),if ok {1}else{0});
                 let narrow=render(900.0,1100.0,Vec::new());
                 assert_eq!(exists(&narrow,rtk_name),0,"narrow group reopened after resize");
+            }
+        }
+    }
+
+    #[test]
+    fn reference_anomaly_seven_rows_and_all_six_metrics_fit_fixed_card() {
+        use super::compact_layout_test_support as layout;
+        let snap=Snapshot {ok:true,providers:(0..7).map(|i|crate::gateway::ProviderView {
+            name:format!("exception-fixture-{i}"),
+            computed_status:(if i<2{"unhealthy"}else if i<4{"exhausted"}else{"degraded"}).into(),
+            ..Default::default()
+        }).collect(),..Default::default()};
+        let live=crate::ui::live_flow_page::LivePreview {
+            active_requests:103,waiting_requests:104,active_useful_output_observed:105,
+            downstream_recent:106,sample_first_data_p95_ms:Some(107),failed_requests_retained:108,
+            age_ms:700,..Default::default()
+        };
+        let alert=BreakerAlert{open:vec![("fixture-circuit".into(),2)],half_open:vec![]};
+        for dark in [false,true] {
+            let ctx=egui::Context::default();
+            theme::apply_light(&ctx);
+            theme::set_graphite(&ctx,dark);
+            let frame=ctx.run_ui(egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(1600.0,1000.0))),..Default::default()},|ui| {
+                reference_lane(ui,500.0,338.0,|ui| reference_anomaly_panel(ui,&snap,Some(&alert),Some(live),None));
+            });
+            let card=layout::card(&frame.shapes,hourly_tr("异常待处理","Exceptions"),dark);
+            for i in 0..7 {layout::text_in(&frame.shapes,&format!("exception-fixture-{i}"),Some(card));}
+            for (cn,en,value) in [
+                ("采样在途","Sample active","103"),("等待态","Waiting","104"),
+                ("有效输出","Useful output","105"),("下游入队","Enqueue","106"),
+                ("采样首包P95","Sample first data P95","107ms"),("保留失败","Retained failures","108")
+            ] {
+                layout::text_in(&frame.shapes,hourly_tr(cn,en),Some(card));
+                layout::text_in(&frame.shapes,value,Some(card));
             }
         }
     }

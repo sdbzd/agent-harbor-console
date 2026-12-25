@@ -17,18 +17,18 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $clean = '2d6e6d27f9d37bfbdd7b39fe6f52ab5bb2bbfecf'
+          $clean = '4344160d3f64907df1ec03195220705fc99161df'
           $base = 'ef28dc0ed25bf715bdb02e78f68afce3783b3e7f'
           $head = (git rev-parse HEAD).Trim()
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
-          if ($parents.Count -ne 3 -or $parents[1] -cne '4dd7ed93f4a0da28ccccf908c85b732716ff627d' -or $parents[2] -cne $clean -or $head -cne '${{ github.event.pull_request.head.sha }}') { throw 'Wrapper lineage mismatch' }
-          if ((git rev-parse "$clean^").Trim() -cne '20d516c57c5e9e53c1c9e3d1689329361e421a96' -or (git rev-parse "$clean^{tree}").Trim() -cne 'babd98cc0580c2a08b3eacdfdb2b9190ba34a395') { throw 'Clean lineage mismatch' }
+          if ($parents.Count -ne 3 -or $parents[1] -cne '7af244fbe6fab146d57901cf814ce77242cfbb9a' -or $parents[2] -cne $clean -or $head -cne '${{ github.event.pull_request.head.sha }}') { throw 'Wrapper lineage mismatch' }
+          if ((git rev-parse "$clean^").Trim() -cne '2d6e6d27f9d37bfbdd7b39fe6f52ab5bb2bbfecf' -or (git rev-parse "$clean^{tree}").Trim() -cne 'bd4fce2084ea05e4aab3b69445cf499281f40a51') { throw 'Clean lineage mismatch' }
           $only = @(git diff --name-only $clean $head)
           if ($only.Count -ne 1 -or $only[0] -cne '.github/workflows/ci.yml') { throw 'Wrapper contains unrelated changes' }
           $changed = @(git diff --name-only $base $clean)
           $expected = @('src/ui/dashboard_page.rs')
           if ($changed.Count -ne $expected.Count -or @(Compare-Object ($changed | Sort-Object) ($expected | Sort-Object) -CaseSensitive).Count -ne 0) { throw 'Unexpected product scope' }
-          if ((git rev-parse "$clean`:src/ui/dashboard_page.rs").Trim() -cne '0612757470d2de9260c149856aa43739da522b73') { throw 'Unexpected blob src/ui/dashboard_page.rs' }
+          if ((git rev-parse "$clean`:src/ui/dashboard_page.rs").Trim() -cne 'fc409e8ded03ab17ee9ea7300985f8a86643ce42') { throw 'Unexpected blob src/ui/dashboard_page.rs' }
           if ((git rev-parse "$clean`:src/ui/keys_page.rs").Trim() -cne '757c65155b506d8db0dde55cb0c75b1d87bd1dff') { throw 'Unexpected blob src/ui/keys_page.rs' }
           if ((git rev-parse "$clean`:src/ui/trace_page.rs").Trim() -cne '6fe594533e3154c532cdfe91e2d45e1bd366e925') { throw 'Unexpected blob src/ui/trace_page.rs' }
           if ((git rev-parse "$clean`:src/ui/routes_page/dlg_groups.rs").Trim() -cne '6d9655c27e44b68b5163e7531dbc94dee341e64b') { throw 'Unexpected blob src/ui/routes_page/dlg_groups.rs' }

@@ -130,16 +130,18 @@ fn refresh_button(ui: &mut Ui, label: &str) -> egui::Response {
 }
 
 fn segmented(ui: &mut Ui, labels: &[&str], active: usize) -> usize {
-    if !graphite(ui) { return widgets::segmented(ui, labels, active); }
+    let dark=graphite(ui);
+    let primary=if dark {g::TEXT}else{Color32::from_gray(32)};
+    let on_primary=if dark {g::CARD}else{Color32::WHITE};
     let mut selected = active;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         for (index, label) in labels.iter().enumerate() {
             let current = index == active;
             let control = egui::Button::new(RichText::new(*label).size(12.0)
-                    .color(if current { g::ON_ACCENT } else { g::TEXT_MUTED }))
-                .fill(if current { g::PRIMARY } else { g::CARD })
-                .stroke(Stroke::new(1.0, if current { g::PRIMARY } else { g::BORDER }))
+                    .color(if current { on_primary } else { ink(ui,TEXT_MUTED) }))
+                .fill(if current { primary } else if dark {g::CARD}else{CARD})
+                .stroke(Stroke::new(1.0, if current { primary } else { ink(ui,BORDER) }))
                 .min_size(Vec2::new(44.0, 28.0))
                 .corner_radius(CornerRadius::same(7));
             if ui.add(control).clicked() { selected = index; }
@@ -525,42 +527,50 @@ fn reference_kpis(ui:&mut Ui,usage:Option<&UsageView>,snap:&Snapshot,
             // Reserve the chart band before laying out labels, irrespective of
             // font metrics, long values, or the short-window breakpoint.
             let inner=r.shrink(if short {7.0}else{10.0});
-            let graph_h=if short {19.0}else{28.0};
+            let graph_h=if short {19.0}else{34.0};
             let graph=Rect::from_min_max(Pos2::new(inner.left(),inner.bottom()-graph_h),inner.right_bottom());
             let body=Rect::from_min_max(inner.left_top(),Pos2::new(inner.right(),graph.top()-3.0));
             // Use measured painted slots instead of a horizontal Layout whose
             // minimum interact height can exceed the clipped text body.
             let title_h=18.0;
-            let value_h=if short {body.height()-title_h}else{34.0};
+            let value_h=if short {(body.height()-title_h-14.0).max(16.0)}else{34.0};
             let title=Rect::from_min_size(body.min,Vec2::new(body.width(),title_h));
             let value=Rect::from_min_size(Pos2::new(body.left(),title.bottom()),Vec2::new(body.width(),value_h));
             let sub=Rect::from_min_max(Pos2::new(body.left(),value.bottom()),body.max);
             if i<3 {
                 let index=[1,3,0][i];
                 let label=[i18n::t("请求数"),i18n::t("成功率"),i18n::t("总 Token")][i];
-                let label_rect=if short && i==1 {Rect::from_min_size(title.min,Vec2::new(title.width()*0.4,title.height()))}else{title};
+                let label_rect=title;
                 reference_kpi_text(ui,label_rect,label,12.0,false,ink(ui,TEXT));
                 if let Some(a)=u.as_ref() {
                     let (_,number,secondary,_)=&a[index];
-                    reference_kpi_text(ui,value,number,if short {23.0}else{35.0},true,ink(ui,TEXT));
-                    ui.interact(value,ui.id().with(("reference_kpi_value",i)),Sense::hover()).on_hover_text(number);
+                    let display=if i==0 {kpi_abbreviation(number).unwrap_or_else(||number.clone())}else{number.clone()};
+                    let exact=if i==2 {usage.map(|v|fmt_num(v.summary.total_tokens)).unwrap_or_else(||number.clone())}else{number.clone()};
+                    reference_kpi_text(ui,value,&display,if short {23.0}else{35.0},true,ink(ui,TEXT));
+                    ui.interact(value,ui.id().with(("reference_kpi_value",i)),Sense::hover()).on_hover_text(exact);
                     if i==1 {
-                        let error_rect=if short {Rect::from_min_max(Pos2::new(label_rect.right(),title.top()),title.max)}else{sub};
+                        let error_rect=sub;
                         let left=Rect::from_min_size(error_rect.min,Vec2::new(error_rect.width()*0.27,error_rect.height()));
                         reference_kpi_text(ui,left,i18n::t("错误"),11.0,false,ink(ui,TEXT_MUTED));
                         reference_kpi_text(ui,Rect::from_min_max(Pos2::new(left.right(),left.top()),error_rect.max),&a[2].1,12.0,true,ink(ui,a[2].3));
-                    }else if !short && i==0 && !secondary.is_empty() {
-                        reference_kpi_text(ui,sub,secondary,12.0,false,ink(ui,TEXT_MUTED));
-                    }else if !short && i==2 && range==DashboardRange::Day {
+                    }else if i==0 && !secondary.is_empty() {
+                        let display=usage.map(|v| {let exact=fmt_num(v.summary.success);i18n::tf("{} 次成功",&[&kpi_abbreviation(&exact).unwrap_or(exact)])}).unwrap_or_else(||secondary.clone());
+                        reference_kpi_text(ui,sub,&display,11.0,false,ink(ui,TEXT_MUTED));
+                        ui.interact(sub,ui.id().with("reference_success_exact"),Sense::hover()).on_hover_text(secondary);
+                    }else if i==2 && range==DashboardRange::Day {
                         if let Some(v)=usage {
                             let pairs=[(i18n::t("上游实报"),fmt_num(v.summary.reported_tokens)),(i18n::t("本地估算"),fmt_num(v.summary.estimated_tokens))];
                             for (j,(label,number)) in pairs.iter().enumerate() {
                                 let x=sub.left()+sub.width()*j as f32/2.0;
                                 let w=sub.width()/2.0;
                                 reference_kpi_text(ui,Rect::from_min_size(Pos2::new(x,sub.top()),Vec2::new(w*0.38,sub.height())),label,11.0,false,ink(ui,TEXT_MUTED));
-                                reference_kpi_text(ui,Rect::from_min_size(Pos2::new(x+w*0.38,sub.top()),Vec2::new(w*0.62,sub.height())),number,12.0,true,ink(ui,TEXT));
+                                let metric=Rect::from_min_size(Pos2::new(x+w*0.38,sub.top()),Vec2::new(w*0.62,sub.height()));
+                                reference_kpi_text(ui,metric,&kpi_abbreviation(number).unwrap_or_else(||number.clone()),12.0,true,ink(ui,TEXT));
+                                ui.interact(metric,ui.id().with(("reference_token_exact",j)),Sense::hover()).on_hover_text(number);
                             }
                         }
+                    }else if i==2 {
+                        reference_kpi_text(ui,sub,secondary,11.0,false,ink(ui,TEXT_MUTED));
                     }
                 }else{reference_kpi_text(ui,value,"—",20.0,true,ink(ui,TEXT_MUTED));}
             }else if snap.ok {
@@ -568,7 +578,10 @@ fn reference_kpis(ui:&mut Ui,usage:Option<&UsageView>,snap:&Snapshot,
                 reference_kpi_text(ui,value,&format!("{} / {}",snap.healthy_count(),snap.providers.len()),if short {23.0}else{35.0},true,ink(ui,TEXT));
                 let resources=gateway_cards(snap);
                 ui.interact(value,ui.id().with("reference_health_resources"),Sense::hover()).on_hover_text(resources.iter().map(|(label,v,_,_)|format!("{label} {v}")).collect::<Vec<_>>().join(" · "));
-                if !short {
+                if short {
+                    let summary=resources.iter().take(3).map(|(label,number,_,_)|format!("{label} {number}")).collect::<Vec<_>>().join(" · ");
+                    reference_kpi_text(ui,sub,&summary,10.0,false,ink(ui,TEXT_MUTED));
+                }else {
                     for (j,(label,number,_,_)) in resources.iter().enumerate() {
                         let w=sub.width()/4.0;
                         let x=sub.left()+w*j as f32;
@@ -651,28 +664,33 @@ fn reference_kpi_sparkline(ui:&mut Ui,buckets:&[DashboardTrendBucket],kind:usize
         (lo,hi)
     }else{(0.0,ceiling.max(1.0))};
     p.line_segment([r.left_bottom(),r.right_bottom()],Stroke::new(1.0,ink(ui,BORDER)));
-    let mut previous=None;
-    let n=(buckets.len().saturating_sub(1)).max(1) as f32;
+    // A bucket is a discrete measurement, not an interpolated time sample.
+    // Draw its measured level for the full bucket width, with a vertical step
+    // only between two known adjacent buckets. Unknowns remain true gaps.
+    let n=buckets.len().max(1) as f32;
+    let step=r.width()/n;
+    let mut previous_y=None;
     for (i,b) in buckets.iter().enumerate(){
-        let point=get(b).map(|v|Pos2::new(r.left()+2.0+(r.width()-4.0)*i as f32/n,r.bottom()-2.0-(r.height()-4.0)*((v-lower)/(upper-lower)) as f32));
-        if let (Some(a),Some(z))=(previous,point){
-            p.add(egui::Shape::convex_polygon(vec![a,z,Pos2::new(z.x,r.bottom()),Pos2::new(a.x,r.bottom())],fill,Stroke::NONE));
-            p.line_segment([a,z],Stroke::new(1.8,color));
-        }else if let Some(z)=point {
-            p.circle_filled(z,1.6,color);
+        let left=r.left()+step*i as f32;
+        let right=(left+step).min(r.right());
+        let y=get(b).map(|v|r.bottom()-2.0-(r.height()-4.0)*((v-lower)/(upper-lower)) as f32);
+        if let Some(y)=y {
+            p.rect_filled(Rect::from_min_max(Pos2::new(left,y),Pos2::new(right,r.bottom())),0.0,fill);
+            p.line_segment([Pos2::new(left,y),Pos2::new(right,y)],Stroke::new(1.8,color));
+            if let Some(before)=previous_y {p.line_segment([Pos2::new(left,before),Pos2::new(left,y)],Stroke::new(1.8,color));}
         }
-        previous=point;
+        previous_y=y;
     }
     let scope=if kind==1 {format!("{} {:.3}%–{:.3}%",hourly_tr("局部纵轴","Local Y axis"),lower*100.0,upper*100.0)}
         else {format!("0 – {}",fmt_num(upper as u64))};
     let hint=if let Some(pos)=hit.hover_pos() {
-        let index=(((pos.x-r.left())/r.width()).clamp(0.0,1.0)*n).round() as usize;
+        let index=((((pos.x-r.left())/r.width()).clamp(0.0,1.0)*n).floor() as usize).min(buckets.len().saturating_sub(1));
         buckets.get(index).map(|b| {
-            let value=match (kind,get(b)) {
-                (1,Some(v))=>format!("{:.4}%",v*100.0),
-                (_,Some(v))=>fmt_num(v as u64),
-                _=>hourly_tr("未知","Unknown").to_owned()
-            };
+            let value=match kind {
+                0=>b.requests.map(fmt_num),
+                1=>get(b).map(|v|format!("{:.4}% · {}",v*100.0,hourly_tr("按桶请求/错误计算","Calculated from bucket requests/errors"))),
+                _=>b.token.and_then(|(a,z)|a.checked_add(z)).map(fmt_num),
+            }.unwrap_or_else(||hourly_tr("未知","Unknown").to_owned());
             format!("{} · {}\n{}",b.label,value,scope)
         }).unwrap_or(scope)
     }else{scope};
@@ -686,8 +704,8 @@ fn reference_sparkline(ui:&mut Ui,buckets:&[DashboardTrendBucket],errors:bool,wi
     let (r,resp)=ui.allocate_exact_size(Vec2::new(width,height),Sense::hover());
     let painter=ui.painter_at(r);
     let mut prev=None;
-    let n=(buckets.len()-1).max(1) as f32;
-    let color=ink(ui,if errors{RED}else if graphite(ui){TEXT_MUTED}else{BLUE});
+    let n=buckets.len().saturating_sub(1).max(1) as f32;
+    let color=if errors{ink(ui,RED)}else{ink(ui,TEXT_MUTED)};
     for (i,b) in buckets.iter().enumerate() {
         let point=get(b).map(|v|Pos2::new(r.left()+r.width()*i as f32/n,r.bottom()-2.0-(r.height()-4.0)*v as f32/scale as f32));
         if let (Some(before),Some(after))=(prev,point){painter.line_segment([before,after],Stroke::new(1.4,color));}
@@ -751,7 +769,8 @@ fn reference_trend_panel(ui:&mut Ui,range:DashboardRange,_usage:Option<&UsageVie
                 ui.interact(Rect::from_min_max(Pos2::new(plot.left(),y-3.0),Pos2::new(plot.right(),y+3.0)),ui.id().with("reference_mean"),Sense::hover()).on_hover_text(format!("{} {}",hourly_tr("已知桶均值","Observed bucket mean"),fmt_num(mean as u64)));
             }
             for (i,b) in buckets.iter().enumerate() {
-                let labels=if buckets.len()<=7 {1}else{buckets.len().div_ceil(5)};
+                let max_labels=if short_surface(ui){3}else{6};
+                let labels=buckets.len().div_ceil(max_labels).max(1);
                 if i%labels!=0 && i+1!=buckets.len(){continue;}
                 let x=plot.left()+step*(i as f32+0.5);
                 let label=if range==DashboardRange::Day{b.label.get(11..16).unwrap_or(&b.label)}else{b.label.get(5..).unwrap_or(&b.label)};
@@ -788,7 +807,7 @@ fn reference_activity_summary(ui:&mut Ui,history:&crate::gateway::UsageHistory,
             if let Some(u)=usage {
                 let sum=&u.summary;
                 let composition=token_composition(Some(sum.total_tokens),Some(sum.reported_tokens),Some(sum.estimated_tokens));
-                let mut parts=vec![(i18n::t("上游实报"),sum.reported_tokens,if graphite(ui){TEXT_MUTED}else{BLUE}),(i18n::t("本地估算"),sum.estimated_tokens,GRAY)];
+                let mut parts=vec![(i18n::t("上游实报"),sum.reported_tokens,TEXT_MUTED),(i18n::t("本地估算"),sum.estimated_tokens,GRAY)];
                 if let TokenComposition::Valid{unclassified}=&composition {
                     if *unclassified>0 {parts.push((unclassified_source_label(i18n::is_zh()),*unclassified,AMBER));}
                 }
@@ -836,7 +855,7 @@ fn reference_model_summary(ui:&mut Ui,usage:Option<&UsageView>) {
             let bar_w=(width*0.16).clamp(12.0,45.0);
             dashboard_aligned_cell(ui,(width-value_w-bar_w-gap*2.0).max(1.0),21.0,false,
                 Label::new(RichText::new(&m.model_id).small()).truncate()).on_hover_text(&m.model_id);
-            metric_strip(ui,bar_w,m.total_tokens as f32/peak as f32,if graphite(ui){TEXT_MUTED}else{BLUE});
+            metric_strip(ui,bar_w,m.total_tokens as f32/peak as f32,TEXT_MUTED);
             dashboard_aligned_cell(ui,value_w,21.0,true,
                 Label::new(RichText::new(v).small().monospace())).on_hover_text(fmt_num(m.total_tokens));
         });
@@ -874,9 +893,8 @@ fn reference_anomaly_panel(ui:&mut Ui,snap:&Snapshot,alert:Option<&BreakerAlert>
             let mut rows:Vec<_>=snap.providers.iter().filter(|p|matches!(p.computed_status.as_str(),"unhealthy"|"exhausted"|"degraded")).collect();
             rows.sort_by_key(|p|match p.computed_status.as_str(){"unhealthy"=>0,"exhausted"=>1,_=>2});
             if rows.is_empty(){muted(ui,hourly_tr("无已确认异常渠道","No confirmed unhealthy channels"));}
-            let limit=if short_surface(ui){2}else{3};
+            let limit=if short_surface(ui){2}else{7};
             for p in rows.iter().take(limit) {
-                if !short_surface(ui) {ui.separator();}
                 ui.horizontal(|ui| {
                     let (state,color)=provider_status_meta(&p.computed_status);
                     status_dot(ui,ink(ui,color));
@@ -1075,7 +1093,7 @@ fn draw_live_group_links(ui:&mut Ui,s:&crate::ui::live_flow_page::LivePreview,he
     let caption=format!("{} {}",hourly_tr("下游入队","Enqueue"),s.downstream_recent);
     node(left,hourly_tr("下游队列","Downstream"),&caption);
     node(hub,"Harbor",&format!("{} {}",hourly_tr("在途","In flight"),s.active_attempts));
-    arrow(Pos2::new(hub.left(),hub.center().y),Pos2::new(left.right(),left.center().y),ink(ui,GREEN),s.downstream_recent>0,true);
+    arrow(Pos2::new(hub.left(),hub.center().y),Pos2::new(left.right(),left.center().y),sub,s.downstream_recent>0,true);
     let gw=width*0.31;
     let h=48.0;
     for (i,g) in groups.iter().enumerate() {
@@ -1091,8 +1109,8 @@ fn draw_live_group_links(ui:&mut Ui,s:&crate::ui::live_flow_page::LivePreview,he
         gp.text(dest.left_bottom()+Vec2::new(8.0,-6.0),egui::Align2::LEFT_BOTTOM,&label,small.clone(),sub);
         let inbound=Pos2::new(dest.left(),y-8.0);
         let outbound=Pos2::new(dest.left(),y+8.0);
-        arrow(Pos2::new(hub.right(),hub.center().y-8.0),inbound,ink(ui,BLUE),g.active>0,false);
-        arrow(outbound,Pos2::new(hub.right(),hub.center().y+8.0),ink(ui,GREEN),g.returning>0,true);
+        arrow(Pos2::new(hub.right(),hub.center().y-8.0),inbound,fg,g.active>0,false);
+        arrow(outbound,Pos2::new(hub.right(),hub.center().y+8.0),sub,g.returning>0,true);
         ui.interact(dest,ui.id().with(("live_overview_group",i)),Sense::hover()).on_hover_text(format!("{name}\n{label}"));
     }
 }
@@ -1162,7 +1180,7 @@ fn channel_usage_top_body(ui: &mut Ui, usage: Option<&UsageView>) {
                 let height=ui.spacing().interact_size.y;
                 dashboard_aligned_cell(ui, label_width, height, false,
                     Label::new(RichText::new(provider).small()).truncate()).on_hover_text(provider);
-                metric_strip(ui, bar_width, (value as f64 / max) as f32, if graphite(ui){TEXT_MUTED}else{BLUE});
+                metric_strip(ui, bar_width, (value as f64 / max) as f32, TEXT_MUTED);
                 ui.label(RichText::new(&display).monospace().size(12.0)).on_hover_text(fmt_num(value));
             });
         }
@@ -2064,8 +2082,8 @@ fn kpi_abbreviation(value:&str)->Option<String> {
     let number=digits.parse::<u64>().ok()?;
     for (divisor,suffix) in [(1_000_000_000_u64,"B"),(1_000_000,"M"),(1_000,"K")] {
         if number>=divisor {
-            let text=format!("{:.1}",number as f64/divisor as f64);
-            return Some(format!("{}{}",text.strip_suffix(".0").unwrap_or(&text),suffix));
+            let text=format!("{:.2}",number as f64/divisor as f64);
+            return Some(format!("{}{}",text.trim_end_matches('0').trim_end_matches('.'),suffix));
         }
     }
     None
@@ -2217,7 +2235,7 @@ fn reference_month_activity(ui:&mut Ui,history:&crate::gateway::UsageHistory,hei
         if let Some(n)=b.requests {
             if n>0 {
                 let h=plot.height()*n as f32/peak.max(1) as f32;
-                p.rect_filled(Rect::from_min_size(Pos2::new(x-w/2.0,plot.bottom()-h),Vec2::new(w,h)),1.0,ink(ui,if graphite(ui){TEXT_MUTED}else{BLUE}));
+                p.rect_filled(Rect::from_min_size(Pos2::new(x-w/2.0,plot.bottom()-h),Vec2::new(w,h)),1.0,ink(ui,TEXT_MUTED));
             }else {p.vline(x,plot.bottom()-2.0..=plot.bottom(),Stroke::new(1.0,ink(ui,TEXT_MUTED)));}
         } else {p.circle_filled(Pos2::new(x,plot.top()+2.0),1.2,ink(ui,TEXT_MUTED));}
         if let Some(n)=b.errors.filter(|n|*n>0) {
@@ -2805,7 +2823,7 @@ fn dist_row_double(ui:&mut Ui,model:&str,provider:&str,value:u64,max:f64,label:&
     ui.horizontal(|ui| {
         dashboard_aligned_cell(ui,(width-bar_w-gap).max(1.0),14.0,false,
             Label::new(RichText::new(provider).small().color(ink(ui,TEXT_MUTED))).truncate()).on_hover_text(provider);
-        metric_strip(ui,bar_w,(value as f64/max.max(1.0)) as f32,if graphite(ui){TEXT_MUTED}else{BLUE});
+        metric_strip(ui,bar_w,(value as f64/max.max(1.0)) as f32,TEXT_MUTED);
     });
 }
 
@@ -3493,6 +3511,10 @@ mod hourly_token_tests {
                 // Three axes and at least one actual adjacent pair per metric.
                 // Missing bins must not prevent valid segments being painted.
                 assert!(segments>=6,"missing chart strokes");
+                assert!(output.shapes.iter().all(|s|match &s.shape {
+                    egui::Shape::LineSegment {points,..} => (points[0].x-points[1].x).abs()<0.01 || (points[0].y-points[1].y).abs()<0.01,
+                    _=>true,
+                }),"discrete bucket charts must not interpolate diagonally");
                 assert!(output.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==hourly_tr("暂无趋势","No trend data"))));
             }
         }
@@ -3576,7 +3598,8 @@ mod hourly_token_tests {
                 assert!((heading.center().y-bounds.center().y).abs()<18.0,"period escaped compact toolbar");
             }
             let kpi=layout::card(shapes,i18n::t("请求数"),dark);
-            layout::text_in(shapes,"1,266,000,000",Some(kpi));
+            layout::text_in(shapes,&kpi_abbreviation("1,266,000,000").unwrap(),Some(kpi));
+            assert_eq!(kpi_abbreviation("1,266,000,000").as_deref(),Some("1.27B"));
             let rate=layout::card(shapes,i18n::t("成功率"),dark);
             layout::text_in(shapes,">99.9%",Some(rate));
             assert!(kpi.height()<115.0,"short KPI exceeds density budget");
@@ -3662,7 +3685,7 @@ mod hourly_token_tests {
                 match shape {egui::Shape::Text(t)=>t.galley.text()==label,
                     egui::Shape::Vec(shapes)=>shapes.iter().any(|s|has(s,label)),_=>false}
             }
-            assert!(!frame.shapes.iter().any(|s|has(&s.shape,"1,266,000,000")),
+            assert!(!frame.shapes.iter().any(|s|has(&s.shape,"1,266,000,000")||has(&s.shape,"1.27B")),
                 "old day total escaped range validation");
         }
     }

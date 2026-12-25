@@ -166,14 +166,14 @@ fn fetch_freshness<T>(ui: &mut Ui, data: &crate::gateway::Fetcher<T>) {
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum DashboardJump { Models, Channels, Activity, Resources }
 
-fn dashboard_jump_menu(ui:&mut Ui, current:Option<&UsageView>, target:&mut Option<DashboardJump>) {
+fn dashboard_jump_menu(ui:&mut Ui, current:Option<&UsageView>, has_resources:bool, target:&mut Option<DashboardJump>) {
     let has_channels=current.is_some_and(|view|!view.models.is_empty());
     ui.menu_button(hourly_tr("图表定位 ↓","Jump to ↓"),|ui| {
         for (section,title,enabled) in [
             (DashboardJump::Models,i18n::t("模型分布"),true),
             (DashboardJump::Channels,hourly_tr("渠道用量 Top 3","Channel usage Top 3"),has_channels),
             (DashboardJump::Activity,hourly_tr("活跃度 / 热力图","Activity / heatmap"),true),
-            (DashboardJump::Resources,hourly_tr("资源","Resources"),true),
+            (DashboardJump::Resources,hourly_tr("资源","Resources"),has_resources),
         ] {
             if ui.add_enabled(enabled,egui::Button::new(title)).clicked() {
                 *target=Some(section);
@@ -224,6 +224,9 @@ pub(crate) fn show_with_live(
     page(ui, |ui| {
         let short = short_surface(ui);
         let mut jump=None;
+        // Wide resources already live in the KPI/RTK strip, not a foldout.
+        let wide_resources=ui.available_width()>=1160.0;
+        let has_resources=!wide_resources||snap.ok||rtk.is_some();
         let inline_period = (short && ui.available_width() >= 700.0) || ui.available_width() >= 1160.0;
         if inline_period {
             ui.horizontal_wrapped(|ui| {
@@ -232,14 +235,14 @@ pub(crate) fn show_with_live(
                 range_changed = range_bar(ui, range, true);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if refresh_button(ui, i18n::t("刷新")).clicked() { refresh = true; }
-                    if short { dashboard_jump_menu(ui,usage.filter(|view|view.range==*range),&mut jump); }
+                    if short { dashboard_jump_menu(ui,usage.filter(|view|view.range==*range),has_resources,&mut jump); }
                     if loading { muted(ui, i18n::t("加载中…")); }
                 });
             });
         } else {
             page_header(ui, i18n::t("仪表盘"), |ui| {
                 if refresh_button(ui, i18n::t("刷新")).clicked() { refresh = true; }
-                if short { dashboard_jump_menu(ui,usage.filter(|view|view.range==*range),&mut jump); }
+                if short { dashboard_jump_menu(ui,usage.filter(|view|view.range==*range),has_resources,&mut jump); }
                 if loading { muted(ui, i18n::t("加载中…")); }
             });
         }
@@ -257,6 +260,7 @@ pub(crate) fn show_with_live(
         if let Some(e) = usage_err {
             ui.colored_label(ink(ui, AMBER), i18n::t("读取失败")).on_hover_text(i18n::tf("用量读取失败：{}", &[&e]));
         }
+        let resource_anchor=Rect::from_min_size(ui.next_widget_position(),Vec2::new(1.0,24.0));
         if loading && usage.is_none() {
             muted(ui, i18n::t("正在读取所选范围…"));
         } else if ui.available_width()>=1160.0 && snap.ok && usage.is_some() {
@@ -276,6 +280,7 @@ pub(crate) fn show_with_live(
         heat_changed=changed;
         // Resolve only after all nested list/heatmap scroll areas have
         // completed, so the target is consumed by the outer page scroll.
+        let target=target.or_else(|| (jump==Some(DashboardJump::Resources)&&wide_resources&&snap.ok).then_some(resource_anchor));
         if let Some(target)=target { ui.scroll_to_rect(target,Some(Align::Min)); }
     });
     (refresh, range_changed, heat_changed)
@@ -330,7 +335,12 @@ fn dashboard_blocks(
     // and the independent activity calendar.
     if width >= 1160.0 {
         let lane = (width - gap * 2.0) / 3.0;
-        if rtk.is_some() { rtk_card(ui,rtk); ui.add_space(6.0); }
+        // Dense nested scrollers require a real viewport budget; sparse
+        // cards retain their natural heights, avoiding an empty fixed grid.
+        let channel_h=if snap.ok&&snap.providers.len()>5 {200.0}else{0.0};
+        let model_limit=if short_surface(ui) {4}else{6};
+        let model_h=if usage.is_some_and(|u|u.models.len()>model_limit) {245.0}else{0.0};
+        if rtk.is_some() { anchor(ui,DashboardJump::Resources); rtk_card(ui,rtk); ui.add_space(6.0); }
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(Vec2::new(lane, 0.0), Layout::top_down(Align::Min), |ui| {
                 usage_overview(ui, range, usage, history, usage_loaded_at);
@@ -338,13 +348,13 @@ fn dashboard_blocks(
             ui.allocate_ui_with_layout(Vec2::new(lane, 0.0), Layout::top_down(Align::Min), |ui| {
                 live_overview(ui, live);
             });
-            ui.allocate_ui_with_layout(Vec2::new(lane, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.allocate_ui_with_layout(Vec2::new(lane, channel_h), Layout::top_down(Align::Min), |ui| {
                 channel_overview(ui, snap);
             });
         });
         ui.add_space(8.0);
         ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(Vec2::new(lane, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.allocate_ui_with_layout(Vec2::new(lane, model_h), Layout::top_down(Align::Min), |ui| {
                 anchor(ui,DashboardJump::Models);
                 model_distribution(ui,usage);
             });
@@ -361,14 +371,14 @@ fn dashboard_blocks(
     } else if width >= 760.0 {
         let lane = (width-gap)/2.0;
         ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(Vec2::new(lane, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.allocate_ui_with_layout(Vec2::new(lane, 500.0), Layout::top_down(Align::Min), |ui| {
                 usage_overview(ui, range, usage, history, usage_loaded_at);
                 ui.add_space(8.0);
                 models(ui);
                 ui.add_space(8.0);
                 heat_changed=activity(ui,heat);
             });
-            ui.allocate_ui_with_layout(Vec2::new(lane, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.allocate_ui_with_layout(Vec2::new(lane, 500.0), Layout::top_down(Align::Min), |ui| {
                 live_overview(ui, live);
                 ui.add_space(8.0);
                 channel_overview(ui, snap);
@@ -1968,7 +1978,11 @@ mod hourly_token_tests {
                     if !paired { layout::no_overlap(live,channel,false); }
                     if ok {
                         let health=layout::card(cards,i18n::t("健康快照"),dark);
-                        layout::no_overlap(channel,health,false);
+                        if paired {
+                            assert!(channel.bottom()<=health.top()+1.0,"health overlaps the first monitoring row");
+                            let top=layout::card(cards,hourly_tr("渠道用量 Top 3", "Channel usage Top 3"),dark);
+                            layout::no_overlap(top,health,false);
+                        } else { layout::no_overlap(channel,health,false); }
                         assert!(models.right()<=health.left()+1.0,"health overlaps model lane");
                         if paired {
                             let resource=layout::text(cards,i18n::t("供应商"));

@@ -171,6 +171,21 @@ fn visible_width(ui: &Ui) -> f32 {
     ui.available_width().min(right - ui.cursor().left()).max(1.0)
 }
 
+fn visible_height(ui: &Ui) -> f32 {
+    let bottom = ui.clip_rect().intersect(ui.ctx().content_rect()).bottom();
+    (bottom - ui.cursor().top()).max(1.0)
+}
+
+/// Topology canvas budget inside the visible area. 24 rails at 52px are
+/// 1298px tall; without a cap (and with no outer page scroll) the detail
+/// sections below become unreachable, especially in a 900x560 window.
+/// The canvas scrolls inside this budget instead; graph_only may use
+/// most of the remaining height, otherwise detail keeps its share.
+fn topology_budget(available: f32, graph_only: bool) -> f32 {
+    if graph_only { (available - 150.0).clamp(160.0, 760.0) }
+    else { (available * 0.38).clamp(130.0, 380.0) }
+}
+
 #[derive(Clone, Deserialize)]
 pub struct Counters {
     instance: String,
@@ -518,7 +533,27 @@ impl LiveUi {
         let sample = self.interval.as_ref().filter(|_| fresh);
         let palette = RailPalette::new(ui.visuals().dark_mode);
         let groups = channel_rows(&s.requests, &self.rates, since_snapshot_ms, fresh);
-        egui::ScrollArea::vertical().id_salt("live_workspace").auto_shrink([false, false]).show(ui, |ui| {
+        // Six-metric strip (same snapshot) above topology; page itself
+        // does not scroll — long lists scroll inside their own areas.
+        {
+            let waiting=s.requests.iter().filter(|r|r.status=="waiting").count();
+            let useful=s.requests.iter().filter(|r|r.active()&&r.useful_output_events.is_some_and(|e|e>0)).count();
+            let first=p95_ms(s.requests.iter().filter_map(|r|r.first_data_ms).collect());
+            let metrics=[("在途",active.to_string()),("等待态",waiting.to_string()),
+                ("有效输出",useful.to_string()),("下游入队",returning.to_string()),
+                ("首包P95*",output_ms(first)),("保留失败",failed.to_string())];
+            let cols=if visible_width(ui)>=640.0 {6} else {3};
+            ui.columns(cols,|cols|{
+                for (i,col) in cols.iter_mut().enumerate(){
+                    for (label,value) in metrics.iter().skip(i).step_by(cols){
+                        col.small(*label);
+                        col.label(egui::RichText::new(value).monospace().size(18.0).strong());
+                    }
+                }
+            });
+            ui.small("首包为实时样本观测，非历史 P50；成功事件无源，不列。");
+        }
+        { let ui=&mut *ui;
             ui.add_space(8.0);
             egui::Frame::group(ui.style()).inner_margin(12.0).show(ui, |ui| {
                 ui.strong("流向总览");
@@ -540,9 +575,17 @@ impl LiveUi {
                         ui.label(format!("全局上游 SSE 接收 · {}", rate_label(up_rate, fresh)));
                         ui.label(format!("全局下游 SSE 入队 · {}", rate_label(down_rate, fresh)));
                     });
-                    if let Some(provider) = paint_rails(
-                        ui, &groups, self.provider.as_deref(), active, returning, fresh, self.motion, palette,
-                    ) {
+                    let budget = topology_budget(visible_height(ui), self.graph_only);
+                    let mut picked = None;
+                    egui::ScrollArea::vertical().id_salt("live_topology")
+                        .max_height(budget).auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            picked = paint_rails(
+                                ui, &groups, self.provider.as_deref(), active, returning,
+                                fresh, self.motion, palette,
+                            );
+                        });
+                    if let Some(provider) = picked {
                         self.provider = Some(provider);
                         self.graph_only = false;
                     }
@@ -561,6 +604,8 @@ impl LiveUi {
                     ui.small(if fresh { "采样内无活跃请求" } else { "快照内无活跃请求" });
                 }
                 if visible_width(ui) < 640.0 || groups.len() > RAIL_LIMIT {
+                    egui::ScrollArea::vertical().id_salt("live_channel_chips")
+                        .max_height(64.0).auto_shrink([false, true]).show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         for (name, row) in &groups {
                             if ui.selectable_label(
@@ -571,6 +616,7 @@ impl LiveUi {
                                 self.graph_only = false;
                             }
                         }
+                    });
                     });
                 }
             });
@@ -605,13 +651,14 @@ impl LiveUi {
             }).collect();
             let (red, orange, green) = (palette.failure, palette.amber, palette.response);
             if self.selected.is_none() || !rows.iter().any(|r|self.selected.as_ref()==Some(&r.id)) { self.selected=rows.first().map(|r|r.id.clone()); }
+            let list_h = (visible_height(ui) - 90.0).clamp(90.0, 240.0);
             let list = |ui:&mut Ui, selected:&mut Option<String>| {
                 ui.strong("并发与近期请求");
                 ui.small(self.provider.as_ref().map_or_else(
                     || format!("{} 条保留记录", rows.len()),
                     |name| format!("渠道 {name} · {} 条保留记录", rows.len()),
                 ));
-                egui::ScrollArea::vertical().id_salt("live_requests").max_height(330.0).show(ui,|ui| {
+                egui::ScrollArea::vertical().id_salt("live_requests").max_height(list_h).show(ui,|ui| {
                     for r in &rows {
                         let color=if r.status=="failed" {red} else if r.returning(since_snapshot_ms) {green} else if r.active() {orange} else {ui.visuals().text_color()};
                         let short=r.id.strip_prefix("flow-").unwrap_or(&r.id).chars().take(12).collect::<String>();
@@ -652,7 +699,7 @@ impl LiveUi {
                             ui.small(format!("请求 ID：{}", trace.request_id));
                             ui.small(format!("已记录 {} 次尝试", trace.attempts.len()));
                             egui::ScrollArea::vertical().id_salt("live_exact_attempts")
-                                .max_height(240.0).show(ui, |ui| {
+                                .max_height(160.0).show(ui, |ui| {
                             for attempt in &trace.attempts {
                                 let status = match (attempt.success, attempt.dispatched) {
                                     (true, Some(true)) => "成功",
@@ -704,12 +751,18 @@ impl LiveUi {
             if visible_width(ui)>=670.0 {
                 ui.columns(2,|cols| {
                     egui::Frame::group(cols[0].style()).inner_margin(10.0).show(&mut cols[0],|ui|list(ui,&mut self.selected));
-                    egui::Frame::group(cols[1].style()).inner_margin(10.0).show(&mut cols[1],|ui|detail(ui,&self.selected,&mut self.exact));
+                    egui::Frame::group(cols[1].style()).inner_margin(10.0).show(&mut cols[1],|ui|{
+                        egui::ScrollArea::vertical().id_salt("live_detail").max_height(list_h+70.0)
+                            .auto_shrink([false,true]).show(ui,|ui|detail(ui,&self.selected,&mut self.exact));
+                    });
                 });
             } else {
                 egui::Frame::group(ui.style()).inner_margin(10.0).show(ui,|ui|list(ui,&mut self.selected));
                 ui.add_space(8.0);
-                egui::Frame::group(ui.style()).inner_margin(10.0).show(ui,|ui|detail(ui,&self.selected,&mut self.exact));
+                egui::Frame::group(ui.style()).inner_margin(10.0).show(ui,|ui|{
+                    egui::ScrollArea::vertical().id_salt("live_detail").max_height(list_h+70.0)
+                        .auto_shrink([false,true]).show(ui,|ui|detail(ui,&self.selected,&mut self.exact));
+                });
             }
             if let Some(id) = requested.filter(|id| fresh && self.base == base
                 && self.selected.as_deref() == Some(id.as_str())
@@ -717,7 +770,7 @@ impl LiveUi {
             {
                 self.exact.start(base, id, ui.ctx());
             }
-        });
+        }
     }
 }
 #[cfg(test)]
@@ -751,7 +804,7 @@ mod exact_selection_tests {
 }
 
 const RAIL_LIMIT: usize = 24;
-const RAIL_HEIGHT: f32 = 76.0;
+const RAIL_HEIGHT: f32 = 52.0;
 
 #[derive(Clone, Copy)]
 struct RailPalette {
@@ -870,7 +923,7 @@ fn paint_rails(
     let time = ui.input(|i| i.time);
     let phase = (time.rem_euclid(1.4) / 1.4) as f32;
     let (rect, _) = ui.allocate_exact_size(
-        Vec2::new(visible_width(ui), 58.0 + RAIL_HEIGHT * rows.len().max(1) as f32),
+        Vec2::new(visible_width(ui), 50.0 + RAIL_HEIGHT * rows.len().max(1) as f32),
         egui::Sense::hover(),
     );
     let painter = ui.painter_at(rect);
@@ -889,7 +942,7 @@ fn paint_rails(
         "HARBOR", egui::FontId::monospace(13.0), fg);
     painter.text(Pos2::new(inner_right, rect.top() + 18.0), egui::Align2::RIGHT_CENTER,
         "渠道 · 点击筛选", font.clone(), colors.muted);
-    let cutoff = rect.top() + 50.0;
+    let cutoff = rect.top() + 42.0;
     if enqueue_count > 0 {
         rail(&painter, bus - 5.0, wire_left, rect.top() + 39.0,
             if fresh { colors.response } else { colors.muted }, true, None);
@@ -928,16 +981,16 @@ fn paint_rails(
         }
         let longest_name = if rect.width() >= 950.0 { 26 } else { 18 };
         let label = crate::widgets::short(name, longest_name);
-        painter.text(Pos2::new(inner_left, top + 15.0), egui::Align2::LEFT_CENTER, label, font.clone(), fg);
-        let counts = format!("{} 活跃 · 上游 SSE {}", row.active, rate_label(row.rate, fresh));
-        painter.text(Pos2::new(inner_right, top + 15.0), egui::Align2::RIGHT_CENTER,
+        painter.text(Pos2::new(inner_left, top + 12.0), egui::Align2::LEFT_CENTER, label, font.clone(), fg);
+        let counts = format!("{} 活跃 · {} 返回 · {} 失败 · 上游 SSE {}", row.active, row.returning, row.failures, rate_label(row.rate, fresh));
+        painter.text(Pos2::new(inner_right, top + 12.0), egui::Align2::RIGHT_CENTER,
             counts, egui::FontId::monospace(12.0), colors.muted);
         if row.failures > 0 {
-            painter.text(Pos2::new(inner_left, top + 65.0), egui::Align2::LEFT_CENTER,
+            painter.text(Pos2::new(inner_left, top + 44.0), egui::Align2::LEFT_CENTER,
                 format!("× {} 次保留派发失败", row.failures), font.clone(), colors.failure);
         }
-        let send = top + 35.0;
-        let back = top + 52.0;
+        let send = top + 26.0;
+        let back = top + 38.0;
         let active = row.active > 0 && fresh;
         let recent = row.returning > 0;
         let animate = motion == Some(i);
@@ -1342,6 +1395,58 @@ mod tests {
         assert!(wide.iter().any(|x| x == "请求入口 1") && !wide.iter().any(|x| x == incoming), "{wide:?}");
         assert!(wide.iter().any(|x| x == "全局上游 SSE 接收 · 231 B/s"));
         assert!(wide.iter().any(|x| x == "全局下游 SSE 入队 · 0 B/s"));
+    }
+
+    #[test]
+    fn short_window_detail_reachable_with_0_12_24_channels() {
+        fn texts(shape: &egui::Shape, out: &mut Vec<(String, f32)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((t.galley.text().to_owned(), t.pos.y)),
+                egui::Shape::Vec(inner) => inner.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        // Budget math: 24 rails are 1298px; the canvas must never claim
+        // that much of a short window, graph_only included.
+        assert!(topology_budget(360.0, false) <= 140.0);
+        assert!(topology_budget(360.0, true) <= 220.0);
+        assert!(topology_budget(760.0, false) <= 300.0);
+        for channels in [0usize, 12, 24] {
+            for graph_only in [false, true] {
+                let base = "http://127.0.0.1:1";
+                let now = Instant::now();
+                let requests = (0..channels).map(|i| request_with(serde_json::json!({
+                    "id": format!("flow-{i:02}"), "status": "responding",
+                    "last_response_ms": 10, "last_upstream_ms": 10,
+                    "attempts": [{"provider": format!("chan-{i:02}"), "model": "m",
+                        "status": "upstream_ready", "index": 1}]
+                }))).collect();
+                let mut view = LiveUi { base: base.to_owned(), started: Some(now),
+                    received: Some(now), graph_only,
+                    snapshot: Some(Snapshot { available: true, counters: None,
+                        dropped: 0, requests }), ..Default::default() };
+                let ctx = egui::Context::default();
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO, egui::vec2(900.0, 560.0))), ..Default::default() };
+                let output = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default().show_inside(ui, |ui| view.show(ui, base));
+                });
+                let mut rendered = Vec::new();
+                for clipped in &output.shapes { texts(&clipped.shape, &mut rendered); }
+                let reachable = |label: &str| rendered.iter()
+                    .any(|(text, y)| text == label && *y < 560.0);
+                assert!(reachable("流向总览"), "{channels} graph_only={graph_only}: {rendered:?}");
+                if graph_only {
+                    assert!(!reachable("并发与近期请求"),
+                        "graph_only must hide detail: {rendered:?}");
+                } else {
+                    assert!(reachable("并发与近期请求"),
+                        "{channels} channels pushed list below fold: {rendered:?}");
+                    assert!(reachable("单请求实际执行链"),
+                        "{channels} channels pushed detail below fold: {rendered:?}");
+                }
+            }
+        }
     }
 
     #[test]

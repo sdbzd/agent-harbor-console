@@ -14,17 +14,26 @@ use egui::{Align, Frame, Label, Layout, Margin, RichText, Ui};
 use egui::Vec2;
 use egui_extras::Column;
 
-#[derive(Default)]
 pub struct AnalyticsUi {
     pub tab: usize, // 0 用量 1 任务分布 2 模型失败 3 元数据统计
     pub search: String,
     model_usage_selection: Option<(String, String)>,
     model_usage_date: Option<String>,
     context: super::context_inspector::ContextInspectorUi,
+    heat: crate::gateway::HeatRange,
 }
 
 fn context_tab_label() -> &'static str {
     if i18n::is_zh() { "上下文检查" } else { "Context inspector" }
+}
+
+impl Default for AnalyticsUi {
+    fn default() -> Self {
+        Self { tab: 0, search: String::new(), model_usage_selection: None,
+            model_usage_date: None,
+            context: super::context_inspector::ContextInspectorUi::default(),
+            heat: crate::gateway::HeatRange::Month }
+    }
 }
 
 impl AnalyticsUi {
@@ -149,6 +158,10 @@ fn tab_usage(
                 bar_chart(ui, &items, 165.0, BLUE, RED);
             });
     }
+    // Secondary section: annual activity heatmap moved off the homepage
+    // (v6 single-screen). Default range stays Month (recent 30 days).
+    ui.add_space(14.0);
+    let _ = super::dashboard_page::activity_card(ui, history, &mut aui.heat);
 }
 
 // Pair only when both panels have their readable minimum width; no fixed

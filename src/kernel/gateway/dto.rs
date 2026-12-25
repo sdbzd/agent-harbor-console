@@ -66,6 +66,13 @@ pub struct ProviderView {
     pub models_count: u64,
     pub available_keys: u64,
     pub total_keys: u64,
+    /// Runtime-reported total_keys only. None = field missing/invalid in the
+    /// gateway payload; total_keys then defaults to 0 and must not be read
+    /// as a known-empty key pool.
+    pub total_keys_reported: Option<u64>,
+    /// True only when the gateway payload carried a keys array. False =
+    /// list not reported; an empty `keys` vec is unknown, not known-empty.
+    pub keys_reported: bool,
     pub last_error: Option<String>,
     pub base_url: String,
     pub type_name: String,

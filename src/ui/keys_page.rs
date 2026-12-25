@@ -1285,14 +1285,59 @@ fn workbench_provider_rail(ui:&mut egui::Ui,visible:&[(&ProviderView,Vec<&KeyVie
     });
 }
 
-/// 密钥空态文案以 runtime 证据为准：只有 total_keys 与 keys 列表都为空
-/// 才称运行态暂无密钥；筛选后为空时明示运行态报告总数，不假称无密钥。
+/// 密钥空态三分，以 runtime 证据为准，缺失/非法不得假零：
+/// - 已知空：total_keys 明确报告 0 且 keys 数组已返回且为空；
+/// - 筛选空：运行态密钥列表非空，只是当前筛选无匹配；只陈述实际
+///   返回条目数，明确报告数与返回数不一致时单独标明，不本地推导冒充报告数；
+/// - 未知：total_keys 缺失/非法、keys 数组未返回，或报告总数 >0
+///   但列表为空（证据不一致），一律明示未知，不称暂无密钥。
 fn keys_empty_text(p: &ProviderView) -> String {
-    if p.total_keys == 0 && p.keys.is_empty() {
-        i18n::t("该渠道运行态暂无密钥。可在本地配置中用「＋ 添加密钥」添加；写入本地配置不代表运行态已生效，需网关重新加载后确认").into()
-    } else {
-        i18n::tf("当前筛选下无匹配密钥（运行态报告共 {} 把）；清空筛选可查看全部", &[&p.total_keys])
+    // 筛选空：只陈述实际返回条目数；明确报告数仅在与返回数不一致时
+    // 单独标明，绝不用本地推导冒充「运行态报告共 N 把」。
+    if !p.keys.is_empty() {
+        let returned = p.keys.len();
+        return match p.total_keys_reported {
+            Some(n) if n != returned as u64 => i18n::tf(
+                "当前筛选下无匹配密钥（已返回 {} 条，运行态报告共 {} 把，两者不一致）；清空筛选可查看已返回条目",
+                &[&returned, &n],
+            ),
+            Some(_) => i18n::tf(
+                "当前筛选下无匹配密钥（已返回 {} 条）；清空筛选可查看已返回条目",
+                &[&returned],
+            ),
+            None => i18n::tf(
+                "当前筛选下无匹配密钥（已返回 {} 条，运行态未报告总数）；清空筛选可查看已返回条目",
+                &[&returned],
+            ),
+        };
     }
+    match (p.total_keys_reported, p.keys_reported) {
+        (Some(0), true) => i18n::t(
+            "该渠道运行态暂无密钥。可在本地配置中用「＋ 添加密钥」添加；写入本地配置不代表运行态已生效，需网关重新加载后确认",
+        )
+        .into(),
+        // 明确报告总数 >0 但列表未返回：保留明确总数，不假零、不称暂无。
+        (Some(n), false) if n > 0 => i18n::tf(
+            "运行态报告共 {} 把密钥，但未返回密钥列表，无法确认（未知，不等于为空）；刷新后重试",
+            &[&n],
+        ),
+        // 明确报告总数 >0 但返回列表为空：证据不一致。
+        (Some(n), true) if n > 0 => i18n::tf(
+            "运行态报告共 {} 把密钥，但返回的密钥列表为空，证据不一致（未知，不等于为空）；刷新后重试",
+            &[&n],
+        ),
+        _ => i18n::t(
+            "运行态未报告该渠道的密钥总数或列表，无法确认是否有密钥（未知，不等于为空）；刷新后重试",
+        )
+        .into(),
+    }
+}
+
+/// 密钥总数徽章：未报告时显示 ?，不把缺失/非法假零成 0。
+fn total_keys_badge(p: &ProviderView) -> String {
+    p.total_keys_reported
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "?".into())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1308,7 +1353,7 @@ fn workbench_keys(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&str,
         };
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(&p.name).size(17.0).strong().color(palette.text));
-            badge(ui,&p.total_keys.to_string());
+            badge(ui,&total_keys_badge(p));
             let (status,_)=theme::provider_status_meta(&p.computed_status);
             theme::dot(ui,provider_tone(p,palette),3.5);
             ui.label(RichText::new(status).small().color(provider_tone(p,palette)));
@@ -1513,7 +1558,7 @@ fn provider_section(
     ui.horizontal_wrapped(|ui| {
         ui.add_space(2.0);
         ui.label(RichText::new(&p.name).size(17.0).strong().color(palette.text));
-        badge(ui, &p.total_keys.to_string());
+        badge(ui, &total_keys_badge(p));
         ui.add_space(4.0);
         theme::dot(ui, provider_color, 3.5);
         ui.label(RichText::new(provider_status).small().color(provider_color));
@@ -2347,6 +2392,71 @@ mod runtime_workbench_tests {
         assert_eq!(workspace_current_key(&mut state,&[&a,&b,&duplicate]).unwrap().key_id,a.key_id);
         assert!(workspace_current_key(&mut state,&[&no_id,&b,&duplicate]).is_none());
         assert!(state.workspace_key.is_none());
+    }
+
+    #[test]
+    fn keys_empty_text_distinguishes_known_empty_unknown_and_filtered() {
+        let base = ProviderView::default();
+        // 已知空：报告 0 + 数组已返回且为空
+        let known = ProviderView {
+            total_keys_reported: Some(0),
+            keys_reported: true,
+            ..base.clone()
+        };
+        assert!(keys_empty_text(&known).contains("暂无密钥"));
+        assert_eq!(total_keys_badge(&known), "0");
+        // 未知：字段缺失/非法（total_keys 默认 0）不得假称暂无
+        let unknown = ProviderView::default();
+        assert!(keys_empty_text(&unknown).contains("未知，不等于为空"));
+        assert_eq!(total_keys_badge(&unknown), "?");
+        // 未知：报告总数 >0 但返回列表为空，证据不一致，保留明确总数
+        let inconsistent = ProviderView {
+            total_keys: 3,
+            total_keys_reported: Some(3),
+            keys_reported: true,
+            ..base.clone()
+        };
+        let text = keys_empty_text(&inconsistent);
+        assert!(text.contains("报告共 3 把") && text.contains("列表为空") && text.contains("未知"), "{text}");
+        // 未知：报告总数 >0 但列表未返回，保留明确总数
+        let list_missing = ProviderView {
+            total_keys: 3,
+            total_keys_reported: Some(3),
+            keys_reported: false,
+            ..base.clone()
+        };
+        let text = keys_empty_text(&list_missing);
+        assert!(text.contains("报告共 3 把") && text.contains("未返回密钥列表") && text.contains("未知"), "{text}");
+        let two_keys = || vec![key("fp-x1", "••••X001", Some(1)), key("fp-x2", "••••X002", Some(2))];
+        // 筛选空：报告数与返回数一致，只说已返回条目
+        let filtered = ProviderView {
+            total_keys: 2,
+            total_keys_reported: Some(2),
+            keys_reported: true,
+            keys: two_keys(),
+            ..base.clone()
+        };
+        let text = keys_empty_text(&filtered);
+        assert!(text.contains("筛选") && text.contains("已返回 2 条") && !text.contains("报告共"), "{text}");
+        // 筛选空：total 缺失 + 列表非空，不得把返回数冒充报告总数
+        let no_total = ProviderView {
+            keys_reported: true,
+            keys: two_keys(),
+            ..base.clone()
+        };
+        let text = keys_empty_text(&no_total);
+        assert!(text.contains("已返回 2 条") && text.contains("未报告总数") && !text.contains("报告共"), "{text}");
+        assert_eq!(total_keys_badge(&no_total), "?");
+        // 筛选空：报告数与返回条目数不一致，两数分开标明
+        let mismatch = ProviderView {
+            total_keys: 5,
+            total_keys_reported: Some(5),
+            keys_reported: true,
+            keys: two_keys(),
+            ..base
+        };
+        let text = keys_empty_text(&mismatch);
+        assert!(text.contains("已返回 2 条") && text.contains("报告共 5 把") && text.contains("不一致"), "{text}");
     }
 
     #[test]

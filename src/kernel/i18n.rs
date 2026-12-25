@@ -1165,6 +1165,21 @@ pub static EN: &[(&str, &str)] = &[
     ("{} 个请求参与", "across {} requests"),
     ("连接失败：{}", "Connection failed: {}"),
     ("已拉起网关进程，等 127.0.0.1:{} 开始监听", "Gateway process started; waiting for 127.0.0.1:{} to listen"),
+    // 精细打磨批次2/3 新增文案（2026-12-25）
+    ("该渠道运行态暂无密钥。可在本地配置中用「＋ 添加密钥」添加；写入本地配置不代表运行态已生效，需网关重新加载后确认", "No keys in this provider's runtime. Add one in the local config via \u{201c}\u{ff0b} Add key\u{201d}; writing the local config does not mean the runtime has picked it up \u{2014} confirm after the gateway reloads."),
+    ("当前筛选下无匹配密钥（已返回 {} 条，运行态报告共 {} 把，两者不一致）；清空筛选可查看已返回条目", "No keys match the current filter ({} entries returned, runtime reports {} keys \u{2014} the two disagree); clear the filter to see the returned entries."),
+    ("当前筛选下无匹配密钥（已返回 {} 条）；清空筛选可查看已返回条目", "No keys match the current filter ({} entries returned); clear the filter to see the returned entries."),
+    ("当前筛选下无匹配密钥（已返回 {} 条，运行态未报告总数）；清空筛选可查看已返回条目", "No keys match the current filter ({} entries returned, runtime did not report a total); clear the filter to see the returned entries."),
+    ("运行态报告共 {} 把密钥，但未返回密钥列表，无法确认（未知，不等于为空）；刷新后重试", "Runtime reports {} keys but returned no key list, so this cannot be confirmed (unknown, not empty); refresh and retry."),
+    ("运行态报告共 {} 把密钥，但返回的密钥列表为空，证据不一致（未知，不等于为空）；刷新后重试", "Runtime reports {} keys but the returned key list is empty \u{2014} inconsistent evidence (unknown, not empty); refresh and retry."),
+    ("运行态未报告该渠道的密钥总数或列表，无法确认是否有密钥（未知，不等于为空）；刷新后重试", "Runtime did not report this provider's key count or list, so whether keys exist is unknown (not empty); refresh and retry."),
+    ("累计用量读取失败：{}（下方累计用量为上次成功数据，可点右上「刷新」重试）", "Failed to read cumulative usage: {} (cumulative usage below is the last successful data; use Refresh at top right to retry)"),
+    ("累计用量首次读取失败：{}（尚无可用累计用量数据，可点右上「刷新」重试）", "First read of cumulative usage failed: {} (no cumulative usage data available yet; use Refresh at top right to retry)"),
+    ("尚未读取运行态路由组（未知，不等于为空）。本地配置中的分组不代表运行态已生效。", "Runtime route groups not read yet (unknown, not empty). Groups in the local config do not mean the runtime has picked them up."),
+    ("运行态已知暂无路由组。「分组管理」新建的是本地配置，运行态生效需网关重新加载后确认。", "Runtime is known to have no route groups. \u{201c}Group management\u{201d} creates local config only; confirm after the gateway reloads."),
+    ("尚未读取运行态路由（未知，不等于为空）。本地 config.yaml 不代表运行态已生效。", "Runtime routes not read yet (unknown, not empty). The local config.yaml does not mean the runtime has picked it up."),
+    ("运行态已知暂无路由。检查 config.yaml 的 routes 是本地配置，生效需网关重新加载后确认。", "Runtime is known to have no routes. Checking routes in config.yaml is local config; confirm after the gateway reloads."),
+    ("筛选无匹配路由。清空上方筛选即可查看全部运行态路由。", "No routes match the filter. Clear the filter above to see all runtime routes."),
 ];
 
 #[cfg(test)]
@@ -1200,6 +1215,38 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "未翻译: {:?}", bad);
+    }
+
+    /// 精细打磨批次2/3 新增文案必须有 EN 映射，且英文值不混中文。
+    #[test]
+    fn polish_batch_strings_have_english_without_cjk() {
+        const KEYS: &[&str] = &[
+            "该渠道运行态暂无密钥。可在本地配置中用「＋ 添加密钥」添加；写入本地配置不代表运行态已生效，需网关重新加载后确认",
+            "当前筛选下无匹配密钥（已返回 {} 条，运行态报告共 {} 把，两者不一致）；清空筛选可查看已返回条目",
+            "当前筛选下无匹配密钥（已返回 {} 条）；清空筛选可查看已返回条目",
+            "当前筛选下无匹配密钥（已返回 {} 条，运行态未报告总数）；清空筛选可查看已返回条目",
+            "运行态报告共 {} 把密钥，但未返回密钥列表，无法确认（未知，不等于为空）；刷新后重试",
+            "运行态报告共 {} 把密钥，但返回的密钥列表为空，证据不一致（未知，不等于为空）；刷新后重试",
+            "运行态未报告该渠道的密钥总数或列表，无法确认是否有密钥（未知，不等于为空）；刷新后重试",
+            "累计用量读取失败：{}（下方累计用量为上次成功数据，可点右上「刷新」重试）",
+            "累计用量首次读取失败：{}（尚无可用累计用量数据，可点右上「刷新」重试）",
+            "尚未读取运行态路由组（未知，不等于为空）。本地配置中的分组不代表运行态已生效。",
+            "运行态已知暂无路由组。「分组管理」新建的是本地配置，运行态生效需网关重新加载后确认。",
+            "尚未读取运行态路由（未知，不等于为空）。本地 config.yaml 不代表运行态已生效。",
+            "运行态已知暂无路由。检查 config.yaml 的 routes 是本地配置，生效需网关重新加载后确认。",
+            "筛选无匹配路由。清空上方筛选即可查看全部运行态路由。",
+        ];
+        for k in KEYS {
+            let v = EN
+                .iter()
+                .find(|(zh, _)| zh == k)
+                .map(|(_, en)| *en)
+                .unwrap_or_else(|| panic!("缺 EN 映射: {k}"));
+            assert!(
+                !v.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                "英文值混中文: {k} -> {v}"
+            );
+        }
     }
 
     /// 占位符数量必须一致：`{}` 个数不同会让 tf() 错位。

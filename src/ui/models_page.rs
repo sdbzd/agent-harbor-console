@@ -1595,11 +1595,3 @@ mod auto_file_row_tests {
     }
 }
 
-
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-pub(crate) fn fixture_catalog_inspection(ui: &mut Ui, models: &[ModelView], inspected: Option<&str>) {
-    // A fixed synthetic selection, not a simulated click or live deployment.
-    // The real catalog renderer retains its own production theme boundary.
-    let mut mui=ModelsUi { inspected_id:inspected.map(str::to_owned), ..Default::default() };
-    let _=show(ui,models,None,None,None,false,None,false,false,None,"",&mut mui);
-}

@@ -74,10 +74,9 @@ fn card(ui: &mut Ui, render: impl FnOnce(&mut Ui)) {
         h
     });
     if min_h>0.0 {
-        Frame::new().fill(if graphite(ui){g::CARD}else{CARD})
-            .stroke(Stroke::new(1.0,ink(ui,BORDER)))
-            .corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(12))
-            .show(ui,|ui| {ui.set_width(ui.available_width()); render(ui); ui.set_min_height(min_h);});
+        // The enclosing reference lane already owns the exact card rectangle.
+        // Adding a Frame minimum after laying out contents inflated the row.
+        render(ui);
         return;
     }
     if short_surface(ui) {
@@ -349,7 +348,7 @@ fn dashboard_blocks(
         // 12/24 reference: four headline cards, three independent panels
         // across the second and third row. No hero or full-height side rail.
         let available=width-gap*2.0;
-        let middle_h=(ui.clip_rect().height()*0.35).clamp(245.0,338.0);
+        let middle_h=(ui.clip_rect().height()*0.38).clamp(270.0,338.0);
         ui.horizontal_top(|ui| {
             reference_lane(ui,available*(1.18/3.25),middle_h,|ui| {
                 reference_trend_panel(ui,range,usage,history,usage_loaded_at);
@@ -364,7 +363,7 @@ fn dashboard_blocks(
             });
         });
         ui.add_space(8.0);
-        let bottom_h=(ui.clip_rect().height()*0.36).clamp(245.0,360.0);
+        let bottom_h=(ui.clip_rect().height()*0.40).clamp(300.0,360.0);
         ui.horizontal_top(|ui| {
             reference_lane(ui,available*(1.05/3.3),bottom_h,|ui| {
                 anchor(ui,DashboardJump::Models);
@@ -387,15 +386,35 @@ fn dashboard_blocks(
         }
         ui.add_space(3.0);
         let lane=(width-gap)*0.5;
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(Vec2::new(lane,0.0),Layout::top_down(Align::Min),|ui| {
-                if short {reference_trend_panel(ui,range,usage,history,usage_loaded_at);}
-                else {usage_overview(ui,range,usage,history,usage_loaded_at);}
+        if short {
+            // Personal-scale monitoring: the activity block is a real
+            // 30-day summary, while the independent historical selector
+            // (including annual zoom) remains reachable below.
+            let total=width-gap*2.0;
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(Vec2::new(total*0.35,0.0),Layout::top_down(Align::Min),|ui| {
+                    reference_trend_panel(ui,range,usage,history,usage_loaded_at);
+                });
+                ui.allocate_ui_with_layout(Vec2::new(total*0.29,0.0),Layout::top_down(Align::Min),|ui| {
+                    section_card(ui,|ui| {
+                        section_title(ui,hourly_tr("近30天活动","30-day activity"),"");
+                        reference_month_activity(ui,history,74.0);
+                    });
+                });
+                ui.allocate_ui_with_layout(Vec2::new(total*0.36,0.0),Layout::top_down(Align::Min),|ui| {
+                    channel_monitor_with_usage(ui,snap,alert,false,usage);
+                });
             });
-            ui.allocate_ui_with_layout(Vec2::new(lane,0.0),Layout::top_down(Align::Min),|ui| {
-                channel_monitor_with_usage(ui,snap,alert,false,usage);
+        } else {
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(Vec2::new(lane,0.0),Layout::top_down(Align::Min),|ui| {
+                    usage_overview(ui,range,usage,history,usage_loaded_at);
+                });
+                ui.allocate_ui_with_layout(Vec2::new(lane,0.0),Layout::top_down(Align::Min),|ui| {
+                    channel_monitor_with_usage(ui,snap,alert,false,usage);
+                });
             });
-        });
+        }
         ui.add_space(8.0);
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(Vec2::new(lane,0.0),Layout::top_down(Align::Min),|ui| {
@@ -455,14 +474,17 @@ fn reference_short_live(ui:&mut Ui,live:Option<crate::ui::live_flow_page::LivePr
 }
 
 fn reference_lane(ui:&mut Ui,width:f32,min_h:f32,render:impl FnOnce(&mut Ui)) {
-    ui.allocate_ui_with_layout(Vec2::new(width,0.0),Layout::top_down(Align::Min),|ui| {
-        ui.set_max_width(width);
-        ui.set_width(width);
-        let id=egui::Id::new("dashboard_reference_panel_height");
-        ui.ctx().data_mut(|d|d.insert_temp(id,(min_h-26.0).max(0.0)));
-        render(ui);
-        ui.ctx().data_mut(|d|d.insert_temp(id,0.0_f32));
-    });
+    let (rect,_)=ui.allocate_exact_size(Vec2::new(width,min_h),Sense::hover());
+    ui.painter().rect_filled(rect,8.0,if graphite(ui){g::CARD}else{CARD});
+    ui.painter().rect_stroke(rect,8.0,Stroke::new(1.0,ink(ui,BORDER)),egui::StrokeKind::Inside);
+    let inner=rect.shrink(12.0);
+    let mut child=ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
+    child.set_clip_rect(child.clip_rect().intersect(inner));
+    child.spacing_mut().item_spacing.y=3.0;
+    let id=egui::Id::new("dashboard_reference_panel_height");
+    child.ctx().data_mut(|d|d.insert_temp(id,1.0_f32));
+    render(&mut child);
+    child.ctx().data_mut(|d|d.insert_temp(id,0.0_f32));
 }
 
 // The reference card wall is exactly four equally weighted pairs. Values
@@ -612,7 +634,7 @@ fn reference_trend_panel(ui:&mut Ui,range:DashboardRange,usage:Option<&UsageView
             muted(ui,hourly_tr("暂无趋势记录","No trend records"));
         } else {
             let width=ui.available_width();
-            let (r,_)=ui.allocate_exact_size(Vec2::new(width,if short_surface(ui){92.0}else{177.0}),Sense::hover());
+            let (r,_)=ui.allocate_exact_size(Vec2::new(width,if short_surface(ui){68.0}else{150.0}),Sense::hover());
             let p=ui.painter_at(r);
             let font=egui::FontId::monospace(10.0);
             let plot=Rect::from_min_max(r.left_top()+Vec2::new(48.0,6.0),r.right_bottom()-Vec2::new(2.0,19.0));
@@ -1489,7 +1511,7 @@ fn channel_monitor_with_usage(ui:&mut Ui,snap:&Snapshot,alert:Option<&BreakerAle
         let mut providers: Vec<_> = snap.providers.iter().collect();
         providers.sort_by(|a, b| rank(&a.computed_status).cmp(&rank(&b.computed_status))
             .then_with(|| a.name.cmp(&b.name)));
-        let visible_rows=if short_surface(ui) {4} else if ui.available_width()>=590.0 {12}else if include_snapshot {10}else{5};
+        let visible_rows=if short_surface(ui) {4} else if ui.available_width()>=590.0 || (include_snapshot && ui.ctx().viewport_rect().width()>=1280.0) {12}else if include_snapshot {10}else{5};
         // Model-row attribution is a partial subtotal, never a provider total.
         // A missing provider row is unknown, not a measured zero.
         let mut attributed=std::collections::BTreeMap::<&str,Option<u64>>::new();
@@ -2568,7 +2590,7 @@ fn model_distribution_ext(ui:&mut Ui,usage:Option<&UsageView>,include_channels:b
         };
         let short=short_surface(ui);
         let visible_rows=if short {4} else {6};
-        let two_lanes=!short && ui.available_width()>=640.0;
+        let two_lanes=!short && (ui.available_width()>=640.0 || (include_channels && ui.ctx().viewport_rect().width()>=1280.0));
         if two_lanes && top.len()>6 {
             // Wide all-TOP12 display. Keep the narrow scroll state untouched
             // so returning to the narrow viewport preserves its position.

@@ -522,55 +522,77 @@ fn reference_kpis(ui:&mut Ui,usage:Option<&UsageView>,snap:&Snapshot,
             let (r,_)=ui.allocate_exact_size(Vec2::new(w,if short {92.0}else{128.0}),Sense::hover());
             ui.painter().rect_filled(r,8.0,if graphite(ui){g::CARD}else{CARD});
             ui.painter().rect_stroke(r,8.0,Stroke::new(1.0,ink(ui,BORDER)),egui::StrokeKind::Inside);
+            // Reserve the chart band before laying out labels, irrespective of
+            // font metrics, long values, or the short-window breakpoint.
+            let inner=r.shrink(if short {7.0}else{10.0});
+            let graph_h=if short {19.0}else{28.0};
+            let graph=Rect::from_min_max(Pos2::new(inner.left(),inner.bottom()-graph_h),inner.right_bottom());
+            let body=Rect::from_min_max(inner.left_top(),Pos2::new(inner.right(),graph.top()-3.0));
             {
-                let mut child=ui.new_child(egui::UiBuilder::new().max_rect(r.shrink(if short {7.0}else{10.0})).layout(Layout::top_down(Align::Min)));
+                let mut child=ui.new_child(egui::UiBuilder::new().max_rect(body).layout(Layout::top_down(Align::Min)));
                 let ui=&mut child;
-                ui.set_clip_rect(ui.clip_rect().intersect(r));
-                ui.spacing_mut().item_spacing.y=3.0;
-                    if i<3 {
-                        let index=[1,3,0][i];
-                        let label=[i18n::t("请求数"),i18n::t("成功率"),i18n::t("总 Token")][i];
+                ui.set_clip_rect(ui.clip_rect().intersect(body));
+                ui.spacing_mut().item_spacing.y=2.0;
+                if i<3 {
+                    let index=[1,3,0][i];
+                    let label=[i18n::t("请求数"),i18n::t("成功率"),i18n::t("总 Token")][i];
+                    ui.horizontal(|ui| {
                         ui.label(RichText::new(label).size(12.0).strong());
-                        if let Some(a)=u.as_ref(){
-                            let (_,value,sub,_)=&a[index];
-                            ui.horizontal(|ui| {
-                                let font_size=if short {25.0}else{40.0};
-                                let font=egui::FontId::monospace(font_size);
-                                let need=ui.painter().layout_no_wrap(value.clone(),font,ink(ui,TEXT)).size().x;
-                                let adjusted=(font_size*ui.available_width()/need.max(1.0)).min(font_size).max(12.0);
-                                ui.label(RichText::new(value).monospace().size(adjusted).strong()).on_hover_text(value);
-                            });
-                            if i==1 {
-                                ui.horizontal(|ui| {
-                                    ui.label(i18n::t("错误"));
-                                    ui.label(RichText::new(&a[2].1).color(ink(ui,a[2].3)).monospace().strong());
-                                });
-                            }else if !sub.is_empty() && !short && i!=2 {muted(ui,sub);}
-                            if i==2 && range==DashboardRange::Day && !short {
-                                if let Some(v)=usage {
-                                    ui.horizontal_wrapped(|ui| {
-                                        muted(ui,i18n::t("上游实报"));
-                                        ui.label(RichText::new(fmt_num(v.summary.reported_tokens)).monospace().small());
-                                        muted(ui,i18n::t("本地估算"));
-                                        ui.label(RichText::new(fmt_num(v.summary.estimated_tokens)).monospace().small());
-                                    });
-                                }
+                        if short && i==1 {
+                            if let Some(a)=u.as_ref() {
+                                ui.add(egui::Label::new(RichText::new(format!("{} {}",i18n::t("错误"),a[2].1)).size(10.0).color(ink(ui,a[2].3))).truncate()).on_hover_text(&a[2].1);
                             }
-                            if !short && !buckets.is_empty(){reference_kpi_sparkline(ui,&buckets,i,ui.available_width(),28.0);}
-                        }else {muted(ui,"—");}
-                    } else if snap.ok {
-                        ui.label(RichText::new(hourly_tr("健康渠道","Healthy channels")).size(12.0).strong());
-                        ui.label(RichText::new(format!("{} / {}",snap.healthy_count(),snap.providers.len())).monospace().size(if short {25.0}else{40.0}).strong());
-                        reference_health_bar(ui,snap,if short {6.0}else{10.0});
+                        }
+                    });
+                    if let Some(a)=u.as_ref(){
+                        let (_,value,sub,_)=&a[index];
+                        ui.horizontal(|ui| {
+                            let font_size=if short {23.0}else{35.0};
+                            let font=egui::FontId::monospace(font_size);
+                            let need=ui.painter().layout_no_wrap(value.clone(),font,ink(ui,TEXT)).size().x;
+                            let adjusted=(font_size*ui.available_width()/need.max(1.0)).min(font_size).max(12.0);
+                            ui.label(RichText::new(value).monospace().size(adjusted).strong()).on_hover_text(value);
+                        });
+                        if i==1 && !short {
+                            ui.horizontal(|ui| {
+                                ui.label(i18n::t("错误"));
+                                ui.label(RichText::new(&a[2].1).color(ink(ui,a[2].3)).monospace().strong());
+                            });
+                        }else if !sub.is_empty() && !short && i!=2 {muted(ui,sub);}
+                        if i==2 && range==DashboardRange::Day && !short {
+                            if let Some(v)=usage {
+                                ui.horizontal_wrapped(|ui| {
+                                    muted(ui,i18n::t("上游实报"));
+                                    ui.label(RichText::new(fmt_num(v.summary.reported_tokens)).monospace().small());
+                                    muted(ui,i18n::t("本地估算"));
+                                    ui.label(RichText::new(fmt_num(v.summary.estimated_tokens)).monospace().small());
+                                });
+                            }
+                        }
+                    }else {muted(ui,"—");}
+                } else if snap.ok {
+                    ui.label(RichText::new(hourly_tr("健康渠道","Healthy channels")).size(12.0).strong());
+                    let resource_hint=gateway_cards(snap).iter().map(|(label,value,_,_)|format!("{label} {value}")).collect::<Vec<_>>().join(" · ");
+                    ui.label(RichText::new(format!("{} / {}",snap.healthy_count(),snap.providers.len())).monospace().size(if short {23.0}else{35.0}).strong()).on_hover_text(resource_hint);
+                    if !short {
                         ui.horizontal_wrapped(|ui| {
                             for (label,value,sub,_) in gateway_cards(snap) {
                                 ui.label(RichText::new(label).small().color(ink(ui,TEXT_MUTED)));
                                 ui.label(RichText::new(value).monospace().small().strong()).on_hover_text(sub);
                             }
                         });
-                    } else {
-                        muted(ui,i18n::t("当前网关状态未确认"));
                     }
+                } else {
+                    muted(ui,i18n::t("当前网关状态未确认"));
+                }
+            }
+            let mut footer=ui.new_child(egui::UiBuilder::new().max_rect(graph).layout(Layout::top_down(Align::Min)));
+            footer.set_clip_rect(footer.clip_rect().intersect(graph));
+            footer.spacing_mut().item_spacing.y=0.0;
+            if i<3 {
+                reference_kpi_sparkline(&mut footer,&buckets,i,graph.width(),graph_h);
+            }else if snap.ok {
+                reference_health_bar(&mut footer,snap,if short {10.0}else{16.0});
             }
         }
     });
@@ -603,22 +625,50 @@ fn reference_kpi_sparkline(ui:&mut Ui,buckets:&[DashboardTrendBucket],kind:usize
         1=>{let (n,e)=(b.requests?,b.errors?);(n>0 && e<=n).then(||(n-e) as f64/n as f64)},
         _=>b.token.and_then(|(a,z)|a.checked_add(z)).map(|n|n as f64)
     }};
-    let peak=if kind==1 {1.0}else{buckets.iter().filter_map(get).fold(0.0_f64,f64::max).max(1.0)};
     let (r,hit)=ui.allocate_exact_size(Vec2::new(width.max(1.0),height),Sense::hover());
     let p=ui.painter_at(r);
-    let color=ink(ui,TEXT_MUTED);
-    let fill=color.gamma_multiply(0.15);
+    let color=ink(ui,TEXT);
+    let fill=color.gamma_multiply(0.13);
+    let ceiling=buckets.iter().filter_map(get).fold(0.0_f64,f64::max);
+    let observed_min=buckets.iter().filter_map(get).fold(f64::INFINITY,f64::min);
+    if !observed_min.is_finite() {
+        p.text(r.center(),egui::Align2::CENTER_CENTER,hourly_tr("暂无趋势","No trend data"),egui::FontId::proportional(10.0),ink(ui,TEXT_MUTED));
+        return;
+    }
+    // Success ratios near 100% would be indistinguishable on a full 0–100%
+    // axis. Use a bounded, explicitly disclosed local axis (at least 0.1pp).
+    let (lower,upper)=if kind==1 {
+        let hi=(ceiling+0.0005).min(1.0).max(0.001);
+        let lo=(observed_min-0.0005).max(0.0).min(hi-0.001);
+        (lo,hi)
+    }else{(0.0,ceiling.max(1.0))};
+    p.line_segment([r.left_bottom(),r.right_bottom()],Stroke::new(1.0,ink(ui,BORDER)));
     let mut previous=None;
     let n=(buckets.len().saturating_sub(1)).max(1) as f32;
     for (i,b) in buckets.iter().enumerate(){
-        let point=get(b).map(|v|Pos2::new(r.left()+r.width()*i as f32/n,r.bottom()-2.0-(r.height()-4.0)*(v/peak) as f32));
+        let point=get(b).map(|v|Pos2::new(r.left()+2.0+(r.width()-4.0)*i as f32/n,r.bottom()-2.0-(r.height()-4.0)*((v-lower)/(upper-lower)) as f32));
         if let (Some(a),Some(z))=(previous,point){
             p.add(egui::Shape::convex_polygon(vec![a,z,Pos2::new(z.x,r.bottom()),Pos2::new(a.x,r.bottom())],fill,Stroke::NONE));
             p.line_segment([a,z],Stroke::new(1.8,color));
+        }else if let Some(z)=point {
+            p.circle_filled(z,1.6,color);
         }
         previous=point;
     }
-    hit.on_hover_text(hourly_tr("历史桶趋势；独立历史快照，未知段断开","Historical bins; independent receipt; unknown gaps are not joined"));
+    let scope=if kind==1 {format!("{} {:.3}%–{:.3}%",hourly_tr("局部纵轴","Local Y axis"),lower*100.0,upper*100.0)}
+        else {format!("0 – {}",fmt_num(upper as u64))};
+    let hint=if let Some(pos)=hit.hover_pos() {
+        let index=(((pos.x-r.left())/r.width()).clamp(0.0,1.0)*n).round() as usize;
+        buckets.get(index).map(|b| {
+            let value=match (kind,get(b)) {
+                (1,Some(v))=>format!("{:.4}%",v*100.0),
+                (_,Some(v))=>fmt_num(v as u64),
+                _=>hourly_tr("未知","Unknown").to_owned()
+            };
+            format!("{} · {}\n{}",b.label,value,scope)
+        }).unwrap_or(scope)
+    }else{scope};
+    hit.on_hover_text(format!("{}\n{}",hint,hourly_tr("独立历史快照，未知段断开","Independent history receipt; unknown gaps not joined")));
 }
 
 fn reference_sparkline(ui:&mut Ui,buckets:&[DashboardTrendBucket],errors:bool,width:f32,height:f32) {
@@ -3405,6 +3455,37 @@ mod hourly_token_tests {
                 assert_eq!(exists(&desktop,i18n::t("供应商")),if ok {1}else{0});
                 let narrow=render(900.0,1100.0,Vec::new());
                 assert_eq!(exists(&narrow,rtk_name),0,"narrow group reopened after resize");
+            }
+        }
+    }
+
+    #[test]
+    fn reference_kpi_sparklines_fit_both_widths_and_unknown_data_is_not_zero() {
+        let buckets=vec![
+            DashboardTrendBucket {label:"a".into(),token:Some((10,5)),requests:Some(10),errors:Some(1)},
+            DashboardTrendBucket {label:"b".into(),token:Some((20,10)),requests:Some(20),errors:Some(0)},
+            DashboardTrendBucket {label:"gap".into(),token:None,requests:None,errors:None},
+            DashboardTrendBucket {label:"zero".into(),token:Some((0,0)),requests:Some(0),errors:Some(0)},
+        ];
+        for dark in [false,true] {
+            for (width,height) in [(190.0,19.0),(360.0,28.0)] {
+                let ctx=egui::Context::default();
+                theme::apply_light(&ctx);
+                theme::set_graphite(&ctx,dark);
+                let output=ctx.run_ui(egui::RawInput {
+                    screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(900.0,560.0))),
+                    ..Default::default()
+                },|ui| {
+                    for kind in 0..3 {
+                        reference_kpi_sparkline(ui,&buckets,kind,width,height);
+                    }
+                    reference_kpi_sparkline(ui,&[],0,width,height);
+                });
+                let segments=output.shapes.iter().filter(|s|matches!(&s.shape,egui::Shape::LineSegment{..})).count();
+                // Three axes and at least one actual adjacent pair per metric.
+                // Missing bins must not prevent valid segments being painted.
+                assert!(segments>=6,"missing chart strokes");
+                assert!(output.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==hourly_tr("暂无趋势","No trend data"))));
             }
         }
     }

@@ -1264,6 +1264,7 @@ impl App {
         self.auto_catalog_gate.invalidate();
         self.analytics = None;
         self.analytics_loading = false;
+        self.aui.reset_metadata();
         self.config = None;
         self.config_loading = false;
         self.strategy = None;
@@ -1593,8 +1594,8 @@ impl eframe::App for App {
         while let Ok(r) = self.analytics_rx.try_recv() {
             self.analytics_loading = false;
             match r {
-                Ok(v) => self.analytics = Some(v),
-                Err(e) => self.toast = Some((e, theme::RED, Instant::now())),
+                Ok(v) => { self.analytics = Some(v); self.aui.metadata_loaded(); }
+                Err(e) => { self.aui.metadata_failed(e.clone()); self.toast = Some((e, theme::RED, Instant::now())); }
             }
         }
         while let Ok(r) = self.config_rx.try_recv() {

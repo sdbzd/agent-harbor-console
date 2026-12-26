@@ -653,36 +653,80 @@ pub fn fetch_provider_models(base: &str, provider: &str) -> Result<ProviderModel
 /// GET /admin/metadata — 元数据统计（错误分类 / 失败模型 / 学习到的限流）
 pub fn fetch_analytics(base: &str) -> Result<AnalyticsView, String> {
     let v = get_json(base, "/admin/metadata")?;
-    let mut error_categories: Vec<(String, u64)> = v["error_categories"]
-        .as_object()
-        .map(|o| {
-            o.iter()
-                .map(|(k, x)| (k.clone(), x.as_u64().unwrap_or(0)))
-                .collect()
-        })
-        .unwrap_or_default();
-    error_categories.sort_by(|a, b| b.1.cmp(&a.1));
-    let mut top_failing: Vec<(String, u64)> = v["top_failing_models"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|m| (s(&m["model"]), u(&m["errors"])))
-                .collect()
-        })
-        .unwrap_or_default();
-    top_failing.sort_by(|a, b| b.1.cmp(&a.1));
+    parse_analytics(&v)
+}
+
+// Missing / malformed metadata is not a known zero. Match the Core summary
+// contract, retaining compatibility with complete legacy bodies without enabled.
+fn parse_analytics(v: &Value) -> Result<AnalyticsView, String> {
+    if v.get("enabled").is_some_and(|enabled| enabled.as_bool() != Some(true)) {
+        return Err("Metadata statistics unavailable".into());
+    }
+    let count = |field: &str| v[field].as_u64()
+        .ok_or_else(|| format!("Invalid metadata count: {field}"));
+    let categories = v["error_categories"].as_object()
+        .ok_or_else(|| "Invalid metadata error categories".to_string())?;
+    let mut error_categories = Vec::new();
+    for (name, value) in categories {
+        let n = value.as_u64().ok_or_else(|| "Invalid metadata category count".to_string())?;
+        error_categories.push((name.clone(), n));
+    }
+    error_categories.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let rows = v["top_failing_models"].as_array()
+        .ok_or_else(|| "Invalid metadata failure rows".to_string())?;
+    let mut top_failing = Vec::new();
+    for row in rows {
+        let name = row["model"].as_str().filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "Invalid metadata failure model".to_string())?;
+        let n = row["errors"].as_u64().ok_or_else(|| "Invalid metadata failure count".to_string())?;
+        top_failing.push((name.to_string(), n));
+    }
+    top_failing.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     Ok(AnalyticsView {
-        total_models: u(&v["total_models"]),
-        usage_records: u(&v["usage_records"]),
-        error_total: u(&v["error_total"]),
-        learned_rate_limits: u(&v["learned_rate_limits"]),
-        with_vision: u(&v["with_vision"]),
-        with_pricing: u(&v["with_pricing"]),
-        with_context_window: u(&v["with_context_window"]),
-        synced_sources: u(&v["synced_sources"]),
+        total_models: count("total_models")?,
+        usage_records: count("usage_records")?,
+        error_total: count("error_total")?,
+        learned_rate_limits: count("learned_rate_limits")?,
+        with_vision: count("with_vision")?,
+        with_pricing: count("with_pricing")?,
+        with_context_window: count("with_context_window")?,
+        synced_sources: count("synced_sources")?,
         error_categories,
         top_failing,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn metadata_summary_requires_reported_counts_and_collections() {
+    let fixture = serde_json::json!({
+        "enabled": true, "total_models": 0, "usage_records": 0, "error_total": 0,
+        "learned_rate_limits": 0, "with_vision": 0, "with_pricing": 0,
+        "with_context_window": 0, "synced_sources": 0,
+        "error_categories": {}, "top_failing_models": []
+    });
+    let data = parse_analytics(&fixture).unwrap();
+    assert_eq!(data.total_models, 0);
+    assert!(data.error_categories.is_empty() && data.top_failing.is_empty());
+    for field in ["total_models", "usage_records", "error_total", "learned_rate_limits",
+        "with_vision", "with_pricing", "with_context_window", "synced_sources",
+        "error_categories", "top_failing_models"] {
+        let mut missing = fixture.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        assert!(parse_analytics(&missing).is_err(), "{field}");
+        let mut invalid = fixture.clone();
+        invalid[field] = serde_json::json!("0");
+        assert!(parse_analytics(&invalid).is_err(), "{field}");
+    }
+    let mut disabled = fixture.clone();
+    disabled["enabled"] = serde_json::json!(false);
+    assert!(parse_analytics(&disabled).is_err());
+    let mut malformed = fixture.clone();
+    malformed["top_failing_models"] = serde_json::json!([{"model":"m","errors":null}]);
+    assert!(parse_analytics(&malformed).is_err());
+    malformed["top_failing_models"] = serde_json::json!([]);
+    malformed["error_categories"] = serde_json::json!({"transport":-1});
+    assert!(parse_analytics(&malformed).is_err());
 }
 
 /// GET /admin/config — 只读配置概览（用于设置页）

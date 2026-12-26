@@ -175,7 +175,10 @@ pub struct ModelView {
     pub provider: String,
     pub overall_status: String, // available | degraded | unavailable | ...
     pub provider_status: String,
+    /// Legacy convenience bit; only an explicit true is enabled.
     pub enabled: bool,
+    /// Exact runtime allowlist evidence. Missing/null/invalid is unknown.
+    pub reported_enabled: Option<bool>,
     pub available_keys: u64,
     pub supported_keys: u64,
     pub context_window: Option<u64>,

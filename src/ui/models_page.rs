@@ -89,16 +89,12 @@ impl ModelsUi {
             }
         }
         match self.filter {
-            // 【准确显示 · 勿回退】2026-11-16 起健康度改用网关 `overall_status`，
-            // 于是 `health_of(m) == Normal` 与 `m.enabled` **恒等**（`available` 就是
-            // 「已放行且至少一个 key 可用」）。所以「正常」这一档不能再留 —— 否则
-            // 「已启用」和「正常」两个按钮永远同一个数，用户会以为其中一个坏了。
-            // 换成「降级」档（`overall_status == partial`：provider 有 key 不可用但
-            // 至少一个可用），与「已启用」互补。
-            1 => m.enabled,
+            // Enabled/disabled filters require explicit runtime evidence.
+            // Unknown rows remain in All; health is a separate property.
+            1 => m.reported_enabled == Some(true),
             2 => health_of(m) == Health::Flaky,
             3 => health_of(m) == Health::Abnormal,
-            4 => !m.enabled,
+            4 => m.reported_enabled == Some(false),
             _ => true,
         }
     }
@@ -145,7 +141,7 @@ fn filter_counts(mui: &ModelsUi, models: &[ModelView]) -> [usize; 5] {
             continue;
         }
         c[0] += 1;
-        if m.enabled {
+        if m.reported_enabled == Some(true) {
             c[1] += 1;
         }
         let health = health_of(m);
@@ -156,7 +152,7 @@ fn filter_counts(mui: &ModelsUi, models: &[ModelView]) -> [usize; 5] {
         if health == Health::Abnormal {
             c[3] += 1;
         }
-        if !m.enabled {
+        if m.reported_enabled == Some(false) {
             c[4] += 1;
         }
     }
@@ -209,8 +205,22 @@ pub(crate) fn auto_entry_unambiguous(rows: &[ModelView], provider: &str, model: 
     selected == 1
 }
 
-fn auto_row_state(enabled: bool, exclude: Option<&[String]>, provider: &str, model: &str) -> AutoRowState {
-    if !enabled { return AutoRowState::Disabled; }
+/// A real deployment toggle requires exactly one nonblank runtime identity
+/// and an explicit boolean, including when invoked outside the table.
+pub(crate) fn runtime_toggle_state(rows: &[ModelView], provider: &str, model: &str) -> Option<bool> {
+    if provider.trim().is_empty() || model.trim().is_empty() { return None; }
+    let mut matching = rows.iter().filter(|r| r.provider == provider && r.model == model);
+    let row = matching.next()?;
+    if matching.next().is_some() { return None; }
+    row.reported_enabled
+}
+
+fn auto_row_state(enabled: Option<bool>, exclude: Option<&[String]>, provider: &str, model: &str) -> AutoRowState {
+    match enabled {
+        None => return AutoRowState::Unknown,
+        Some(false) => return AutoRowState::Disabled,
+        Some(true) => {}
+    }
     let Some(exclude) = exclude else { return AutoRowState::Unknown; };
     if exclude.iter().any(|e| e == model) { AutoRowState::GlobalExcluded }
     else if excluded(exclude, provider, model) { AutoRowState::ProviderExcluded }
@@ -246,6 +256,7 @@ pub fn show(
     exclude: Option<&[String]>,
     exclude_error: Option<&str>,
     auto_actions_ready: bool,
+    runtime_actions_ready: bool,
     strategy: Option<&StrategyView>,
     loading: bool,
     toggle_busy: bool,
@@ -259,7 +270,7 @@ pub fn show(
             mui.detail = None;
             mui.auto_file_confirmation = None;
         } else {
-            return show_deployments(ui, models, enabled, exclude, exclude_error, auto_actions_ready, strategy, loading, toggle_busy, err, cfg_dir, mui);
+            return show_deployments(ui, models, enabled, exclude, exclude_error, auto_actions_ready, runtime_actions_ready, strategy, loading, toggle_busy, err, cfg_dir, mui);
         }
     }
     graphite_page(ui, |ui| show_catalog(ui, models, loading, err, mui))
@@ -275,7 +286,8 @@ enum CatalogHealth {
 fn catalog_health(row: &ModelView) -> CatalogHealth {
     // "unhealthy" reports the last provider discovery probe, not model key availability.
     // A retained model may still have usable keys; use the model's own catalog counts.
-    if !row.enabled || matches!(row.provider_status.as_str(),
+    if row.reported_enabled.is_none() { return CatalogHealth::Unknown; }
+    if row.reported_enabled == Some(false) || matches!(row.provider_status.as_str(),
         "disabled" | "cooldown" | "exhausted" | "unavailable") {
         return CatalogHealth::NotReady;
     }
@@ -500,12 +512,12 @@ mod model_catalog_tests {
     fn keeps_exact_ids_and_separates_cooldown_from_a_ready_catalog_provider() {
         let id = "vendor/model:free";
         let records = [
-            ModelView { model: id.into(), provider: "a".into(), enabled: true,
+            ModelView { model: id.into(), provider: "a".into(), enabled: true, reported_enabled: Some(true),
                 overall_status: "available".into(), available_keys: 1, ..Default::default() },
-            ModelView { model: id.into(), provider: "b".into(), enabled: true,
+            ModelView { model: id.into(), provider: "b".into(), enabled: true, reported_enabled: Some(true),
                 overall_status: "available".into(), provider_status: "cooldown".into(),
                 available_keys: 1, ..Default::default() },
-            ModelView { model: "vendor/model".into(), provider: "a".into(), enabled: true,
+            ModelView { model: "vendor/model".into(), provider: "a".into(), enabled: true, reported_enabled: Some(true),
                 overall_status: "available".into(), ..Default::default() },
         ];
         let groups = model_catalog(&records, "", false);
@@ -518,7 +530,7 @@ mod model_catalog_tests {
 
     #[test]
     fn discovery_probe_failure_does_not_override_model_catalog_availability() {
-        let retained = ModelView { model: "m".into(), provider: "p".into(), enabled: true,
+        let retained = ModelView { model: "m".into(), provider: "p".into(), enabled: true, reported_enabled: Some(true),
             supported_keys: 1, available_keys: 1, overall_status: "available".into(),
             provider_status: "unhealthy".into(), ..Default::default() };
         assert_eq!(catalog_health(&retained), CatalogHealth::Ready);
@@ -531,7 +543,7 @@ mod model_catalog_tests {
         assert_eq!(model_catalog(&records, "", true)["m"]["p"], CatalogHealth::Unknown);
         let unavailable = ModelView { available_keys: 0, overall_status: "unavailable".into(), ..retained.clone() };
         assert_eq!(catalog_health(&unavailable), CatalogHealth::NotReady);
-        let disabled = ModelView { enabled: false, ..retained.clone() };
+        let disabled = ModelView { enabled: false, reported_enabled: Some(false), ..retained.clone() };
         assert_eq!(catalog_health(&disabled), CatalogHealth::NotReady);
         let unknown = ModelView { overall_status: "unknown".into(), ..retained.clone() };
         assert_eq!(catalog_health(&unknown), CatalogHealth::Unknown);
@@ -545,7 +557,7 @@ mod model_catalog_tests {
 
     #[test]
     fn duplicate_conflicting_provider_rows_stay_unknown_without_double_counting() {
-        let known = ModelView { model: "m".into(), provider: "p".into(), enabled: true,
+        let known = ModelView { model: "m".into(), provider: "p".into(), enabled: true, reported_enabled: Some(true),
             overall_status: "available".into(), available_keys: 1, ..Default::default() };
         let other = ModelView { overall_status: "unavailable".into(), ..known.clone() };
         let records = [known, other];
@@ -586,7 +598,7 @@ mod model_catalog_tests {
                     crate::theme::set_graphite(&ctx, dark);
                     let rows = (0..count).map(|n| ModelView {
                         model: format!("test-model-{n:03}"), provider: "test".into(),
-                        enabled: true, overall_status: "available".into(),
+                        enabled: true, reported_enabled: Some(true), overall_status: "available".into(),
                         available_keys: 1, supported_keys: 1, ..Default::default()
                     }).collect::<Vec<_>>();
                     let mut mui = ModelsUi::default();
@@ -625,6 +637,19 @@ mod model_catalog_tests {
 
 }
 
+/// Unknown or ambiguous identities show a passive dash, never a fake switch.
+fn runtime_model_toggle(ui: &mut Ui, state: Option<bool>, ready: bool) -> Option<bool> {
+    let Some(on) = state else {
+        ui.label(RichText::new("—").color(TEXT_MUTED)).on_hover_text(ctl_text(
+            "模型启用状态或身份未确认，请刷新后重试",
+            "Model allowlist state or identity is unverified. Refresh and retry."));
+        return None;
+    };
+    let response = confirmed_switch_sized(ui, on, 34.0, 20.0, ready)
+        .on_hover_text(i18n::t("启用 / 停用该模型（写入该渠道的放行名单）"));
+    (ready && response.changed()).then_some(!on)
+}
+
 /// Existing per-provider deployment editor; action signatures are unchanged.
 #[allow(clippy::too_many_arguments)]
 fn show_deployments(
@@ -634,6 +659,7 @@ fn show_deployments(
     exclude: Option<&[String]>,
     exclude_error: Option<&str>,
     auto_actions_ready: bool,
+    runtime_actions_ready: bool,
     strategy: Option<&StrategyView>,
     loading: bool,
     toggle_busy: bool,
@@ -680,6 +706,7 @@ fn show_deployments(
             SortKey::SuccessRate => Some((a.0.requests_7d == 0, b.0.requests_7d == 0)),
             SortKey::TokS => Some((a.0.tok_s.is_none(), b.0.tok_s.is_none())),
             SortKey::Score => Some((a.1.is_none(), b.1.is_none())),
+            SortKey::On => Some((a.0.reported_enabled.is_none(), b.0.reported_enabled.is_none())),
             _ => None,
         };
         if let Some((a_missing, b_missing)) = missing {
@@ -711,10 +738,14 @@ fn show_deployments(
                 .cmp(&b.0.model.to_lowercase())
                 .then_with(|| a.0.provider.cmp(&b.0.provider)),
             // 启用列：false < true（升序=已启用的排后面；点表头切升降）
-            SortKey::On => a.0.enabled.cmp(&b.0.enabled),
+            SortKey::On => a.0.reported_enabled.cmp(&b.0.reported_enabled),
             // 自动路由列：参与 /auto = 已启用 且 未排除
             SortKey::Auto => {
-                let auto = |m: &ModelView| exclude.map(|list| m.enabled && !excluded(list, &m.provider, &m.model));
+                let auto = |m: &ModelView| match m.reported_enabled {
+                    Some(false) => Some(false),
+                    Some(true) => exclude.map(|list| !excluded(list, &m.provider, &m.model)),
+                    None => None,
+                };
                 let auto_a = auto(a.0);
                 let auto_b = auto(b.0);
                 auto_a.cmp(&auto_b)
@@ -793,7 +824,8 @@ fn show_deployments(
         .iter()
         .filter(|r| health_of(&r.0) == Health::Abnormal)
         .count();
-    let n_enabled = rows.iter().filter(|r| r.0.enabled).count();
+    let n_enabled = rows.iter().filter(|r| r.0.reported_enabled == Some(true)).count();
+    let n_unknown = rows.iter().filter(|r| r.0.reported_enabled.is_none()).count();
     let n_err: u64 = rows.iter().map(|r| r.0.error_total).sum();
     let n_prov: usize = {
         let mut v: Vec<&str> = rows.iter().map(|r| r.0.provider.as_str()).collect();
@@ -829,6 +861,10 @@ fn show_deployments(
         if gate_enabled.is_none() {
             muted(ui, i18n::t("尚未取得全局模型放行清单"));
         }
+        if !runtime_actions_ready && !loading {
+            muted(ui, ctl_text("运行态目录未确认或已过期，启停暂不可操作，请刷新。",
+                "Runtime catalog unverified or stale. Refresh before changing allowlist status."));
+        }
         ui.add_space(12.0);
 
         // ── 统计卡：`ui.columns` 等宽分栏，宽度交给 egui 算，不手算像素 ──
@@ -840,6 +876,7 @@ fn show_deployments(
         let stats = [
             (i18n::t("模型总数"), models.len() as u64, TEXT),
             (i18n::t("已启用"), n_enabled as u64, BLUE),
+            (ctl_text("启用未知", "Allowlist unknown"), n_unknown as u64, TEXT_MUTED),
             (i18n::t("健康"), n_healthy as u64, GREEN),
             (i18n::t("待测"), n_untested as u64, if n_untested > 0 { AMBER } else { TEXT_MUTED }),
             (i18n::t("降级"), n_flaky as u64, if n_flaky > 0 { AMBER } else { TEXT_MUTED }),
@@ -881,7 +918,7 @@ fn show_deployments(
             let eligible = auto_actions_ready && !loading && !toggle_busy && err.is_none()
                 && auto_entry_unambiguous(models, &provider, &model)
                 && models.iter().any(|row| row.provider == provider && row.model == model &&
-                    matches!(auto_row_state(row.enabled, exclude, &provider, &model),
+                    matches!(auto_row_state(row.reported_enabled, exclude, &provider, &model),
                         AutoRowState::ProviderExcluded | AutoRowState::Included))
                 && exclude.is_some_and(|list| list.iter().any(|e| e == &entry) == expected_excluded);
             ui.label(ctl_text("确认本地文件条目修改（不是网关即时状态）", "Confirm local file entry edit (not immediate runtime state)"));
@@ -1181,11 +1218,9 @@ fn show_deployments(
                             // 真实开关：写 /admin/providers/{p}/models/{m}/toggle
                             // 开关状态 = 该渠道放行名单里有没有这个模型（m.enabled 由
                             // /admin/models/available 按 provider_gates 计算，渠道级精确）。
-                            let mut on = m.enabled;
-                            if switch_sized(ui, &mut on, 34.0, 20.0, !toggle_busy && !loading && err.is_none())
-                                .on_hover_text(i18n::t("启用 / 停用该模型（写入该渠道的放行名单）"))
-                                .changed()
-                            {
+                            let state = runtime_toggle_state(models, &m.provider, &m.model);
+                            if let Some(on) = runtime_model_toggle(ui, state,
+                                runtime_actions_ready && !toggle_busy && !loading && err.is_none()) {
                                 action = ModelsAction::Toggle(m.provider.clone(), m.model.clone(), on);
                             }
                         }
@@ -1195,7 +1230,7 @@ fn show_deployments(
                             // 候选池，所以画成「——」而不是一个灰色开关 —— 灰开关会让
                             // 用户以为「点了没反应」，用户就是这么报的。
                             // 未放行的模型不写 exclude_models（写进去也没意义）。
-                            let on_now = match auto_row_state(m.enabled, exclude, &m.provider, &m.model) {
+                            let on_now = match auto_row_state(m.reported_enabled, exclude, &m.provider, &m.model) {
                                 AutoRowState::Disabled => {
                                     ui.add(Label::new(RichText::new("——").size(11.0).color(TEXT_MUTED)).truncate())
                                         .on_hover_text(i18n::t("该模型未放行，不在 /auto 候选池里 —— 先在「启用」列打开"));
@@ -1203,7 +1238,7 @@ fn show_deployments(
                                 }
                                 AutoRowState::Unknown => {
                                     ui.label(RichText::new("—").color(TEXT_MUTED))
-                                        .on_hover_text(ctl_text("Auto 配置未确认", "Auto configuration unverified"));
+                                        .on_hover_text(ctl_text("模型启用状态或 Auto 配置未确认", "Model allowlist state or Auto configuration unverified"));
                                     return;
                                 }
                                 AutoRowState::GlobalExcluded => {
@@ -1386,6 +1421,7 @@ fn model_status(s: &str) -> (&'static str, Color32) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Health {
     Disabled,
+    Unknown,
     Untested,
     Normal,
     Flaky,
@@ -1410,8 +1446,10 @@ enum Health {
 /// 401 失效的 key 由网关侧处理（`unavailable` 自动禁用），控制台不额外处理；
 /// 用户明确「等后期更新 key」。
 fn health_of(m: &ModelView) -> Health {
-    if !m.enabled {
-        return Health::Disabled;
+    match m.reported_enabled {
+        None => return Health::Unknown,
+        Some(false) => return Health::Disabled,
+        Some(true) => {}
     }
     match m.overall_status.as_str() {
         "unavailable" => Health::Abnormal,
@@ -1425,6 +1463,7 @@ fn health_of(m: &ModelView) -> Health {
 fn health_label(h: Health) -> &'static str {
     match h {
         Health::Disabled => i18n::t("已停用"),
+        Health::Unknown => i18n::t("未知"),
         Health::Untested => i18n::t("待测"),
         Health::Normal => i18n::t("正常"),
         Health::Flaky => i18n::t("降级"),
@@ -1434,7 +1473,7 @@ fn health_label(h: Health) -> &'static str {
 
 fn health_color(h: Health) -> Color32 {
     match h {
-        Health::Disabled | Health::Untested => GRAY,
+        Health::Disabled | Health::Untested | Health::Unknown => GRAY,
         Health::Normal => GREEN,
         Health::Flaky => AMBER,
         Health::Abnormal => RED,
@@ -1451,6 +1490,7 @@ fn health_status(m: &ModelView) -> (&'static str, Color32) {
 fn health_rank(m: &ModelView) -> u8 {
     match health_of(m) {
         Health::Disabled => 0,
+        Health::Unknown => 1,
         Health::Untested => 1,
         Health::Abnormal => 2,
         Health::Flaky => 3,
@@ -1520,7 +1560,7 @@ fn show_detail(ui: &mut Ui, m: &ModelView, sc: Option<&StrategyEntryView>) -> bo
                         .join("  ")
                 },
             );
-            kv(ui, i18n::t("启用"), if m.enabled { i18n::t("是") } else { i18n::t("否") });
+            kv(ui, i18n::t("启用"), match m.reported_enabled { Some(true) => i18n::t("是"), Some(false) => i18n::t("否"), None => "—" });
             kv(
                 ui,
                 i18n::t("能力"),
@@ -1582,16 +1622,92 @@ mod auto_file_row_tests {
     }
 
     #[test]
+    fn runtime_toggle_requires_unique_reported_identity_and_unknown_is_not_disabled() {
+        let row = |on| ModelView { provider:"p".into(), model:"vendor/m:free".into(),
+            reported_enabled:on, enabled:on == Some(true), overall_status:"available".into(),
+            available_keys:1, ..Default::default() };
+        for on in [Some(true), Some(false), None] {
+            let m = row(on);
+            assert_eq!(runtime_toggle_state(&[m.clone()], &m.provider, &m.model), on);
+            assert_eq!(runtime_toggle_state(&[m.clone(), m.clone()], &m.provider, &m.model), None);
+            let counts = filter_counts(&ModelsUi::default(), &[m.clone()]);
+            assert_eq!(counts[1], usize::from(on == Some(true)));
+            assert_eq!(counts[4], usize::from(on == Some(false)));
+            if on.is_none() {
+                assert!(health_of(&m) == Health::Unknown);
+                assert_eq!(catalog_health(&m), CatalogHealth::Unknown);
+                assert_eq!(auto_row_state(None, Some(&[]), &m.provider, &m.model), AutoRowState::Unknown);
+            }
+        }
+        assert_eq!(runtime_toggle_state(&[ModelView{provider:" ".into(), model:"m".into(),
+            reported_enabled:Some(true), ..Default::default()}], " ", "m"), None);
+    }
+
+    #[test]
+    fn runtime_unknown_model_toggle_paints_passive_dash_and_no_action() {
+        use crate::ui::dashboard_page::compact_layout_test_support as layout;
+        for dark in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::apply_light(&ctx);
+            crate::theme::set_graphite(&ctx, dark);
+            let render = |events| ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 560.0))),
+                events, ..Default::default()
+            }, |ui| {
+                assert_eq!(runtime_model_toggle(ui, None, true), None);
+            });
+            let _ = render(Vec::new());
+            let frame = render(Vec::new());
+            let hit = layout::text(&frame.shapes, "—");
+            let pos = hit.center();
+            let _ = render(vec![egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button:egui::PointerButton::Primary,
+                    pressed:true, modifiers:egui::Modifiers::NONE }]);
+            let _ = render(vec![egui::Event::PointerButton { pos, button:egui::PointerButton::Primary,
+                    pressed:false, modifiers:egui::Modifiers::NONE }]);
+        }
+    }
+
+    #[test]
+    fn runtime_model_toggle_known_states_remain_operable_only_when_ready() {
+        for (on, ready) in [(true,true),(false,true),(true,false),(false,false)] {
+            let ctx = egui::Context::default();
+            crate::theme::apply_light(&ctx);
+            let mut pos = egui::Pos2::ZERO;
+            let mut render = |events| {
+                let mut action = None;
+                let _ = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 560.0))),
+                    events, ..Default::default()
+                }, |ui| {
+                    pos = ui.next_widget_position() + egui::vec2(17.0, 10.0);
+                    action = runtime_model_toggle(ui, Some(on), ready);
+                });
+                (action, pos)
+            };
+            let (action, _) = render(Vec::new());
+            assert_eq!(action, None);
+            let (_, pos) = render(Vec::new());
+            assert_eq!(render(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button:egui::PointerButton::Primary,pressed:true,modifiers:egui::Modifiers::NONE
+            }]).0, None);
+            assert_eq!(render(vec![egui::Event::PointerButton {
+                pos, button:egui::PointerButton::Primary,pressed:false,modifiers:egui::Modifiers::NONE
+            }]).0, ready.then_some(!on));
+        }
+    }
+
+    #[test]
     fn auto_row_distinguishes_unknown_global_and_provider_state() {
         let global = ["vendor/model".to_owned(), "p/vendor/model".to_owned()];
         let provider_only = ["p/vendor/model".to_owned()];
-        assert_eq!(auto_row_state(true, None, "p", "vendor/model"), AutoRowState::Unknown);
-        assert_eq!(auto_row_state(false, None, "p", "vendor/model"), AutoRowState::Disabled);
-        assert_eq!(auto_row_state(true, Some(&global), "p", "vendor/model"), AutoRowState::GlobalExcluded);
-        assert_eq!(auto_row_state(true, Some(&global), "q", "vendor/model"), AutoRowState::GlobalExcluded);
-        assert_eq!(auto_row_state(true, Some(&provider_only), "p", "vendor/model"), AutoRowState::ProviderExcluded);
-        assert_eq!(auto_row_state(true, Some(&provider_only), "q", "vendor/model"), AutoRowState::Included);
-        assert_eq!(auto_row_state(true, Some(&[]), "p", "vendor/model"), AutoRowState::Included);
+        assert_eq!(auto_row_state(Some(true), None, "p", "vendor/model"), AutoRowState::Unknown);
+        assert_eq!(auto_row_state(Some(false), None, "p", "vendor/model"), AutoRowState::Disabled);
+        assert_eq!(auto_row_state(Some(true), Some(&global), "p", "vendor/model"), AutoRowState::GlobalExcluded);
+        assert_eq!(auto_row_state(Some(true), Some(&global), "q", "vendor/model"), AutoRowState::GlobalExcluded);
+        assert_eq!(auto_row_state(Some(true), Some(&provider_only), "p", "vendor/model"), AutoRowState::ProviderExcluded);
+        assert_eq!(auto_row_state(Some(true), Some(&provider_only), "q", "vendor/model"), AutoRowState::Included);
+        assert_eq!(auto_row_state(Some(true), Some(&[]), "p", "vendor/model"), AutoRowState::Included);
     }
 }
 
@@ -1601,5 +1717,5 @@ pub(crate) fn fixture_catalog_inspection(ui: &mut Ui, models: &[ModelView], insp
     // A fixed synthetic selection, not a simulated click or live deployment.
     // The real catalog renderer retains its own production theme boundary.
     let mut mui=ModelsUi { inspected_id:inspected.map(str::to_owned), ..Default::default() };
-    let _=show(ui,models,None,None,None,false,None,false,false,None,"",&mut mui);
+    let _=show(ui,models,None,None,None,false,false,None,false,false,None,"",&mut mui);
 }

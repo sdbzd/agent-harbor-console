@@ -1987,6 +1987,7 @@ impl eframe::App for App {
                     exclude.as_deref(),
                     self.exclude_err.as_deref(),
                     self.conn_ok && self.auto_catalog_gate.ready(self.svc.auto_file_owner_generation()) && self.models_refreshed_at.is_some_and(|t| t.elapsed() < Duration::from_secs(30)),
+                    self.conn_ok && self.models_refreshed_at.is_some_and(|t| t.elapsed() < Duration::from_secs(30)),
                     self.strategy.as_ref(),
                     self.models_loading,
                     self.model_op_busy || self.kui.picker_applying,
@@ -2004,7 +2005,10 @@ impl eframe::App for App {
                         self.en.force(&base, gateway::fetch_enabled_models);
                     }
                     models_page::ModelsAction::Toggle(p, m, desired) => {
-                        if !self.model_op_busy && !self.kui.picker_applying && !self.models_loading {
+                        if self.conn_ok && !self.model_op_busy && !self.kui.picker_applying && !self.models_loading
+                            && self.models_err.is_none() && self.models_refreshed_at.is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+                            && models_page::runtime_toggle_state(&models, &p, &m) == Some(!desired)
+                        {
                             self.model_op_busy = true;
                             self.pending_model_save.mutation_started();
                             let tx = self.model_op_tx.clone();
@@ -2026,7 +2030,7 @@ impl eframe::App for App {
                             || self.models_err.is_some() || !self.auto_catalog_gate.ready(self.svc.auto_file_owner_generation())
                             || !self.models_refreshed_at.is_some_and(|t| t.elapsed() < Duration::from_secs(30))
                             || !self.models.as_ref().is_some_and(|rows| models_page::auto_entry_unambiguous(rows, &p, &m)
-                                && rows.iter().any(|row| row.provider == p && row.model == m && row.enabled))
+                                && rows.iter().any(|row| row.provider == p && row.model == m && row.reported_enabled == Some(true)))
                         {
                             let _ = self.act_tx.send(Err(i18n::t("模型状态未确认，请刷新后重试").into()));
                             return;

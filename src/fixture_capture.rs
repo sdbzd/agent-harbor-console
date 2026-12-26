@@ -330,7 +330,7 @@ fn fixture_models(ui: &mut Ui, groups: usize, inspected: bool) {
         ModelView {
             model:format!("fixture/long-catalog-model-{group:02}"),
             provider:format!("fixture-channel-{channel:02}"),
-            overall_status:overall.into(),provider_status:provider.into(),enabled,
+            overall_status:overall.into(),provider_status:provider.into(),enabled,reported_enabled:Some(enabled),
             available_keys:keys,supported_keys:3,context_window:Some(131_072),supports_tools:true,
             supports_vision:i%2==0,supports_reasoning:i%2!=0,requests_7d:1234,
             success_rate:if keys==0 {0.91}else{0.99},tok_s:(keys>0).then_some(52.0),
@@ -410,7 +410,7 @@ fn fixture_strategy(ui: &mut Ui, count: usize) {
         presets:Vec::new(),preset_name:String::new(),active_preset:None,note:None};
     let catalog=(0..count).map(|i|ModelView {
         model:format!("fixture/strategy-model-{i:02}"),provider:format!("fixture-channel-{:02}",i%2),
-        enabled:true,available_keys:1,supported_keys:1,overall_status:"available".into(),
+        enabled:true,reported_enabled:Some(true),available_keys:1,supported_keys:1,overall_status:"available".into(),
         provider_status:"healthy".into(),..Default::default()
     }).collect::<Vec<_>>();
     let strategy=StrategyView {strategy_effective:"scored".into(),strategy_config:"scored".into(),enabled:true,

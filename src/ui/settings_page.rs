@@ -91,7 +91,7 @@ fn status_and_appearance(ui: &mut Ui, snap: Option<&Snapshot>, action: &mut Acti
                         (i18n::t("版本"), s.version.clone()),
                         (i18n::t("运行时长"), fmt_uptime(s.uptime_seconds)),
                         (i18n::t("提供方"), s.providers.len().to_string()),
-                        (i18n::t("密钥"), s.providers.iter().map(|p| p.total_keys).sum::<u64>().to_string()),
+                        (i18n::t("密钥"), s.reported_key_counts().total.map(fmt_num).unwrap_or_else(|| "—".into())),
                         (i18n::t("总请求"), fmt_num(s.total_requests)),
                         (i18n::t("总错误"), fmt_num(s.total_errors)),
                     ];

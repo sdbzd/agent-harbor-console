@@ -913,14 +913,15 @@ fn reference_health_summary(ui:&mut Ui,snap:&Snapshot) {
     for p in rows.into_iter().take(3){dense_channel_row(ui,p,false,18.0);}
     reference_health_bar(ui,snap,5.0);
 }
+fn reported_count(value:Option<u64>)->String { value.map(fmt_num).unwrap_or_else(||"—".into()) }
 fn reference_key_summary(ui:&mut Ui,snap:&Snapshot) {
     section_title(ui,hourly_tr("Key 池","Key pool"),"");
     if !snap.ok{muted(ui,"—");return;}
-    let total=snap.key_total();
-    let available=snap.key_available();
-    ui.label(RichText::new(format!("{} / {}",fmt_num(available),fmt_num(total))).monospace().size(24.0).strong());
+    let counts=snap.reported_key_counts();
+    ui.label(RichText::new(format!("{} / {}",reported_count(counts.available),reported_count(counts.total))).monospace().size(24.0).strong())
+        .on_hover_text(hourly_tr("— 表示未知或计数证据不一致","— means unknown or inconsistent counts"));
     muted(ui,hourly_tr("可用 / 总数","Available / total"));
-    if total>0 && available<=total{metric_strip(ui,ui.available_width(),available as f32/total as f32,GREEN);}
+    if let Some(ratio)=counts.ratio(){metric_strip(ui,ui.available_width(),ratio,GREEN);}
 }
 fn reference_anomaly_panel(ui:&mut Ui,snap:&Snapshot,alert:Option<&BreakerAlert>,
     live:Option<crate::ui::live_flow_page::LivePreview>,rtk:Option<&RtkView>) {
@@ -1034,14 +1035,14 @@ fn reference_live_panel(ui:&mut Ui,live:Option<crate::ui::live_flow_page::LivePr
         live_overview_body(ui,live,Some(168.0),false);
         if snap.ok {
             ui.separator();
-            let total=snap.key_total();
-            let available=snap.key_available();
+            let counts=snap.reported_key_counts();
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(hourly_tr("Key 池","Key pool")).size(14.0).strong());
-                ui.label(RichText::new(format!("{} {}",hourly_tr("可用","Available"),fmt_num(available))).monospace().color(ink(ui,GREEN)));
-                muted(ui,&format!("{} {}",hourly_tr("总数","Total"),fmt_num(total)));
+                ui.label(RichText::new(format!("{} {}",hourly_tr("可用","Available"),reported_count(counts.available))).monospace().color(ink(ui,if counts.available.is_some(){GREEN}else{TEXT_MUTED})))
+                    .on_hover_text(hourly_tr("— 表示未知或计数证据不一致","— means unknown or inconsistent counts"));
+                muted(ui,&format!("{} {}",hourly_tr("总数","Total"),reported_count(counts.total)));
             });
-            if total>0 && available<=total {metric_strip(ui,ui.available_width(),available as f32/total as f32,GREEN);}
+            if let Some(ratio)=counts.ratio() {metric_strip(ui,ui.available_width(),ratio,GREEN);}
         }
     });
 }
@@ -2015,6 +2016,7 @@ fn rtk_card_body(ui: &mut Ui, rtk: Option<&RtkView>) {
 
 fn gateway_cards(snap: &Snapshot) -> [(&'static str,String,String,Color32);4] {
     let healthy = snap.healthy_count();
+    let key_counts = snap.reported_key_counts();
     let strategy = if snap.routing_strategy.is_empty() {
         "—".to_string()
     } else {
@@ -2035,9 +2037,9 @@ fn gateway_cards(snap: &Snapshot) -> [(&'static str,String,String,Color32);4] {
         ),
         (
             i18n::t("密钥"),
-            fmt_num(snap.key_total()),
-            i18n::tf("{} 可用", &[&fmt_num(snap.key_available())]),
-            GREEN,
+            reported_count(key_counts.total),
+            i18n::tf("{} 可用", &[&reported_count(key_counts.available)]),
+            if key_counts.total.is_some() && key_counts.available.is_some() {GREEN}else{TEXT_MUTED},
         ),
         (i18n::t("路由策略"), strategy, i18n::t("运行中").to_string(), AMBER),
     ]
@@ -3195,6 +3197,46 @@ mod hourly_token_tests {
     fn hour(hour: &str, prompt_tokens: Option<u64>, completion_tokens: Option<u64>) -> HourView {
         HourView { hour:hour.into(), requests:1, errors:0, prompt_tokens, completion_tokens }
     }
+    #[test]
+    fn dashboard_key_counts_render_unknown_without_fabricating_a_bar() {
+        use super::compact_layout_test_support as layout;
+        fn has_green_bar(shape:&egui::Shape,color:Color32)->bool {
+            match shape {
+                egui::Shape::Rect(r)=>r.fill==color && r.rect.height()<=12.0 && r.rect.width()>1.0,
+                egui::Shape::Vec(items)=>items.iter().any(|item|has_green_bar(item,color)),
+                _=>false
+            }
+        }
+        for dark in [false,true] {
+            for (width,height) in [(1600.0,1000.0),(900.0,560.0)] {
+                for (available,total,expected,bar) in [
+                    (Some(4),Some(9),"4 / 9",true),
+                    (None,Some(9),"— / 9",false),
+                    (Some(4),None,"4 / —",false),
+                    (None,None,"— / —",false),
+                    (Some(0),Some(0),"0 / 0",false),
+                    (Some(10),Some(9),"— / 9",false),
+                ] {
+                    let snap=Snapshot {ok:true,providers:vec![crate::gateway::ProviderView {
+                        name:"fixture".into(),available_keys_reported:available,total_keys_reported:total,
+                        ..Default::default()
+                    }],..Default::default()};
+                    let ctx=egui::Context::default();
+                    theme::apply_light(&ctx);
+                    theme::set_graphite(&ctx,dark);
+                    let frame=ctx.run_ui(egui::RawInput {screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(width,height))),..Default::default()},|ui| {
+                        g::scope(ui,|ui|reference_key_summary(ui,&snap));
+                    });
+                    layout::text(&frame.shapes,expected);
+                    assert_eq!(frame.shapes.iter().any(|s|has_green_bar(&s.shape,if dark {g::GREEN}else{GREEN})),bar,"{expected} {width} {dark}");
+                    let cards=gateway_cards(&snap);
+                    assert_eq!(cards[2].1,expected.split(" / ").nth(1).unwrap());
+                    assert_eq!(cards[2].2,i18n::tf("{} 可用",&[&expected.split(" / ").next().unwrap()]));
+                }
+            }
+        }
+    }
+
     #[test]
     fn resource_details_pair_on_desktop_and_stack_narrow_in_both_themes() {
         use super::compact_layout_test_support as layout;

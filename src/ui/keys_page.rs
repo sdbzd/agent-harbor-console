@@ -2643,3 +2643,8 @@ mod runtime_workbench_tests {
         }
     }
 }
+
+#[cfg(all(windows, feature = "fixture-frame-export"))]
+pub(crate) fn fixture_workbench_state() -> KeysUi {
+    KeysUi { workspace_provider: Some("fixture-channel-00".into()), workspace_key: Some("synthetic-id-00-00".into()), ..Default::default() }
+}

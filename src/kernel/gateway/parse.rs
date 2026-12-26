@@ -130,7 +130,8 @@ pub(crate) fn parse_model(m: &Value) -> ModelView {
         provider: s(&m["provider"]),
         overall_status: s(&m["overall_status"]),
         provider_status: s(&m["provider_status"]),
-        enabled: m["enabled"].as_bool().unwrap_or(true),
+        enabled: m["enabled"].as_bool().unwrap_or(false),
+        reported_enabled: m["enabled"].as_bool(),
         available_keys: u(&m["available_keys"]),
         supported_keys: u(&m["supported_keys"]),
         context_window: m["context_window"].as_u64(),
@@ -270,6 +271,20 @@ pub fn picker_note(v: &Value, prov: &str) -> String {
 mod usage_total_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn model_enabled_requires_explicit_boolean_evidence() {
+        for raw in [json!({}), json!({"enabled":null}), json!({"enabled":"true"}), json!({"enabled":1})] {
+            let row = parse_model(&raw);
+            assert_eq!(row.reported_enabled, None);
+            assert!(!row.enabled);
+        }
+        for on in [false, true] {
+            let row = parse_model(&json!({"enabled":on}));
+            assert_eq!(row.reported_enabled, Some(on));
+            assert_eq!(row.enabled, on);
+        }
+    }
 
     #[test]
     fn mixed_reported_and_estimated_tokens_are_not_double_counted() {

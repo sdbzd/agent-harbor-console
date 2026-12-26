@@ -776,3 +776,11 @@ fn settings_entry_paints_update_service_and_controls_without_actions_in_both_the
         assert!(!svc.busy());
     }
 }
+
+#[cfg(all(windows, feature = "fixture-frame-export"))]
+pub(crate) fn fixture_status_appearance(ui: &mut Ui, snap: &Snapshot) {
+    // Only this exact read-only production block: no SettingsUi, UpdateUi,
+    // Svc, local configuration, process scan, updater or service command.
+    let mut action = Action::None;
+    status_and_appearance(ui, Some(snap), &mut action);
+}

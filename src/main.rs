@@ -1459,7 +1459,7 @@ impl eframe::App for App {
             self.pending_model_save.apply(&receipt);
             match receipt.result {
                 Ok(()) => {
-                    self.toast = Some((i18n::t("配置已保存到磁盘").into(), theme::GREEN, Instant::now()));
+                    self.toast = Some((i18n::t("网关已确认状态落盘").into(), theme::GREEN, Instant::now()));
                     self.en_dirty = true;
                 }
                 Err(e) => self.toast = Some((e, theme::RED, Instant::now())),

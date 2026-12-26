@@ -19,7 +19,7 @@ pub enum Action {
     Test,
     /// Navigate to the route page only; local editing still requires explicit entry.
     OpenRoutes,
-    /// 把当前内存配置写回磁盘（POST /admin/save）
+    /// Persist the selected gateway state file (POST /admin/save), not local YAML.
     Save,
     /// 后端服务启停
     Svc(crate::gwsrv::SvcAction),
@@ -131,9 +131,9 @@ fn status_and_appearance(ui: &mut Ui, snap: Option<&Snapshot>, action: &mut Acti
             skin::divider(ui);
             ui.add_space(6.0);
             skin::section_title(ui, i18n::t("关于"), "");
-            skin::kv(ui, i18n::t("控制台"), "FAG Console 0.1.0");
+            skin::kv(ui, i18n::t("控制台"), env!("HARBOR_CONSOLE_BUILD_VERSION"));
             skin::kv(ui, i18n::t("技术栈"), "egui 0.34 / eframe 0.34 (glow)");
-            skin::kv(ui, i18n::t("数据源"), i18n::t("HTTP 只读 + 密钥动作"));
+            skin::kv(ui, i18n::t("数据源"), i18n::t("HTTP 管理接口 + 本地配置文件"));
         });
     };
     if ui.available_width() >= 760.0 {
@@ -146,6 +146,21 @@ fn status_and_appearance(ui: &mut Ui, snap: Option<&Snapshot>, action: &mut Acti
         ui.add_space(8.0);
         appearance(ui);
     }
+}
+
+// Core /admin/save persists its configured state file. This is independent
+// of local YAML editing and does not itself reload configuration.
+fn persistence_controls(ui: &mut Ui, action: &mut Action) -> egui::Response {
+    skin::section_title(ui, i18n::t("网关状态落盘"), i18n::t("保存所选网关的运行状态（POST /admin/save）"));
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        let response = ui.add(egui::Button::new(
+            RichText::new(i18n::t("立即保存状态")).size(13.0).strong(),
+        ));
+        if response.clicked() { *action = Action::Save; }
+        skin::muted(ui, i18n::t("写入网关的状态文件，不写入本地 config.yaml 或 keys.yaml。"));
+        response
+    }).inner
 }
 
 // Settings displays the selected runtime report, never seeds a local write
@@ -314,25 +329,10 @@ fn show_surface(
                     });
                     ui.add_space(14.0);
 
-                    // ── 配置持久化 ──
+                    // ── Runtime state persistence (not local YAML) ──
                     skin::card(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        skin::section_title(ui, i18n::t("配置持久化"), i18n::t("把当前内存配置写回磁盘（POST /admin/save）"));
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add(egui::Button::new(
-                                    RichText::new(i18n::t("保存配置")).size(13.0).strong(),
-                                ))
-                                .clicked()
-                            {
-                                action = Action::Save;
-                            }
-                            skin::muted(
-                                ui,
-                                i18n::t("模型放行、密钥、路由组等改动默认只改内存；保存后重启仍生效"),
-                            );
-                        });
+                        let _ = persistence_controls(ui, &mut action);
                     });
                     ui.add_space(14.0);
 
@@ -342,7 +342,7 @@ fn show_surface(
                         skin::section_title(
                             ui,
                             i18n::t("渠道规则库"),
-                            i18n::t("同步间隔/端点/限额/恢复策略——平台级预制行只读，渠道显式行可编辑（改完即生效）"),
+                            i18n::t("同步间隔/端点/限额/恢复策略：平台预制行只读，渠道覆盖可编辑；写入后待网关同步。"),
                         );
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
@@ -680,7 +680,7 @@ fn settings_status_and_appearance_pair_wide_stack_narrow_without_clipping() {
         assert!(viewport.expand(1.0).contains_rect(appearance));
         layout::in_card(gateway, layout::text(&output.shapes, &snap.version));
         layout::in_card(appearance, layout::text(&output.shapes, i18n::t("关于")));
-        layout::in_card(appearance, layout::text(&output.shapes, "FAG Console 0.1.0"));
+        layout::in_card(appearance, layout::text(&output.shapes, env!("HARBOR_CONSOLE_BUILD_VERSION")));
     }
 }
 
@@ -750,4 +750,38 @@ pub(crate) fn fixture_status_appearance(ui: &mut Ui, snap: &Snapshot) {
     // Svc, local configuration, process scan, updater or service command.
     let mut action = Action::None;
     status_and_appearance(ui, Some(snap), &mut action);
+}
+
+#[cfg(test)]
+#[test]
+fn settings_runtime_persistence_has_accurate_scope_and_explicit_action() {
+    use crate::ui::dashboard_page::compact_layout_test_support as layout;
+    for dark in [false, true] {
+        let ctx = egui::Context::default();
+        theme::apply_light(&ctx);
+        theme::set_graphite(&ctx, dark);
+        let render = |events| {
+            let mut action = Action::None;
+            let mut pos = egui::Pos2::ZERO;
+            let frame = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 560.0))),
+                events, ..Default::default()
+            }, |ui| { graphite::scope(ui, |ui| {
+                pos = persistence_controls(ui, &mut action).rect.center();
+            }); });
+            (pos, action, frame)
+        };
+        let (pos, action, frame) = render(vec![]);
+        assert!(matches!(action, Action::None));
+        let _ = layout::text(&frame.shapes, i18n::t("网关状态落盘"));
+        let _ = layout::text(&frame.shapes, i18n::t("立即保存状态"));
+        let _ = layout::text(&frame.shapes, i18n::t("写入网关的状态文件，不写入本地 config.yaml 或 keys.yaml。"));
+        let event = |pressed| vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE },
+        ];
+        assert!(matches!(render(event(true)).1, Action::None));
+        assert!(matches!(render(event(false)).1, Action::Save));
+    }
 }

@@ -1,0 +1,389 @@
+name: Promote verified Harbor Console v0.1.2-test.55 to Test channel
+on:
+  push:
+    branches: ['release/promote-verified-console-test-011-1']
+    paths: ['.github/workflows/promote-console-test-012-55.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: harbor-console-v012-test55-promotion
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: sdbzd/agent-harbor-console
+      STAGE_RUN: '51943681970'
+      STAGE_JOB: '160599757312'
+      SOURCE: '0ab566d50e918bdfc49b7522e0011ec68b6582d4'
+      SOURCE_TREE: '6786e34e70649e70d91e27f3e0bb74cd4cda5112'
+      MAIN_PRIOR: 'ef28dc0ed25bf715bdb02e78f68afce3783b3e7f'
+      STAGE_WRAPPER: '85e6d36fcb91028a88c1ecee354f798326507740'
+      ARTIFACT: '17910677154'
+      ARCHIVE_SHA: '16b4fb4562aea6fae5d25e59c915d42233656d3c629a14e9da4f337fc4b243d5'
+      ARCHIVE_SIZE: '5764232'
+      TAG: 'v0.1.2-test.55'
+      ASSET: 'fag-console.exe'
+    steps:
+      - name: Validate exact staging identity and publish a non-Latest Test prerelease
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          function Read-GitHubJson([string]$path) {
+            $raw = & gh api $path
+            if ($LASTEXITCODE -ne 0) { throw "GitHub API read failed: $path" }
+            return ($raw | ConvertFrom-Json)
+          }
+          function Read-IfPresent([string]$path) {
+            $raw = & gh api $path 2>&1
+            if ($LASTEXITCODE -eq 0) { return (($raw -join "`n") | ConvertFrom-Json) }
+            if (($raw -join ' ') -notmatch 'HTTP 404') { throw "GitHub lookup failed without a confirmed 404: $path" }
+            return $null
+          }
+          function Hash([string]$path) { (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() }
+          if ($env:GITHUB_REPOSITORY -cne $env:GH_REPO -or $env:GITHUB_EVENT_NAME -cne 'push' -or
+              $env:GITHUB_REF -cne 'refs/heads/release/promote-verified-console-test-011-1') { throw 'Wrong repository or promotion trigger' }
+          $prefix = "repos/$env:GH_REPO"
+          # User explicitly requested online TEST upgrade while physical visual
+          # acceptance remains pending. Keep main unchanged; publish only the
+          # exact official Windows product artifact, never the fixture.
+          function Assert-ReviewedCandidate {
+            $ancestry = Read-GitHubJson "$prefix/compare/$env:MAIN_PRIOR...$env:SOURCE"
+            if ($ancestry.status -cne 'ahead' -or $ancestry.ahead_by -ne 37 -or $ancestry.behind_by -ne 0 -or
+                (Compare-Object @($ancestry.files | ForEach-Object filename) @('src/kernel/gateway/api.rs','src/kernel/gateway/dto.rs','src/kernel/gateway/fetcher.rs','src/kernel/gateway/parse.rs','src/kernel/i18n.rs','src/main.rs','src/ui/analytics_page.rs','src/ui/dashboard_page.rs','src/ui/dialogs.rs','src/ui/keys_page.rs','src/ui/live_flow_page.rs','src/ui/metadata_page.rs','src/ui/models_page.rs','src/ui/radar_page.rs','src/ui/reliability_page.rs','src/ui/routes_page/dlg_groups.rs','src/ui/routes_page/local_scope.rs','src/ui/routes_page/mod.rs','src/ui/routes_page/tab_groups.rs','src/ui/routes_page/tab_providers.rs','src/ui/routes_page/tab_routes.rs','src/ui/settings_page.rs','src/ui/strategy_page.rs','src/ui/theme.rs','src/ui/widgets.rs') -CaseSensitive)) { throw 'Unexpected clean product ancestry or scope' }
+            $source = Read-GitHubJson "$prefix/git/commits/$env:SOURCE"
+            $main = (Read-GitHubJson "$prefix/git/ref/heads/main").object
+            $wrapper = Read-GitHubJson "$prefix/git/commits/$env:STAGE_WRAPPER"
+            if ($source.sha -cne $env:SOURCE -or $source.tree.sha -cne $env:SOURCE_TREE -or
+                @($source.parents).Count -ne 1 -or $source.parents[0].sha -cne '49464e422e1fa1637155a7e39a6956b15eefd7ea' -or
+                $main.type -cne 'commit' -or $main.sha -cne $env:MAIN_PRIOR -or
+                $wrapper.tree.sha -cne '89432d9ceaa49af0b37a82ed0f0c85f22b4e4396') { throw 'Unexpected candidate, main or wrapper' }
+            $fixture = Read-GitHubJson "$prefix/git/commits/6e0c80a7bfdb9e258a88515122efd106d4109617"
+            if ($fixture.tree.sha -cne '4963b5579dff6f418a0714897de66ac01d49eb0c' -or $fixture.parents[0].sha -cne $env:SOURCE -or
+                $wrapper.parents[1].sha -cne $fixture.sha -or $wrapper.parents[0].sha -cne '3ec0e43f1f3458c6d77a6085cbcdcb6a4de806cd') { throw 'Unexpected fixture/wrapper lineage' }
+            $wrapperChange = Read-GitHubJson "$prefix/compare/6e0c80a7bfdb9e258a88515122efd106d4109617...$env:STAGE_WRAPPER"
+            if ($wrapperChange.behind_by -ne 0 -or @($wrapperChange.files).Count -ne 1 -or
+                $wrapperChange.files[0].filename -cne '.github/workflows/ci.yml' -or
+                (Read-GitHubJson "$prefix/contents/.github/workflows/ci.yml?ref=$env:STAGE_WRAPPER").sha -cne '3c75505baebf0d5f37a55eef88da9b29603c4ea3' -or
+                (Read-GitHubJson "$prefix/contents/src/ui/dashboard_page.rs?ref=$env:SOURCE").sha -cne 'd3d2741584db6b4240a165b3a2b90c12d4057360') { throw 'Unexpected wrapper or candidate dashboard blob' }
+          }
+          function Assert-PublisherIdentity {
+            $publisher = Read-GitHubJson "$prefix/git/commits/$env:GITHUB_SHA"
+            $publisherRef = (Read-GitHubJson "$prefix/git/ref/heads/release/promote-verified-console-test-011-1").object
+            $publisherParent = 'b7db32ec2e02c40bd7dab6c4d7777ac7038f1fc8'
+            $change = Read-GitHubJson "$prefix/compare/$publisherParent...$env:GITHUB_SHA"
+            if ($publisher.sha -cne $env:GITHUB_SHA -or $publisherRef.type -cne 'commit' -or $publisherRef.sha -cne $env:GITHUB_SHA -or
+                @($publisher.parents).Count -ne 1 -or $publisher.parents[0].sha -cne $publisherParent -or
+                $change.status -cne 'ahead' -or $change.ahead_by -ne 1 -or $change.behind_by -ne 0 -or
+                @($change.files).Count -ne 1 -or $change.files[0].filename -cne '.github/workflows/promote-console-test-012-55.yml' -or
+                $change.files[0].status -cne 'added') { throw 'Unexpected publisher branch commit' }
+          }
+          Assert-PublisherIdentity
+          Assert-ReviewedCandidate
+          $run = Read-GitHubJson "$prefix/actions/runs/$env:STAGE_RUN"
+          if ($run.head_sha -cne $env:STAGE_WRAPPER -or $run.head_branch -cne 'test/windows-integration-20261218' -or
+              $run.path -cne '.github/workflows/ci.yml' -or $run.event -cne 'pull_request' -or
+              $run.head_repository.full_name -cne $env:GH_REPO -or
+              $run.status -cne 'completed' -or $run.conclusion -cne 'success') { throw 'Unexpected verified CI identity' }
+          $jobs = @( (Read-GitHubJson "$prefix/actions/runs/$env:STAGE_RUN/jobs?per_page=100").jobs )
+          $wins = @($jobs | Where-Object { $_.id -eq [long]$env:STAGE_JOB -and $_.name -ceq 'check' -and $_.status -ceq 'completed' -and $_.conclusion -ceq 'success' })
+          if ($wins.Count -ne 1 -or @($jobs | Where-Object { $_.id -eq 160599757615 -and $_.name -ceq 'native-fixture' -and $_.conclusion -ceq 'success' }).Count -ne 1 -or $jobs.Count -ne 2) { throw 'Pinned Windows stage job failed' }
+          foreach ($name in @('Bind exact clean Console follow-up source','Run cargo +stable check --locked --all-targets','Full Windows locked regressions','Build exact potential Test.55 portable candidate','Run actions/upload-artifact@v4')) {
+            if (@($wins[0].steps | Where-Object { $_.name -ceq $name -and $_.conclusion -ceq 'success' }).Count -ne 1) { throw "Missing validated stage step: $name" }
+          }
+          # Verify exact final test receipts from the same official Windows job.
+          # Raw logs can include ANSI terminal sequences. Capture bytes inside
+          # subprocess pipes only, strip SGR and reject any other controls;
+          # no displaying, executing or forwarding raw logs.
+          @'
+          import os, re, subprocess
+          result = subprocess.run(["gh","api","--allow-escape-sequences",
+              "repos/sdbzd/agent-harbor-console/actions/jobs/" + os.environ["STAGE_JOB"] + "/logs"],
+              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
+          assert result.returncode == 0, "CI log fetch failed"
+          data = re.sub(rb"\x1b\[[0-9;]*m", b"", result.stdout)
+          assert not re.search(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", data), "Unexpected CI log control byte"
+          lines = data.decode("utf-8", errors="strict").splitlines()
+          names = (
+              "ui::dashboard_page::hourly_token_tests::reference_anomaly_seven_rows_and_all_six_metrics_fit_fixed_card",
+              "ui::dashboard_page::hourly_token_tests::reference_kpi_sparklines_fit_both_widths_and_unknown_data_is_not_zero",
+              "ui::dashboard_page::hourly_token_tests::dashboard_short_surface_keeps_period_live_and_channel_rows_visible",
+              "ui::dashboard_page::hourly_token_tests::modular_dashboard_resource_disclosure_survives_width_change",
+              "ui::dashboard_page::hourly_token_tests::resource_details_pair_on_desktop_and_stack_narrow_in_both_themes",
+              "ui::keys_page::runtime_workbench_tests::runtime_workbench_keeps_masked_selection_and_actions_across_widths",
+              "ui::keys_page::runtime_workbench_tests::workspace_key_identity_reconciles_by_provider_and_unique_fingerprint",
+              "ui::keys_page::runtime_workbench_tests::short_runtime_workbench_shows_four_complete_rows_and_scrolls_to_exact_detail",
+              "ui::dialogs::local_file_revision_tests::add_channel_requires_explicit_tier_without_writing_or_enabling",
+              "ui::dialogs::provider_modal_layout_tests::provider_modal_full_width_url_and_fixed_actions_survive_narrow_scroll",
+              "ui::routes_page::local_scope::tests::route_local_revision_rejects_other_directory_and_external_edit_before_write",
+              "ui::routes_page::local_scope::tests::route_local_scope_rejects_flow_map_and_temp_before_write",
+              "ui::routes_page::responsive_route_layout_tests::runtime_route_and_group_rows_do_not_read_or_write_local_config",
+              "ui::routes_page::responsive_route_layout_tests::leaving_explicit_route_editor_clears_all_file_drafts",
+              "ui::routes_page::responsive_route_layout_tests::route_header_and_hot_reload_action_survive_responsive_page_inset",
+              "ui::routes_page::responsive_route_layout_tests::routes_actual_scope_paints_all_tabs_and_keeps_compact_provider_cards_visible",
+              "ui::routes_page::responsive_route_layout_tests::route_editor_modal_uses_scoped_surface_and_retains_draft_without_writes",
+              "kernel::gateway::api::route_reported_enabled_tests::runtime_route_enabled_preserves_missing_invalid_false_and_true",
+              "ui::routes_page::local_scope::tests::local_route_defaults_match_core_and_invalid_provider_is_unknown",
+              "ui::routes_page::local_scope::tests::local_route_targeted_layout_preserves_unrelated_flow_and_quoted_mapping",
+              "ui::routes_page::local_scope::tests::local_route_group_name_prevalidation_rejects_empty_and_existing_destination",
+              "ui::routes_page::responsive_route_layout_tests::route_cfg_before_write_error_preserves_draft_but_revision_conflict_discards",
+              "ui::routes_page::local_scope::tests::route_multiline_scalar_preflight_refuses_before_any_field_but_unrelated_write_succeeds",
+              "ui::routes_page::local_scope::tests::deleting_last_route_maps_preserves_pinned_typed_map_deserialization",
+              "ui::routes_page::responsive_route_layout_tests::short_route_editor_modals_keep_actions_reachable_without_real_writes",
+              "ui::theme::graphite::tests::native_scrollbars_paint_contrasting_resting_handles_without_allocation_change",
+              "ui::dashboard_page::hourly_token_tests::dense_dashboard_identities_start_left_and_large_values_fit",
+              "ui::dashboard_page::hourly_token_tests::modular_dashboard_pairs_independent_lanes_and_preserves_controls",
+              "ui::dashboard_page::breaker_alert_tests::breaker_alert_default_disclosure_keeps_many_circuits_to_one_row",
+              "ui::trace_page::trace_tests::trace_sample_summary_is_compact_and_retains_all_counts",
+              "ui::dashboard_page::hourly_token_tests::dashboard_heatmap_period_height_and_annual_zoom",
+              "ui::dashboard_page::dashboard_trend_tests::trend_daily_preserves_window_gap_duplicate_zero_overflow",
+              "ui::dashboard_page::dashboard_trend_tests::trend_hour_preserves_optional_token_and_repeated_hour",
+              "ui::dashboard_page::dashboard_trend_tests::trend_native_legend_scope_and_compact_height",
+              "ui::live_flow_page::tests::dashboard_preview_retained_evidence_bounds_group_attribution",
+              "kernel::gateway::fetcher::tests::analytics_entry_populates_shared_year_cache_within_ttl",
+              "ui::dashboard_page::dashboard_trend_tests::duration_human_format",
+              "ui::dashboard_page::hourly_token_tests::dashboard_success_rate_preserves_exact_endpoints_and_rounding_boundaries",
+              "ui::live_flow_page::tests::short_window_detail_reachable_with_0_12_24_channels",
+              "ui::dialogs::polish_layout_tests::short_window_dialogs_keep_actions_reachable",
+              "ui::dialogs::polish_layout_tests::danger_dialog_raw_input_focus_and_keys_never_misfire",
+              "ui::dialogs::polish_layout_tests::danger_modal_backdrop_close_same_object_reopen_reinitializes_focus",
+              "kernel::i18n::tests::polish_batch_strings_have_english_without_cjk",
+              "kernel::gateway::parse::usage_total_tests::provider_key_evidence_distinguishes_missing_invalid_and_known_empty",
+              "ui::keys_page::runtime_workbench_tests::keys_empty_text_distinguishes_known_empty_unknown_and_filtered",
+              "ui::dashboard_page::hourly_token_tests::compact_reference_headers_keep_legend_and_activity_stats_disjoint",
+              "ui::dashboard_page::hourly_token_tests::dashboard_topology_retained_failed_requests_not_failed_dispatches",
+              "ui::live_flow_page::tests::dashboard_preview_distinguishes_terminal_requests_and_failed_dispatches",
+              "kernel::gateway::api::route_reported_enabled_tests::runtime_route_arrays_distinguish_known_empty_from_invalid_payloads",
+              "ui::routes_page::responsive_route_layout_tests::local_route_empty_states_do_not_claim_runtime_and_tab_switch_uses_current_rows",
+              "kernel::gateway::parse::usage_total_tests::reported_key_counts_distinguish_zero_missing_invalid_inconsistent_and_overflow",
+              "ui::dashboard_page::hourly_token_tests::dashboard_key_counts_render_unknown_without_fabricating_a_bar",
+              "kernel::gateway::parse::usage_total_tests::model_enabled_requires_explicit_boolean_evidence",
+              "ui::models_page::auto_file_row_tests::runtime_toggle_requires_unique_reported_identity_and_unknown_is_not_disabled",
+              "ui::models_page::auto_file_row_tests::runtime_unknown_model_toggle_paints_passive_dash_and_no_action",
+              "ui::models_page::auto_file_row_tests::runtime_model_toggle_known_states_remain_operable_only_when_ready",
+              "kernel::gateway::api::route_group_provider_requires_explicit_runtime_evidence",
+              "ui::routes_page::tab_providers::route_key_counts_keep_unknown_zero_and_inconsistent_distinct",
+              "ui::settings_page::settings_fallback_navigation_is_available_without_runtime_config",
+              "ui::routes_page::responsive_route_layout_tests::local_fallback_editor_preserves_order_and_rejects_stale_draft",
+              "ui::routes_page::local_scope::agent_default_model_editor_uses_local_identity_and_rejects_stale_or_foreign_file",
+              "ui::routes_page::local_scope::agent_default_model_editor_rejects_invalid_shape_and_unsupported_scalar_layout",
+              "ui::settings_page::settings_runtime_persistence_has_accurate_scope_and_explicit_action",
+              "ui::settings_page::settings_status_and_appearance_pair_wide_stack_narrow_without_clipping",
+              "kernel::gateway::api::provider_rules_require_complete_collections_and_unique_exact_identities",
+              "ui::settings_page::settings_rules_failure_locks_old_rows_and_preserves_distinct_drafts",
+              "ui::settings_page::settings_rules_real_row_refuses_stale_click_and_submits_current_tuple_value",
+              "ui::routes_page::responsive_route_layout_tests::route_provider_actions_encode_identity_and_reject_stale_runtime",
+              "ui::radar_page::radar_has_single_canonical_management_entry_and_no_duplicate_mutations",
+              "kernel::gateway::api::metadata_summary_requires_reported_counts_and_collections",
+              "ui::analytics_page::metadata_and_failure_tabs_keep_unknown_distinct_and_omit_duplicate_gateway_card",
+              "kernel::gateway::api::metadata_catalog_reports_require_valid_arrays_and_rows",
+              "ui::metadata_page::metadata_tabs_independently_distinguish_unknown_empty_and_failed_cache",
+              "kernel::gateway::api::circuit_and_picker_evidence_reject_invalid_and_duplicate_rows",
+              "kernel::gateway::api::connection_http_tests::circuit_action_checks_fresh_identity_and_affirmative_receipt_over_http",
+              "ui::strategy_page::strategy_editor_preserves_current_core_default_and_other_variants",
+              "kernel::gateway::api::reliability_parser_distinguishes_empty_missing_invalid_and_false",
+              "kernel::gateway::api::connection_http_tests::reliability_http_failure_and_malformed_success_do_not_create_empty_read",
+              "ui::reliability_page::compact_reliability_tests::reliability_unknown_and_confirmed_empty_are_distinct_in_native_widgets",
+              "ui::reliability_page::compact_reliability_tests::actual_reliability_surface_keeps_rate_ink_and_reported_failure_categories_distinct",
+              "ui::strategy_page::scoped_strategy_theme_tests::strategy_delta_does_not_pin_inherited_or_unchanged_fields",
+          )
+          for name in names:
+              assert sum(x.endswith("test " + name + " ... ok") for x in lines) == 1, "Exact reviewed layout or Key regression receipt absent"
+          for succeeded, ignored in ((335,2),(3,0)):
+              expected = f"test result: ok. {succeeded} passed; 0 failed; {ignored} ignored; 0 measured; 0 filtered out;"
+              assert sum(expected in x for x in lines) == 1, "Expected Windows test count absent"
+          print("Verified 81 exact named regressions; total 338 passed, 2 ignored")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Exact official Windows CI log verification failed' }
+          $allArtifacts = @((Read-GitHubJson "$prefix/actions/runs/$env:STAGE_RUN/artifacts?per_page=100").artifacts)
+          if ($allArtifacts.Count -ne 2 -or @($allArtifacts | Where-Object id -EQ ([long]$env:ARTIFACT)).Count -ne 1 -or @($allArtifacts | Where-Object { $_.id -eq 17910352096 -and $_.name -ceq 'harbor-console-fixture-frame-51943681970-windows-x64-internal' }).Count -ne 1) { throw 'Unexpected artifact set' }
+          $art = Read-GitHubJson "$prefix/actions/artifacts/$env:ARTIFACT"
+          if ($art.expired -or $art.name -cne 'harbor-console-test55rr-candidate' -or
+              $art.digest -cne "sha256:$env:ARCHIVE_SHA" -or $art.size_in_bytes -ne [long]$env:ARCHIVE_SIZE -or
+              $art.workflow_run.id -ne [long]$env:STAGE_RUN -or $art.workflow_run.head_sha -cne $env:STAGE_WRAPPER) { throw 'Unexpected staging identity' }
+          & curl.exe -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --header "Authorization: Bearer $env:GH_TOKEN" --output stage.zip "https://api.github.com/$prefix/actions/artifacts/$env:ARTIFACT/zip"
+          if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath stage.zip).Length -ne [long]$env:ARCHIVE_SIZE -or
+              (Hash stage.zip) -cne $env:ARCHIVE_SHA) { throw 'Staging archive checksum mismatch' }
+          # The exact previously verified outer archive pins every inner member.
+          # No physical native screenshot or visual sign-off is claimed.
+          & python -c "import zipfile; z=zipfile.ZipFile('stage.zip'); bad=z.testzip(); z.close(); assert bad is None, bad"
+          if ($LASTEXITCODE -ne 0) { throw 'Staging CRC validation failed' }
+          $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath stage.zip).Path)
+          try {
+            $fixed = @{
+              'CHANGELOG.md' = @(2099,'376037e205e277607379dbd135b8685037d003eb5a896d3fd15c84002eed946a')
+              'LICENSE' = @(1111,'8a488672a2fa04828f7048bdfbd5a688a21b155f178aaeadfe8d45301b0c3b2d')
+              'README.md' = @(2997,'98ef173f051d35194f0eeefac359fb41f8004c294ed777511781a0b2a53b952a')
+              'SOURCE.txt' = @(42,$null)
+              'TAG.txt' = @(16,$null)
+              'fag-console.exe' = @($null,$null)
+              'SHA256SUMS.txt' = @(83,$null)
+            }
+            $wanted = @($fixed.Keys)
+            $names = @($zip.Entries | ForEach-Object FullName)
+            if ($names.Count -ne $wanted.Count -or ($names | Sort-Object -Unique).Count -ne $names.Count -or
+                (Compare-Object $names $wanted -CaseSensitive)) { throw 'Unexpected or duplicate ZIP entry' }
+            $expected = @{}
+            foreach ($name in $wanted) {
+              $entry = $zip.GetEntry($name)
+              if ($entry.Length -lt 1 -or $entry.Length -gt 67108864) { throw "Unexpected bounded member size: $name" }
+              if ($null -ne $fixed[$name][0] -and $entry.Length -ne [long]$fixed[$name][0]) { throw "Staged member size mismatch: $name" }
+              if ($name -ceq 'SHA256SUMS.txt' -and $entry.Length -ne 83) { throw 'Unexpected staged checksum length' }
+              $stream = $entry.Open()
+              try { $digest = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant() }
+              finally { $stream.Dispose() }
+              if ($fixed[$name][1] -and $digest -cne $fixed[$name][1]) { throw "Staged member digest mismatch: $name" }
+              $expected[$name] = @([long]$entry.Length,$digest)
+            }
+            foreach ($name in @('fag-console.exe','SHA256SUMS.txt','TAG.txt','SOURCE.txt','LICENSE')) {
+              [IO.Compression.ZipFileExtensions]::ExtractToFile($zip.GetEntry($name), (Join-Path (Get-Location) $name), $false)
+              if ((Get-Item -LiteralPath $name).Length -ne [long]$expected[$name][0] -or (Hash $name) -cne $expected[$name][1]) {
+                throw "Extracted stage identity mismatch: $name"
+              }
+            }
+          } finally { $zip.Dispose() }
+          $exeSize = [long]$expected[$env:ASSET][0]
+          $exeSha = [string]$expected[$env:ASSET][1]
+          if ($exeSha -cnotmatch '^[0-9a-f]{64}$' -or
+              (Get-Content -LiteralPath TAG.txt -Raw).Trim() -cne $env:TAG -or
+              (Get-Content -LiteralPath SOURCE.txt -Raw).Trim() -cne $env:SOURCE -or
+              (Get-Content -LiteralPath SHA256SUMS.txt -Raw) -cne "$exeSha  $env:ASSET`r`n" -or
+              (Hash $env:ASSET) -cne $exeSha -or (Get-Item -LiteralPath $env:ASSET).Length -ne $exeSize) { throw 'Console EXE identity mismatch' }
+          Write-Host "Exact archive member PE: $exeSize bytes SHA256=$exeSha"
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $env:ASSET).Path)
+          if ($bytes.Length -lt 64 -or $bytes[0] -ne 77 -or $bytes[1] -ne 90) { throw 'Not a PE' }
+          $pe = [BitConverter]::ToInt32($bytes,60)
+          if ($pe -lt 64 -or $pe -gt ($bytes.Length-26) -or [BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or
+              [BitConverter]::ToUInt16($bytes,$pe+4) -ne 0x8664 -or [BitConverter]::ToUInt16($bytes,$pe+24) -ne 0x20b) { throw 'Not Windows x64 PE32+' }
+          $raw = [Text.Encoding]::ASCII.GetString($bytes)
+          if (!$raw.Contains($env:TAG) -or !$raw.Contains($env:SOURCE)) { throw 'Missing embedded version or build source' }
+          function PriorFeedIdentity {
+            $releases = @(Read-GitHubJson "$prefix/releases?per_page=100")
+            if ($releases.Count -ge 100) { throw 'Release inventory requires pagination' }
+            $rows = @($releases | Where-Object tag_name -CNE $env:TAG | Sort-Object id | ForEach-Object {
+              $rel = $_
+              $tagRef = Read-GitHubJson "$prefix/git/ref/tags/$($rel.tag_name)"
+              [ordered]@{ id=$rel.id; tag=$rel.tag_name; draft=$rel.draft; prerelease=$rel.prerelease;
+                target=$rel.target_commitish; tag_type=$tagRef.object.type; tag_sha=$tagRef.object.sha;
+                assets=@($rel.assets | Sort-Object id | ForEach-Object {
+                  [ordered]@{id=$_.id; name=$_.name; size=$_.size; digest=$_.digest; state=$_.state; url=$_.browser_download_url}
+                }) }
+            })
+            return (ConvertTo-Json -InputObject $rows -Depth 8 -Compress)
+          }
+          $priorLatest = (Read-IfPresent "$prefix/releases/latest").tag_name
+          $priorFeed = PriorFeedIdentity
+          $prior27 = Read-GitHubJson "$prefix/releases/tags/v0.1.2-test.27"
+          $prior27Ref = Read-GitHubJson "$prefix/git/ref/tags/v0.1.2-test.27"
+          $prior27Exe = @($prior27.assets | Where-Object name -CEQ 'fag-console.exe')
+          if ($prior27.draft -or !$prior27.prerelease -or $prior27.target_commitish -cne $env:MAIN_PRIOR -or
+              $prior27Ref.object.type -cne 'commit' -or $prior27Ref.object.sha -cne $env:MAIN_PRIOR -or
+              @($prior27.assets).Count -ne 3 -or $prior27Exe.Count -ne 1 -or $prior27Exe[0].size -ne 14010368 -or
+              $prior27Exe[0].digest -cne 'sha256:a3aa4abe58347d106c89372abbd614587b17d2b771c08931f0429f387bd959d8') { throw 'Prior Test27 exact identity changed' }
+          $verifiedPrior = Read-GitHubJson "$prefix/releases/tags/v0.1.2-test.15"
+          $verifiedPriorRef = Read-GitHubJson "$prefix/git/ref/tags/v0.1.2-test.15"
+          $knownPriorAssets = @{
+            'fag-console.exe' = @(932366199,13348864,'sha256:ece6a301e40f88ade41f7263b01bb43b0f4a615cbe129c28b53b23b0f7487c5d')
+            'SHA256SUMS.txt' = @(932366207,83,'sha256:524917c71f492ec0f741b1f7933ecf0734f438d5488c0e0e450a0a57740ca207')
+            'LICENSE' = @(932366210,1111,'sha256:8a488672a2fa04828f7048bdfbd5a688a21b155f178aaeadfe8d45301b0c3b2d')
+          }
+          if ($verifiedPrior.id -ne 495628473 -or $verifiedPrior.draft -or !$verifiedPrior.prerelease -or
+              $verifiedPrior.target_commitish -cne 'cb3b92916a56b2f7580f94729f94c25a5eeda74e' -or
+              $verifiedPriorRef.object.type -cne 'commit' -or $verifiedPriorRef.object.sha -cne 'cb3b92916a56b2f7580f94729f94c25a5eeda74e' -or
+              @($verifiedPrior.assets).Count -ne 3 -or $null -ne $priorLatest) { throw 'Prior Test15 or Latest identity changed' }
+          foreach ($name in $knownPriorAssets.Keys) {
+            $priorMember = @($verifiedPrior.assets | Where-Object name -CEQ $name)
+            $priorPin = $knownPriorAssets[$name]
+            if ($priorMember.Count -ne 1 -or $priorMember[0].id -ne [long]$priorPin[0] -or
+                $priorMember[0].size -ne [long]$priorPin[1] -or $priorMember[0].digest -cne $priorPin[2] -or
+                $priorMember[0].state -cne 'uploaded') { throw "Prior Test15 asset changed: $name" }
+          }
+          function Assert-PriorFeed {
+            if ((PriorFeedIdentity) -cne $priorFeed -or (Read-IfPresent "$prefix/releases/latest").tag_name -cne $priorLatest) {
+              throw 'Prior releases or Latest changed; inspect before continuation'
+            }
+          }
+          if ((Read-IfPresent "$prefix/releases/tags/$env:TAG") -or (Read-IfPresent "$prefix/git/ref/tags/$env:TAG")) { throw 'Release or tag exists; do not overwrite' }
+          $known = @(gh release list -R $env:GH_REPO --limit 100 --json tagName,isDraft | ConvertFrom-Json)
+          if ($LASTEXITCODE -ne 0 -or ($known | Where-Object tagName -CEQ $env:TAG)) { throw 'Release inventory not clear' }
+          @'
+          Windows Test channel only. In Console, use Check updates, then Update Console.
+
+          User-requested preview for online testing. Compact dashboard and live-flow, reachable dialogs, safe local/runtime edit boundaries, explicit unknown and stale states, display and navigation consolidation, and reliability/strategy fixes. Official Windows CI passed 338 tests, 2 ignored, 0 failed. Exact archive and executable checksums validated. Physical native visual acceptance remains pending; this is a Test channel preview, not Stable. Main remains unchanged. Gateway Core is not updated by this release.
+          '@ | Set-Content -Encoding utf8 -LiteralPath release-notes.md
+          Assert-PublisherIdentity
+          Assert-ReviewedCandidate
+          Assert-PriorFeed
+          & gh release create $env:TAG -R $env:GH_REPO --target $env:SOURCE --draft --prerelease --latest=false --title "Agent Harbor Console $env:TAG (Windows)" --notes-file release-notes.md $env:ASSET SHA256SUMS.txt LICENSE
+          if ($LASTEXITCODE -ne 0) { throw 'Draft creation failed' }
+          $drafts = @(Read-GitHubJson "$prefix/releases?per_page=100" | Where-Object tag_name -CEQ $env:TAG)
+          if ($drafts.Count -ne 1) { throw 'Draft identity ambiguous' }
+          $draft = $drafts[0]
+          function Assert-UploadedAssets($release) {
+            $wanted = @($env:ASSET,'SHA256SUMS.txt','LICENSE')
+            $seen = @($release.assets | ForEach-Object name)
+            if ($seen.Count -ne 3 -or (Compare-Object $seen $wanted -CaseSensitive)) { throw 'Unexpected release assets' }
+            foreach ($name in $wanted) {
+              $member = @($release.assets | Where-Object name -CEQ $name)
+              if ($member.Count -ne 1 -or $member[0].size -ne [long]$expected[$name][0] -or
+                  $member[0].digest -cne "sha256:$($expected[$name][1])" -or $member[0].state -cne 'uploaded') {
+                throw "Release asset identity mismatch: $name"
+              }
+            }
+          }
+          if (!$draft.draft -or !$draft.prerelease -or $draft.target_commitish -cne $env:SOURCE) { throw 'Draft invalid; left unpublished' }
+          Assert-UploadedAssets $draft
+          $draftRef = Read-IfPresent "$prefix/git/ref/tags/$env:TAG"
+          if ($draftRef -and ($draftRef.object.type -cne 'commit' -or $draftRef.object.sha -cne $env:SOURCE)) {
+            throw 'Unexpected draft tag ref; left unpublished'
+          }
+          Assert-PublisherIdentity
+          Assert-ReviewedCandidate
+          Assert-PriorFeed
+          & gh release edit $env:TAG -R $env:GH_REPO --draft=false --prerelease --latest=false
+          if ($LASTEXITCODE -ne 0) { throw 'Publication call failed' }
+          $ref = Read-GitHubJson "$prefix/git/ref/tags/$env:TAG"
+          $pub = Read-GitHubJson "$prefix/releases/tags/$env:TAG"
+          Assert-UploadedAssets $pub
+          $pubAsset = @($pub.assets | Where-Object name -CEQ $env:ASSET)
+          $url = "https://github.com/$env:GH_REPO/releases/download/$env:TAG/$env:ASSET"
+          if ($ref.object.type -cne 'commit' -or $ref.object.sha -cne $env:SOURCE -or $pub.draft -or !$pub.prerelease -or
+              $pubAsset.Count -ne 1 -or $pubAsset[0].browser_download_url -cne $url -or
+              $pubAsset[0].digest -cne "sha256:$exeSha" -or $pubAsset[0].size -ne $exeSize -or
+              (Read-IfPresent "$prefix/releases/latest").tag_name -cne $priorLatest) { throw 'Unexpected public Test feed metadata; inspect before retry' }
+          & curl.exe -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 --output verified-public.exe $url
+          if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath verified-public.exe).Length -ne $exeSize -or
+              (Hash verified-public.exe) -cne $exeSha) { throw 'Anonymous re-download failed; inspect before retry' }
+          foreach ($name in @('SHA256SUMS.txt','LICENSE')) {
+            $sidecarUrl = "https://github.com/$env:GH_REPO/releases/download/$env:TAG/$name"
+            $member = @($pub.assets | Where-Object name -CEQ $name)
+            if ($member.Count -ne 1 -or $member[0].browser_download_url -cne $sidecarUrl) { throw 'Unexpected sidecar URL' }
+            $out = "verified-public-$name"
+            & curl.exe -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 --output $out $sidecarUrl
+            if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $out).Length -ne [long]$expected[$name][0] -or
+                (Hash $out) -cne $expected[$name][1]) { throw "Anonymous sidecar download verification failed: $name; inspect before retry" }
+          }
+          # Confirm the public Test feed exposes the exact new prerelease
+          # without credentials, independently of the authenticated metadata.
+          $anonymousApi = "https://api.github.com/$prefix/releases"
+          & curl.exe -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 --max-time 45 --output anonymous-feed.json "${anonymousApi}?per_page=100"
+          if ($LASTEXITCODE -ne 0) { throw 'Anonymous Test feed read failed; inspect before retry' }
+          $anonymousRows = @(Get-Content -LiteralPath anonymous-feed.json -Raw | ConvertFrom-Json)
+          if ($anonymousRows.Count -ge 100) { throw 'Anonymous release inventory needs pagination' }
+          $anonymousCurrent = @($anonymousRows | Where-Object tag_name -CEQ $env:TAG)
+          $anonymousPrior = @($anonymousRows | Where-Object tag_name -CEQ 'v0.1.2-test.15')
+          if ($anonymousCurrent.Count -ne 1 -or $anonymousCurrent[0].id -ne $pub.id -or
+              $anonymousCurrent[0].draft -or !$anonymousCurrent[0].prerelease -or
+              $anonymousCurrent[0].target_commitish -cne $env:SOURCE -or
+              $anonymousPrior.Count -ne 1 -or $anonymousPrior[0].id -ne $verifiedPrior.id -or
+              $anonymousPrior[0].draft -or !$anonymousPrior[0].prerelease) { throw 'Anonymous Test55/Test15 feed identity mismatch' }
+          Assert-UploadedAssets ($anonymousCurrent[0])
+          $anonymousLatestStatus = & curl.exe -q --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 45 --output anonymous-latest.json --write-out '%{http_code}' "$anonymousApi/latest"
+          if ($LASTEXITCODE -ne 0 -or ([string]$anonymousLatestStatus).Trim() -cne '404') { throw 'Anonymous Latest status changed; inspect before retry' }
+          Assert-PriorFeed
+          "Verified Test channel: $url SHA256=$exeSha bytes=$exeSize"
+          exit 0

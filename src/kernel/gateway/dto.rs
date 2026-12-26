@@ -563,9 +563,9 @@ pub struct MetaModelView {
     pub max_completion_tokens: Option<u64>,
     pub pricing_prompt: Option<f64>,
     pub pricing_completion: Option<f64>,
-    pub supports_tools: bool,
-    pub supports_vision: bool,
-    pub supports_reasoning: bool,
+    pub supports_tools: Option<bool>,
+    pub supports_vision: Option<bool>,
+    pub supports_reasoning: Option<bool>,
     pub modality: String,
     pub last_updated_at: Option<i64>,
 }

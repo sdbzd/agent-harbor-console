@@ -22,6 +22,17 @@ pub struct MetaUi {
     pub pricing_only: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MetaLoad<'a> {
+    pub loading: bool,
+    pub error: Option<&'a str>,
+    pub loaded_at: Option<std::time::Instant>,
+}
+
+fn tr(zh: &'static str, en: &'static str) -> &'static str {
+    if i18n::is_zh() { zh } else { en }
+}
+
 pub fn show(
     ui: &mut Ui,
     meta: Option<&Vec<MetaModelView>>,
@@ -30,7 +41,14 @@ pub fn show(
     loading: bool,
     mui: &mut MetaUi,
 ) -> bool {
-    graphite::page(ui, |ui| show_surface(ui, meta, sync, families, loading, mui))
+    show_with_status(ui, meta, sync, families, [MetaLoad { loading, ..Default::default() }; 3], mui)
+}
+
+pub(crate) fn show_with_status(
+    ui: &mut Ui, meta: Option<&Vec<MetaModelView>>, sync: Option<&Vec<SyncView>>,
+    families: Option<&Vec<FamilyView>>, loads: [MetaLoad<'_>; 3], mui: &mut MetaUi,
+) -> bool {
+    graphite::page(ui, |ui| show_surface(ui, meta, sync, families, loads, mui))
 }
 
 fn show_surface(
@@ -38,7 +56,7 @@ fn show_surface(
     meta: Option<&Vec<MetaModelView>>,
     sync: Option<&Vec<SyncView>>,
     families: Option<&Vec<FamilyView>>,
-    loading: bool,
+    loads: [MetaLoad<'_>; 3],
     mui: &mut MetaUi,
 ) -> bool {
     let p = palette_for_ui(ui);
@@ -60,7 +78,7 @@ fn show_surface(
                     if skin::primary_button(ui, i18n::t("刷新")).clicked() {
                         refresh = true;
                     }
-                    if loading {
+                    if loads[mui.tab.min(2)].loading {
                         ui.label(RichText::new(i18n::t("加载中…")).small().color(p.text_muted));
                     }
                 },
@@ -68,6 +86,24 @@ fn show_surface(
             ui.add_space(10.0);
             mui.tab = skin::segmented(ui, &[i18n::t("模型元数据"), i18n::t("同步源"), i18n::t("模型家族")], mui.tab);
             ui.add_space(10.0);
+            let available = [meta.is_some(), sync.is_some(), families.is_some()][mui.tab.min(2)];
+            let state = loads[mui.tab.min(2)];
+            if let Some(error) = state.error {
+                let message = if available { tr("读取失败，以下为上次成功数据。", "Read failed; showing last successful data.") }
+                    else { tr("读取失败，尚无可用数据。", "Read failed; no data available yet.") };
+                ui.colored_label(p.amber, message).on_hover_text(error);
+            }
+            if let Some(at) = state.loaded_at {
+                skin::muted(ui, &format!("{} {}s", tr("上次成功读取", "Last successful read"), at.elapsed().as_secs()));
+            }
+            if !available {
+                skin::card(ui, |ui| skin::muted(ui, if state.loading {
+                    tr("正在读取，数据尚未知", "Reading; data not known yet")
+                } else {
+                    tr("尚未取得数据（未知，不等于空）", "Data unavailable (unknown, not empty)")
+                }));
+                return;
+            }
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .scroll_bar_visibility(
@@ -137,14 +173,14 @@ fn tab_models(ui: &mut Ui, meta: Option<&Vec<MetaModelView>>, mui: &mut MetaUi) 
                 || m.display_name.to_lowercase().contains(&q)
                 || m.provider.to_lowercase().contains(&q)
         })
-        .filter(|m| !mui.vision_only || m.supports_vision)
-        .filter(|m| !mui.tools_only || m.supports_tools)
+        .filter(|m| !mui.vision_only || m.supports_vision == Some(true))
+        .filter(|m| !mui.tools_only || m.supports_tools == Some(true))
         .filter(|m| !mui.pricing_only || m.pricing_prompt.is_some())
         .collect();
 
     let with_ctx = all.iter().filter(|m| m.context_window.is_some()).count();
     let with_pricing = all.iter().filter(|m| m.pricing_prompt.is_some()).count();
-    let with_vision = all.iter().filter(|m| m.supports_vision).count();
+    let with_vision = all.iter().filter(|m| m.supports_vision == Some(true)).count();
     metadata_model_summary(ui, all.len(), with_ctx, with_pricing, with_vision);
 
     ui.horizontal_wrapped(|ui| {
@@ -172,7 +208,7 @@ fn tab_models(ui: &mut Ui, meta: Option<&Vec<MetaModelView>>, mui: &mut MetaUi) 
     skin::card(ui, |ui| {
         ui.set_width(ui.available_width());
         if list.is_empty() {
-            skin::muted(ui, i18n::t("暂无元数据"));
+            skin::muted(ui, if all.is_empty() { i18n::t("暂无元数据") } else { tr("筛选无匹配元数据，请清空筛选", "No matching metadata; clear filters") });
             return;
         }
         let w = ui.available_width();
@@ -226,14 +262,17 @@ fn tab_models(ui: &mut Ui, meta: Option<&Vec<MetaModelView>>, mui: &mut MetaUi) 
                 row.col(|ui| skin::muted(ui, &fmt_price(m.pricing_completion)));
                 row.col(|ui| {
                     let mut caps = Vec::new();
-                    if m.supports_tools {
+                    if m.supports_tools == Some(true) {
                         caps.push(i18n::t("工具"));
                     }
-                    if m.supports_vision {
+                    if m.supports_vision == Some(true) {
                         caps.push(i18n::t("视觉"));
                     }
-                    if m.supports_reasoning {
+                    if m.supports_reasoning == Some(true) {
                         caps.push(i18n::t("推理"));
+                    }
+                    if [m.supports_tools, m.supports_vision, m.supports_reasoning].iter().any(Option::is_none) {
+                        caps.push(tr("未知", "Unknown"));
                     }
                     if caps.is_empty() {
                         skin::muted(ui, "—");
@@ -355,7 +394,8 @@ fn tab_families(ui: &mut Ui, families: Option<&Vec<FamilyView>>) {
 fn fmt_price(p: Option<f64>) -> String {
     match p {
         None => "—".to_string(),
-        Some(v) if v <= 0.0 => i18n::t("免费").to_string(),
+        Some(v) if !v.is_finite() || v < 0.0 => "—".to_string(),
+        Some(v) if v == 0.0 => i18n::t("免费").to_string(),
         Some(v) if v < 0.01 => format!("${v:.4}"),
         Some(v) => format!("${v:.2}"),
     }
@@ -465,6 +505,7 @@ fn metadata_lists_use_natural_sparse_height_and_preserve_dense_caps() {
 fn metadata_all_tabs_paint_scoped_content_and_keep_unknown_distinct_from_free() {
     use crate::ui::widgets::surface_paint_test_support as paint;
     assert_eq!(fmt_price(None), "—");
+    assert_eq!(fmt_price(Some(-1.0)), "—");
     assert_eq!(fmt_price(Some(0.0)), i18n::t("免费"));
     assert_eq!(fmt_price(Some(0.0025)), "$0.0025");
     let models = vec![MetaModelView {
@@ -512,6 +553,35 @@ fn metadata_all_tabs_paint_scoped_content_and_keep_unknown_distinct_from_free() 
             assert_eq!(mui.tab, tab);
             assert!(mui.search.is_empty());
             assert!(!mui.vision_only && !mui.tools_only && !mui.pricing_only);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn metadata_tabs_independently_distinguish_unknown_empty_and_failed_cache() {
+    use crate::ui::dashboard_page::compact_layout_test_support as layout;
+    for dark in [false, true] {
+        for size in [egui::vec2(1600.0, 1000.0), egui::vec2(900.0, 560.0)] {
+            for tab in 0..3 {
+                let ctx = egui::Context::default();
+                crate::theme::apply_light(&ctx);
+                crate::theme::set_graphite(&ctx, dark);
+                let mut mui = MetaUi { tab, ..Default::default() };
+                let models = Vec::new(); let sync = Vec::new(); let families = Vec::new();
+                let mut states = [MetaLoad::default(); 3];
+                states[tab].error = Some("fixture error");
+                let mut render = |known: bool| ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() }, |ui| {
+                    show_with_status(ui, known.then_some(&models), known.then_some(&sync), known.then_some(&families), states, &mut mui);
+                });
+                let _ = render(false);
+                let frame = render(false);
+                layout::text(&frame.shapes, tr("读取失败，尚无可用数据。", "Read failed; no data available yet."));
+                layout::text(&frame.shapes, tr("尚未取得数据（未知，不等于空）", "Data unavailable (unknown, not empty)"));
+                let _ = render(true);
+                let cached = render(true);
+                layout::text(&cached.shapes, tr("读取失败，以下为上次成功数据。", "Read failed; showing last successful data."));
+            }
         }
     }
 }

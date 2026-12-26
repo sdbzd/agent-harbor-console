@@ -17,6 +17,8 @@ pub enum Action {
     ApplyPoll(u64),
     SetGraphite(bool),
     Test,
+    /// Navigate to the route page only; local editing still requires explicit entry.
+    OpenRoutes,
     /// 把当前内存配置写回磁盘（POST /admin/save）
     Save,
     /// 后端服务启停
@@ -42,9 +44,6 @@ pub struct SettingsUi {
     pub rules: Option<serde_json::Value>,
     pub rules_loading: bool,
     pub rules_draft: std::collections::HashMap<String, String>,
-    /// F1（2026-11-18 用户截图指认「不能编辑」）：回退链编辑草稿 + 展开态
-    pub fallback_draft: String,
-    pub fallback_editing: bool,
     /// F1：Agent 默认模型编辑（agent 名 → 模型草稿）+ 编辑模式开关
     pub agent_models_draft: std::collections::HashMap<String, String>,
     pub agent_editing: bool,
@@ -59,8 +58,6 @@ impl Default for SettingsUi {
             rules: None,
             rules_loading: false,
             rules_draft: std::collections::HashMap::new(),
-            fallback_draft: String::new(),
-            fallback_editing: false,
             agent_models_draft: std::collections::HashMap::new(),
             agent_editing: false,
         }
@@ -151,6 +148,28 @@ fn status_and_appearance(ui: &mut Ui, snap: Option<&Snapshot>, action: &mut Acti
         ui.add_space(8.0);
         appearance(ui);
     }
+}
+
+// Settings displays the selected runtime report, never seeds a local write
+// from it. The only fallback editor is the scoped route configuration page.
+fn fallback_summary(ui: &mut Ui, cfg: Option<&ConfigView>, action: &mut Action) -> egui::Response {
+    let response = ui.horizontal_wrapped(|ui| {
+        skin::muted(ui, i18n::t("回退链"));
+        let response = skin::outline_button(ui, i18n::t("前往路由配置"))
+            .on_hover_text(i18n::t("在路由页选择本地文件编辑，再打开配置。此处仅跳转，不写入文件。"));
+        if let Some(c) = cfg {
+            if c.fallback.is_empty() { skin::muted(ui, "—"); }
+            for (i, model) in c.fallback.iter().enumerate() {
+                if i > 0 { skin::muted(ui, "→"); }
+                surface::badge(ui, model, Tone::Neutral);
+            }
+        } else {
+            skin::muted(ui, "—");
+        }
+        response
+    }).inner;
+    if response.clicked() { *action = Action::OpenRoutes; }
+    response
 }
 
 pub fn show(
@@ -419,6 +438,8 @@ fn show_surface(
                         ui.set_width(ui.available_width());
                         skin::section_title(ui, i18n::t("路由与回退"), i18n::t("来自 /admin/config（只读）"));
                         ui.add_space(8.0);
+                        fallback_summary(ui, cfg, &mut action);
+                        ui.add_space(8.0);
                         match cfg {
                             Some(c) => {
                                 ui.horizontal_wrapped(|ui| {
@@ -445,69 +466,6 @@ fn show_surface(
                                     skin::kv(ui, i18n::t("允许付费"), if c.allow_paid { i18n::t("是") } else { i18n::t("否") });
                                 });
                                 ui.add_space(8.0);
-                                // F1（2026-11-18 用户截图「不能编辑」）：回退链可直接
-                                // 编辑——写 config.yaml 的 routing.fallback（与路由页
-                                // 配置框同一落点、同一 ConfigIo 原子写），网关热重载生效。
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(i18n::t("回退链")).small().color(p.text_muted));
-                                    for (i, p) in c.fallback.iter().enumerate() {
-                                        if i > 0 {
-                                            skin::muted(ui, "→");
-                                        }
-                                        surface::badge(ui, p, Tone::Neutral);
-                                    }
-                                    if ui.button(RichText::new("✎").size(13.0)).on_hover_text(i18n::t("编辑回退链")).clicked() {
-                                        sui.fallback_editing = !sui.fallback_editing;
-                                        if sui.fallback_editing {
-                                            sui.fallback_draft = c.fallback.join(", ");
-                                        }
-                                    }
-                                });
-                                if sui.fallback_editing {
-                                    ui.add_space(4.0);
-                                    let before = sui.fallback_draft.clone();
-                                    ui.horizontal(|ui| {
-                                        ui.add_sized(
-                                            [(ui.available_width() - 150.0).max(200.0), 24.0],
-                                            TextEdit::singleline(&mut sui.fallback_draft)
-                                                .font(egui::TextStyle::Monospace)
-                                                .hint_text(i18n::t("逗号分隔，按顺序兜底：model-a, model-b"))
-                                                .desired_width(f32::INFINITY),
-                                        );
-                                        if outline_btn(ui, i18n::t("保存")) {
-                                            let list: Vec<String> = sui
-                                                .fallback_draft
-                                                .split([',', '，'])
-                                                .map(|x| x.trim().to_string())
-                                                .filter(|x| !x.is_empty())
-                                                .collect();
-                                            let val = Value::Sequence(
-                                                list.iter().map(|x| Value::String(x.clone())).collect(),
-                                            );
-                                            // 实际落点=顶层 fallback:（config.yaml L39，
-                                            // 与路由页 model.rs put(["fallback"]) 同路径；
-                                            // 此前误写 routing.fallback——该键不存在）
-                                            action = match io.set_path(
-                                                Target::Config,
-                                                &["fallback"],
-                                                &val,
-                                            ) {
-                                                Ok(()) => {
-                                                    sui.fallback_editing = false;
-                                                    Action::Note(Ok(i18n::tf(
-                                                        "回退链已写入 config.yaml：{}（网关热重载后生效）",
-                                                        &[&list.join(" → ")],
-                                                    )))
-                                                }
-                                                Err(e) => Action::Note(Err(e)),
-                                            };
-                                        }
-                                        if outline_btn(ui, i18n::t("取消")) {
-                                            sui.fallback_editing = false;
-                                            sui.fallback_draft = before;
-                                        }
-                                    });
-                                }
                                 ui.add_space(8.0);
                                 skin::divider(ui);
                                 ui.add_space(8.0);
@@ -688,6 +646,39 @@ fn both_appearance_controls_accept_pointer_input() {
 
 #[cfg(test)]
 #[test]
+fn settings_fallback_navigation_is_available_without_runtime_config() {
+    for dark in [false, true] {
+        let ctx = crate::ui::widgets::surface_paint_test_support::context(dark);
+        let cfg = ConfigView { fallback: vec!["route-fixture".into()], ..Default::default() };
+        for report in [Some(&cfg), None] {
+            let render = |events| {
+                let mut pos = egui::Pos2::ZERO;
+                let mut action = Action::None;
+                let output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 560.0))),
+                    events, ..Default::default()
+                }, |ui| {
+                    graphite::scope(ui, |ui| {
+                        pos = fallback_summary(ui, report, &mut action).rect.center();
+                    });
+                });
+                (pos, action, output)
+            };
+            let (pos, action, _) = render(vec![]);
+            assert!(matches!(action, Action::None));
+            let event = |pressed| vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed,
+                    modifiers: egui::Modifiers::NONE },
+            ];
+            assert!(matches!(render(event(true)).1, Action::None));
+            assert!(matches!(render(event(false)).1, Action::OpenRoutes));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn settings_status_and_appearance_pair_wide_stack_narrow_without_clipping() {
     use crate::ui::dashboard_page::compact_layout_test_support as layout;
     let snap = Snapshot { version: "0.3.3-test.123456789".into(), total_requests: 303_456_789,
@@ -734,7 +725,6 @@ fn settings_entry_paints_update_service_and_controls_without_actions_in_both_the
         let mut sui = SettingsUi {
             updater: idle_paint_fixture(), url_draft: String::new(), poll: 3,
             rules: None, rules_loading: false, rules_draft: Default::default(),
-            fallback_draft: String::new(), fallback_editing: false,
             agent_models_draft: Default::default(), agent_editing: false,
         };
         // Non-local, synthetic service: scan(false) cannot initiate a TCP probe,
@@ -772,7 +762,7 @@ fn settings_entry_paints_update_service_and_controls_without_actions_in_both_the
         paint::assert_fill(&frame.shapes, p.secondary);
         assert_eq!(sui.url_draft, "http://example.invalid:9010");
         assert_eq!(sui.poll, 3);
-        assert!(!sui.fallback_editing && !sui.agent_editing);
+        assert!(!sui.agent_editing);
         assert!(!svc.busy());
     }
 }

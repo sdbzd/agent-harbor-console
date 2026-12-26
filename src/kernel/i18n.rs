@@ -112,6 +112,8 @@ fn table() -> &'static HashMap<&'static str, &'static str> {
 pub static EN: &[(&str, &str)] = &[
     ("返回运行态", "Return to runtime"),
     ("编辑本地路由配置", "Edit local route config"),
+    ("前往路由配置", "Open route configuration"),
+    ("在路由页选择本地文件编辑，再打开配置。此处仅跳转，不写入文件。", "On the Routes page, enter the local file editor, then open Config. This link only navigates; it does not write files."),
     ("本地文件编辑（不代表所选网关运行态）", "Local file editor (not selected gateway runtime)"),
     ("保存仅写本地文件；不触发远端刷新。多字段操作失败时请核对文件。", "Saves local file only; no remote refresh. Check the file after a multi-field failure."),
     ("所选网关运行态（路由/分组只读；文件修改请进入本地编辑）", "Selected gateway runtime (routes/groups read-only; use local editor for file changes)"),

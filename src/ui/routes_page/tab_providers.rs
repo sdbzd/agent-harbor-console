@@ -13,6 +13,25 @@ use super::*;
 
 // ── 供应商 ───────────────────────────────────────────────────────────
 
+pub(super) fn reported_count(n: Option<u64>) -> String {
+    n.map(fmt_num).unwrap_or_else(|| "—".into())
+}
+
+pub(super) fn key_counts_text(available: Option<u64>, total: Option<u64>) -> String {
+    let available = available.filter(|n| total.is_none_or(|t| *n <= t));
+    format!("{} / {}", reported_count(available), reported_count(total))
+}
+
+#[cfg(test)]
+#[test]
+fn route_key_counts_keep_unknown_zero_and_inconsistent_distinct() {
+    assert_eq!(key_counts_text(None,None), "— / —");
+    assert_eq!(key_counts_text(Some(0),Some(0)), "0 / 0");
+    assert_eq!(key_counts_text(Some(2),Some(1)), "— / 1");
+    assert_eq!(key_counts_text(Some(3),None), "3 / —");
+    assert_eq!(key_counts_text(None,Some(7)), "— / 7");
+}
+
 pub(super) fn tab_providers(
     ui: &mut Ui,
     snap: &Snapshot,
@@ -29,11 +48,12 @@ pub(super) fn tab_providers(
         })
         .unwrap_or_default();
 
+    let keys = snap.reported_key_counts();
     let cards = [
-        (i18n::t("供应商"), snap.providers.len().to_string(), i18n::t("个").into(), palette.text),
-        (i18n::t("健康"), snap.healthy_count().to_string(), i18n::t("个").into(), palette.green),
-        (i18n::t("密钥可用"), format!("{} / {}", snap.key_available(), snap.key_total()), String::new(), palette.text),
-        (i18n::t("熔断"), open_circuits.len().to_string(), i18n::t("个").into(),
+        (i18n::t("供应商"), reported_count(snap.ok.then_some(snap.providers.len() as u64)), i18n::t("个").into(), palette.text),
+        (i18n::t("健康"), reported_count(snap.ok.then_some(snap.healthy_count() as u64)), i18n::t("个").into(), if snap.ok {palette.green} else {palette.text_muted}),
+        (i18n::t("密钥可用"), key_counts_text(keys.available, keys.total), String::new(), palette.text),
+        (i18n::t("熔断"), reported_count(circuits.map(|_| open_circuits.len() as u64)), i18n::t("个").into(),
             if open_circuits.is_empty() { palette.text_muted } else { palette.red }),
     ];
     // Same measured shared stat layout as the rest of the console; avoid a
@@ -51,7 +71,7 @@ pub(super) fn tab_providers(
     ui.add_space(12.0);
 
     if snap.providers.is_empty() {
-        skin::card(ui, |ui| skin::muted(ui, i18n::t("暂无供应商")));
+        skin::card(ui, |ui| skin::muted(ui, if snap.ok { i18n::t("暂无供应商") } else { i18n::t("未知") }));
         return;
     }
 
@@ -101,7 +121,7 @@ pub(super) fn tab_providers(
                 skin::kv(
                     ui,
                     i18n::t("密钥"),
-                    &format!("{}/{}", p.available_keys, p.total_keys),
+                    &key_counts_text(p.available_keys_reported, p.total_keys_reported),
                 );
                 ui.add_space(14.0);
                 skin::kv(ui, i18n::t("模型"), &fmt_num(p.models_count));

@@ -641,6 +641,11 @@ pub struct GroupProvView {
     pub available_keys: u64,
     pub total_keys: u64,
     pub models_count: u64,
+    pub configured_reported: Option<bool>,
+    pub enabled_reported: Option<bool>,
+    pub available_keys_reported: Option<u64>,
+    pub total_keys_reported: Option<u64>,
+    pub models_count_reported: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]

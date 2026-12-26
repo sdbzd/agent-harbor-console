@@ -764,6 +764,17 @@ mod compact_reliability_tests {
     use crate::dashboard_page::compact_layout_test_support as layout;
     use egui::{Pos2, Rect};
 
+    fn exact_text_count(shapes: &[egui::epaint::ClippedShape], label: &str) -> usize {
+        fn count(shape: &egui::Shape, label: &str) -> usize {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == label => 1,
+                egui::Shape::Vec(children) => children.iter().map(|s| count(s, label)).sum(),
+                _ => 0,
+            }
+        }
+        shapes.iter().map(|s| count(&s.shape, label)).sum()
+    }
+
     fn fixture(count:usize) -> AnalysisView {
         AnalysisView {
             total_attempts:1_303_000_000, successful_attempts:1_302_000_000,

@@ -13,16 +13,16 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - name: Bind isolated native fixture to exactly the clean Test55r tree
+      - name: Bind isolated native fixture to exactly the clean Test55rr tree
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $head = (git rev-parse HEAD).Trim()
-          $product = '49464e422e1fa1637155a7e39a6956b15eefd7ea'
-          $fixture = '2a809a49d544e7fc74de53f374b9f7e8630aba69'
+          $product = '0ab566d50e918bdfc49b7522e0011ec68b6582d4'
+          $fixture = '6e0c80a7bfdb9e258a88515122efd106d4109617'
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
-          if ($parents.Count -ne 3 -or $parents[1] -cne '5f70d7eea9fd76d068bb4a54d0a6cda776a74670' -or $parents[2] -cne $fixture -or $head -cne '${{ github.event.pull_request.head.sha }}') { throw 'Wrapper lineage mismatch' }
-          if ((git rev-parse "$fixture^").Trim() -cne $product -or (git rev-parse "$fixture^{tree}").Trim() -cne 'e384b6bf47806dc924d9f848fd68622de77bbb1f' -or (git rev-parse "$product^{tree}").Trim() -cne '8995d87f7ef944d1b50ce1bf76f79d063641f96b') { throw 'Fixture lineage mismatch' }
+          if ($parents.Count -ne 3 -or $parents[1] -cne '3ec0e43f1f3458c6d77a6085cbcdcb6a4de806cd' -or $parents[2] -cne $fixture -or $head -cne '${{ github.event.pull_request.head.sha }}') { throw 'Wrapper lineage mismatch' }
+          if ((git rev-parse "$fixture^").Trim() -cne $product -or (git rev-parse "$fixture^{tree}").Trim() -cne '4963b5579dff6f418a0714897de66ac01d49eb0c' -or (git rev-parse "$product^{tree}").Trim() -cne '6786e34e70649e70d91e27f3e0bb74cd4cda5112') { throw 'Fixture lineage mismatch' }
           $expectedBlobs = @{
             'Cargo.lock' = 'f6602cd283eeec75eabd25089871de5e3a233024'
             'Cargo.toml' = '7a86e843dbaa209def06e553629e73c5f6f65b2a'
@@ -137,13 +137,13 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $clean = '49464e422e1fa1637155a7e39a6956b15eefd7ea'
+          $clean = '0ab566d50e918bdfc49b7522e0011ec68b6582d4'
           $base = '4087bce0fc4ae50e34d899b153c9020c590cc9fd'
           $head = (git rev-parse HEAD).Trim()
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
-          if ($parents.Count -ne 3 -or $parents[1] -cne '5f70d7eea9fd76d068bb4a54d0a6cda776a74670' -or $parents[2] -cne '2a809a49d544e7fc74de53f374b9f7e8630aba69' -or $head -cne '${{ github.event.pull_request.head.sha }}') { throw 'Wrapper lineage mismatch' }
-          if ((git rev-parse "$clean^").Trim() -cne 'daf6c637ac33c19e3abceafe4b3df31b683a1e53' -or (git rev-parse "$clean^{tree}").Trim() -cne '8995d87f7ef944d1b50ce1bf76f79d063641f96b') { throw 'Clean lineage mismatch' }
-          $only = @(git diff --name-only '2a809a49d544e7fc74de53f374b9f7e8630aba69' $head)
+          if ($parents.Count -ne 3 -or $parents[1] -cne '3ec0e43f1f3458c6d77a6085cbcdcb6a4de806cd' -or $parents[2] -cne '6e0c80a7bfdb9e258a88515122efd106d4109617' -or $head -cne '${{ github.event.pull_request.head.sha }}') { throw 'Wrapper lineage mismatch' }
+          if ((git rev-parse "$clean^").Trim() -cne '49464e422e1fa1637155a7e39a6956b15eefd7ea' -or (git rev-parse "$clean^{tree}").Trim() -cne '6786e34e70649e70d91e27f3e0bb74cd4cda5112') { throw 'Clean lineage mismatch' }
+          $only = @(git diff --name-only '6e0c80a7bfdb9e258a88515122efd106d4109617' $head)
           if ($only.Count -ne 1 -or $only[0] -cne '.github/workflows/ci.yml') { throw 'Wrapper contains unrelated changes' }
           $changed = @(git diff --name-only $base $clean)
           $expected = @('src/main.rs','src/kernel/gateway/api.rs','src/ui/reliability_page.rs','src/ui/strategy_page.rs')
@@ -174,7 +174,7 @@ jobs:
           if ((git rev-parse "$clean`:src/ui/routes_page/tab_providers.rs").Trim() -cne '79609d0560735c785df24f30cbcb4308fef8538b') { throw 'Unexpected blob src/ui/routes_page/tab_providers.rs' }
           if ((git rev-parse "$clean`:src/ui/radar_page.rs").Trim() -cne '584f2e78862feaaaba6f5c4690b416ded882bf34') { throw 'Unexpected Radar blob' }
           if ((git rev-parse "$clean`:src/ui/strategy_page.rs").Trim() -cne '36f7c5f3b6fc38a8c8d65ce0c6af31f6a46a2f64') { throw 'Unexpected blob src/ui/strategy_page.rs' }
-          if ((git rev-parse "$clean`:src/ui/reliability_page.rs").Trim() -cne 'bb548a75cf9deb6eb3821450757684aab18dc5ff') { throw 'Unexpected blob src/ui/reliability_page.rs' }
+          if ((git rev-parse "$clean`:src/ui/reliability_page.rs").Trim() -cne '545d89c9b5d93735d2aca8a4f0ab2a7ff4d7a771') { throw 'Unexpected blob src/ui/reliability_page.rs' }
           git checkout --detach $clean
           if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD).Trim() -cne $clean) { throw 'Clean checkout failed' }
           if (Test-Path src/fixture_capture.rs) { throw 'Diagnostic source in product' }
@@ -186,7 +186,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $log = Join-Path $env:RUNNER_TEMP 'console55r-tests.log'
+          $log = Join-Path $env:RUNNER_TEMP 'console55rr-tests.log'
           cargo +stable test --locked --all-targets 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -FilePath $log
           if ($LASTEXITCODE -ne 0) { throw 'Windows tests failed' }
           $seen = Get-Content -LiteralPath $log
@@ -213,7 +213,7 @@ jobs:
           $env:HARBOR_BUILD_TAG | Set-Content -Encoding ascii dist/TAG.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: harbor-console-test55r-candidate
+          name: harbor-console-test55rr-candidate
           path: dist/
           if-no-files-found: error
 

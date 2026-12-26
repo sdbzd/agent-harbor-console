@@ -627,7 +627,13 @@ fn dlg_picker(
     if resp.should_close() {
         close = true;
     }
+    // Cancel / backdrop / Escape always wins over Apply in the same frame.
+    if close {
+        kui.picker = None;
+        return;
+    }
     if let Some(changes) = apply {
+        let expected = pk.rows.iter().map(|r| (r.model.clone(), r.enabled)).collect::<Vec<_>>();
         let prov = pk.provider.clone();
         kui.picker = None;
         kui.picker_applying = true;
@@ -636,19 +642,37 @@ fn dlg_picker(
         let cmd = cmd_tx.clone();
         let repaint = ctx.clone();
         std::thread::spawn(move || {
+            if let Err(e) = crate::gateway::verify_picker_catalog(&b, &prov, &expected) {
+                let _ = ptx.send(PickerMsg::Applied(Err(e)));
+                let _ = cmd.send(crate::gateway::Cmd::Refresh);
+                repaint.request_repaint();
+                return;
+            }
             let mut ok = 0usize;
+            let mut unsaved = 0usize;
+            let mut unknown = 0usize;
             let mut errs: Vec<String> = Vec::new();
             for (m, desired) in &changes {
                 match crate::gateway::set_model_enabled(&b, &prov, m, *desired) {
-                    Ok(_) => ok += 1,
+                    Ok(state) => {
+                        ok += 1;
+                        match state {
+                            crate::gateway::GatePersistence::Saved => {},
+                            crate::gateway::GatePersistence::AppliedNotSaved => unsaved += 1,
+                            crate::gateway::GatePersistence::Unknown => unknown += 1,
+                        }
+                    }
                     Err(e) => errs.push(format!("{m}: {e}")),
                 }
             }
-            let msg = if errs.is_empty() {
+            let mut msg = if errs.is_empty() {
                 i18n::tf("{}：已应用 {} 项模型更改", &[&prov, &ok])
             } else {
                 i18n::tf("{}：已应用 {} 项，失败 {} 项：{}", &[&prov, &ok, &errs.len(), &errs.join("；")])
             };
+            if unsaved > 0 || unknown > 0 {
+                msg.push_str(&i18n::tf("；{} 项未落盘，{} 项落盘状态未知", &[&unsaved, &unknown]));
+            }
             let _ = ptx.send(PickerMsg::Applied(if errs.is_empty() {
                 Ok(msg)
             } else {
@@ -658,9 +682,6 @@ fn dlg_picker(
             repaint.request_repaint();
         });
         return;
-    }
-    if close {
-        kui.picker = None;
     }
 }
 

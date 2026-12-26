@@ -256,9 +256,18 @@ fn tab_analysis(ui: &mut Ui, snap: &Snapshot, a: Option<&AnalysisView>) {
             ui.add_space(5.0);
             skin::section_title(ui, i18n::t("网关累计"), i18n::t("来自 /admin/status"));
             ui.horizontal_wrapped(|ui| {
-                let count = |n| if snap.ok { fmt_num(n) } else { "—".into() };
-                skin::kv(ui, i18n::t("总请求"), &count(snap.total_requests));
-                skin::kv(ui, i18n::t("总错误"), &count(snap.total_errors));
+                for (label, count) in [(i18n::t("总请求"), snap.total_requests),
+                    (i18n::t("总错误"), snap.total_errors)] {
+                    if snap.ok {
+                        skin::kv(ui, label, &fmt_num(count));
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.add_sized([96.0, 18.0], Label::new(RichText::new(label)
+                                .small().color(p.text_muted)).truncate());
+                            ui.label(RichText::new("—").small().color(p.text_muted));
+                        });
+                    }
+                }
             });
         });
     };
@@ -470,7 +479,8 @@ fn tab_deployments(ui: &mut Ui, deployments: Option<&Vec<DeploymentView>>, stale
     let total_err = deployments.and_then(|rows| rows.iter().try_fold(0u64, |n, d| n.checked_add(d.error_count)));
     let count = |n| if deployments.is_some() { fmt_num(n) } else { "—".into() };
     reliability_stats(ui, &[
-        (i18n::t("部署总数"), count(list.len() as u64), i18n::t("个").into(), p.text),
+        (i18n::t("部署总数"), count(list.len() as u64), i18n::t("个").into(),
+            if deployments.is_some() { p.text } else { p.text_muted }),
         (i18n::t("冷却中"), if stale { "—".into() } else { count(cooling as u64) }, i18n::t("个").into(),
             if !stale && cooling > 0 { p.amber } else { p.text_muted }),
         (i18n::t("累计错误"), total_err.map(fmt_num).unwrap_or_else(|| "—".into()), i18n::t("次").into(),
@@ -826,6 +836,7 @@ mod compact_reliability_tests {
                 a.successful_attempts = total;
                 a.failed_attempts = 0;
                 a.fallback_attempts = fallback;
+                a.hot_deployments[0].last_error_category = "fixture-rate-check".into();
                 let mut rui = ReliabilityUi::default();
                 let render = |rui: &mut ReliabilityUi| ctx.run_ui(egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1400.0))),
@@ -836,6 +847,10 @@ mod compact_reliability_tests {
                 let _ = render(&mut rui);
                 let frame = render(&mut rui);
                 paint::assert_ink(&frame.shapes, label, ink);
+                // Offline cumulative status is independent of the attempt analysis:
+                // both missing gateway counters must also use neutral ink.
+                paint::assert_ink(&frame.shapes, "—", p.text_muted);
+                assert_eq!(exact_text_count(&frame.shapes, "—"), if total == 0 { 3 } else { 2 });
             }
             let attempts = ["rate_limited", "transport_error", "unknown_fixture"].into_iter()
                 .enumerate().map(|(i, category)| AttemptView {

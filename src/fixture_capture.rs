@@ -124,7 +124,7 @@ fn synthetic_snapshot(count: usize) -> crate::gateway::Snapshot {
         }).collect();
         ProviderView {name:format!("fixture-channel-{i:02}"),status:computed_status.into(),
             computed_status:computed_status.into(),latency_ms:Some(130+i as u64*40),
-            total_keys:3,total_keys_reported:Some(3),keys_reported:true,available_keys:1,models_count:4,keys,
+            total_keys:3,total_keys_reported:Some(3),keys_reported:true,available_keys:1,available_keys_reported:Some(1),models_count:4,keys,
             last_error:(i%5==2).then(|| "Synthetic HTTP 401".into()),
             base_url:"https://fixture.invalid/v1".into(),type_name:"openai".into(),..Default::default()}
     }).collect();
@@ -292,6 +292,7 @@ fn synthetic_key_workbench_snapshot(dense:bool) -> crate::gateway::Snapshot {
     p.total_keys=p.keys.len() as u64;
     p.total_keys_reported=Some(p.total_keys);
     p.available_keys=p.keys.iter().filter(|k|k.status=="available").count() as u64;
+    p.available_keys_reported=Some(p.available_keys);
     snap
 }
 

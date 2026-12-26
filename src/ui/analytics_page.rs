@@ -986,10 +986,13 @@ fn tab_meta(ui: &mut Ui, snap: &Snapshot, analytics: Option<&AnalyticsView>) {
                 i18n::t("供应商"),
                 &i18n::tf("{} 个（{} 健康）", &[&snap.providers.len(), &snap.healthy_count()]),
             );
+            let keys = snap.reported_key_counts();
+            let available = keys.available.map(fmt_num).unwrap_or_else(|| "—".into());
+            let total = keys.total.map(fmt_num).unwrap_or_else(|| "—".into());
             kv(
                 ui,
                 i18n::t("密钥"),
-                &i18n::tf("{} / {} 可用", &[&snap.key_available(), &snap.key_total()]),
+                &i18n::tf("{} / {} 可用", &[&available, &total]),
             );
             kv(ui, i18n::t("总请求"), &fmt_num(snap.total_requests));
             kv(ui, i18n::t("总错误"), &fmt_num(snap.total_errors));

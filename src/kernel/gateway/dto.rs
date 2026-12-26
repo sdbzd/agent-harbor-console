@@ -65,6 +65,8 @@ pub struct ProviderView {
     pub priority: i64,
     pub models_count: u64,
     pub available_keys: u64,
+    /// Explicit runtime count; missing or invalid is not zero.
+    pub available_keys_reported: Option<u64>,
     pub total_keys: u64,
     /// Runtime-reported total_keys only. None = field missing/invalid in the
     /// gateway payload; total_keys then defaults to 0 and must not be read
@@ -77,6 +79,20 @@ pub struct ProviderView {
     pub base_url: String,
     pub type_name: String,
     pub keys: Vec<KeyView>,
+}
+
+/// Only explicitly reported counts; unknown and zero are distinct.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReportedKeyCounts {
+    pub available: Option<u64>,
+    pub total: Option<u64>,
+}
+
+impl ReportedKeyCounts {
+    pub fn ratio(self) -> Option<f32> {
+        let (available, total) = (self.available?, self.total?);
+        (total > 0 && available <= total).then(|| available as f32 / total as f32)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -116,7 +132,22 @@ impl Snapshot {
             .filter(|p| p.computed_status == "healthy")
             .count()
     }
-    /// 可用密钥总数
+    /// Never derive runtime counts from partial key details or default zeros.
+    pub fn reported_key_counts(&self) -> ReportedKeyCounts {
+        if !self.ok { return ReportedKeyCounts::default(); }
+        let total = self.providers.iter().try_fold(0u64, |sum, p| {
+            sum.checked_add(p.total_keys_reported?)
+        });
+        let available = self.providers.iter().try_fold(0u64, |sum, p| {
+            let available = p.available_keys_reported?;
+            // Health and key snapshots may race; a bad row must not be hidden by a plausible sum.
+            if p.total_keys_reported.is_some_and(|total| available > total) { return None; }
+            sum.checked_add(available)
+        });
+        ReportedKeyCounts { available, total }
+    }
+
+    /// 可用密钥总数（旧接口，不用于已报告计量展示）
     pub fn key_available(&self) -> u64 {
         self.providers.iter().map(|p| p.available_keys).sum()
     }

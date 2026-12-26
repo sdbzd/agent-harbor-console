@@ -629,6 +629,8 @@ struct App {
     diag_rx: Receiver<Result<serde_json::Value, String>>,
     strategy: Option<gateway::StrategyView>,
     strategy_loading: bool,
+    strategy_err: Option<String>,
+    strategy_write_busy: bool,
     usage_tx: Sender<Result<gateway::UsageView, String>>,
     usage_rx: Receiver<Result<gateway::UsageView, String>>,
     usage: Option<gateway::UsageView>,
@@ -714,6 +716,7 @@ struct App {
     // ── 可靠性页（分析 / 熔断 / 部署 / 尝试）──
     ana: Fetcher<gateway::AnalysisView>,
     circ: Fetcher<Vec<gateway::CircuitView>>,
+    circuit_action_rx: Option<Receiver<Result<(), String>>>,
     depl: Fetcher<Vec<gateway::DeploymentView>>,
     att: Fetcher<Vec<gateway::AttemptView>>,
     errs: Fetcher<Vec<gateway::ErrRow>>,
@@ -875,6 +878,8 @@ impl App {
             config_loading: false,
             strategy: None,
             strategy_loading: false,
+            strategy_err: None,
+            strategy_write_busy: false,
             conn_ok: false,
             conn_err: None,
             connection: ConnectionNotice::default(),
@@ -906,6 +911,7 @@ impl App {
             spui: strategy_page::StrategyUi::default(),
             ana: Fetcher::with_repaint(repaint.clone()),
             circ: Fetcher::with_repaint(repaint.clone()),
+            circuit_action_rx: None,
             depl: Fetcher::with_repaint(repaint.clone()),
             att: Fetcher::with_repaint(repaint.clone()),
             errs: Fetcher::with_repaint(repaint.clone()),
@@ -1060,7 +1066,7 @@ impl App {
     }
 
     fn spawn_strategy(&mut self) {
-        if self.strategy_loading { return; }
+        if self.strategy_loading || self.strategy_write_busy { return; }
         self.fetch_attempts.insert("strategy", Instant::now());
         self.strategy_loading = true;
         let tx = self.strategy_tx.clone();
@@ -1115,11 +1121,13 @@ impl App {
 
     /// 应用策略调整（PUT /admin/routing/strategy）
     fn spawn_strategy_put(&mut self, body: serde_json::Value) {
+        if !self.conn_ok || self.strategy_loading || self.strategy_write_busy || self.strategy_err.is_some() || self.strategy.is_none() {
+            return;
+        }
+        self.strategy_write_busy = true;
         let tx = self.strategy_put_tx.clone();
         let base = self.base_url.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(gateway::put_strategy(&base, body));
-        });
+        self.spawn_read(tx, move || gateway::put_strategy(&base, body));
     }
 
     /// 诊断链路(㉖):只读重放路由判定
@@ -1265,6 +1273,10 @@ impl App {
         self.config_loading = false;
         self.strategy = None;
         self.strategy_loading = false;
+        self.strategy_err = None;
+        self.strategy_write_busy = false;
+        self.spui.draft = None;
+        self.spui.active_preset = None;
         self.usage = None;
         self.usage_err = None;
         self.usage_loaded_at = None;
@@ -1284,6 +1296,7 @@ impl App {
         self.pui.reset();
         self.ana.clear();
         self.circ.clear();
+        self.circuit_action_rx = None;
         self.depl.clear();
         self.att.clear();
         self.errs.clear();
@@ -1375,18 +1388,28 @@ impl eframe::App for App {
         while let Ok(r) = self.strategy_rx.try_recv() {
             self.strategy_loading = false;
             match r {
-                Ok(v) => self.strategy = Some(v),
-                Err(e) => self.toast = Some((e, theme::RED, Instant::now())),
+                Ok(v) => {
+                    self.spui.accept_refresh(self.strategy.as_ref(), &v);
+                    self.strategy = Some(v);
+                    self.strategy_err = None;
+                }
+                Err(e) => {
+                    self.spui.draft = None;
+                    self.strategy_err = Some(e.clone());
+                    self.toast = Some((e, theme::RED, Instant::now()));
+                }
             }
         }
         while let Ok(r) = self.strategy_put_rx.try_recv() {
+            self.strategy_write_busy = false;
             match r {
-                Ok(_) => {
-                    self.toast = Some((i18n::t("策略已应用").into(), theme::GREEN, Instant::now()));
-                    self.spawn_strategy();
+                Ok(_) => self.toast = Some((i18n::t("策略已应用").into(), theme::GREEN, Instant::now())),
+                Err(e) => {
+                    self.strategy_err = Some(e.clone());
+                    self.toast = Some((e, theme::RED, Instant::now()));
                 }
-                Err(e) => self.toast = Some((e, theme::RED, Instant::now())),
             }
+            self.spawn_strategy();
         }
         while let Ok(r) = self.fb_rx.try_recv() {
             self.fb.loading = false;
@@ -1662,6 +1685,22 @@ impl eframe::App for App {
         }
         self.ana.poll();
         self.circ.poll();
+        if let Some(rx) = &self.circuit_action_rx {
+            let result = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("Circuit operation result unknown; refresh before retrying".into())),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                self.circuit_action_rx = None;
+                self.toast = Some(match result {
+                    Ok(()) => (i18n::t("熔断器已更新").into(), theme::GREEN, Instant::now()),
+                    Err(e) => (e, theme::RED, Instant::now()),
+                });
+                // This read is requested only after the mutation result.
+                self.circ.force(&self.base_url, gateway::fetch_circuits);
+            }
+        }
         self.en.poll();
         self.tasks.poll();
         self.depl.poll();
@@ -2064,6 +2103,16 @@ impl eframe::App for App {
                 playground_page::show(ui, &models, &mut self.pui, &base);
             }
             Page::Reliability => {
+                self.rui.circuit_writable = self.conn_ok && self.circuit_action_rx.is_none()
+                    && !self.circ.loading && self.circ.err.is_none()
+                    && self.circ.loaded_at.is_some_and(|at| at.elapsed() < Duration::from_secs(30));
+                self.rui.circuit_notice = if self.circuit_action_rx.is_some() {
+                    Some(nav_copy("熔断器操作进行中", "Circuit breaker operation pending").into())
+                } else if let Some(e) = self.circ.err.as_ref() {
+                    Some(format!("{}: {}", nav_copy("熔断器读取失败；旧数据仅供查看", "Circuit read failed; cached data is read-only"), e))
+                } else if !self.rui.circuit_writable {
+                    Some(nav_copy("熔断器状态待确认；操作暂不可用", "Circuit state unconfirmed; actions disabled").into())
+                } else { None };
                 let act = reliability_page::show(
                     ui,
                     &snap,
@@ -2081,25 +2130,23 @@ impl eframe::App for App {
                         self.refresh_reliability_tab();
                     }
                     reliability_page::ReliabilityAction::Cb(a) => {
-                        use reliability_page::CbAction;
-                        let path = match &a {
-                            CbAction::ResetAll => "/admin/circuit-breakers/reset-all".to_string(),
-                            CbAction::Reset(k) => {
-                                format!("/admin/circuit-breakers/{}/reset", gateway::enc_segment(k))
-                            }
-                            CbAction::ForceOpen(k) => format!(
-                                "/admin/circuit-breakers/{}/force-open",
-                                gateway::enc_segment(k)
-                            ),
-                        };
-                        let tx = self.act_tx.clone();
-                        let base = self.base_url.clone();
-                        std::thread::spawn(move || {
-                            let r = gateway::post_url(&base, &path);
-                            let _ = tx.send(r.map(|_| i18n::t("熔断器已更新").to_string()));
-                        });
-                        let base = self.base_url.clone();
-                        self.circ.force(&base, gateway::fetch_circuits);
+                        if self.rui.circuit_writable {
+                            use reliability_page::CbAction;
+                            let (key, force_open) = match a {
+                                CbAction::ResetAll => (None, false),
+                                CbAction::Reset(k) => (Some(k), false),
+                                CbAction::ForceOpen(k) => (Some(k), true),
+                            };
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            let base = self.base_url.clone();
+                            let repaint = ctx.clone();
+                            self.circuit_action_rx = Some(rx);
+                            std::thread::spawn(move || {
+                                let r = gateway::verified_circuit_action(&base, key.as_deref(), force_open);
+                                let _ = tx.send(r);
+                                repaint.request_repaint();
+                            });
+                        }
                     }
                 }
             }
@@ -2227,11 +2274,16 @@ impl eframe::App for App {
                     self.spawn_models();
                 }
                 let catalog = self.models.clone().unwrap_or_default();
+                let strategy_notice = if self.strategy_write_busy {
+                    Some(nav_copy("策略正在应用，等待网关确认", "Applying strategy; awaiting gateway confirmation").to_string())
+                } else if !self.conn_ok || self.strategy_loading {
+                    Some(nav_copy("策略状态待确认，暂不可调整", "Strategy state unconfirmed; editing disabled").to_string())
+                } else { self.strategy_err.clone() };
                 let (act, fb_act) = strategy_page::show(
                     ui,
                     self.strategy.as_ref(),
                     self.strategy_loading,
-                    None,
+                    strategy_notice.as_ref(),
                     &mut self.spui,
                     &mut self.fb,
                     &catalog,
@@ -2397,6 +2449,11 @@ impl eframe::App for App {
         }
 
         // ── 弹窗（密钥页） ──
+        if !self.conn_ok {
+            if let Some(pk) = &mut self.kui.picker {
+                pk.err = Some(nav_copy("连接未确认；请关闭并在重新连接后刷新模型", "Connection unconfirmed; close and refresh models after reconnecting").into());
+            }
+        }
         dialogs::show(
             &ctx,
             &snap,

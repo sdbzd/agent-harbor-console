@@ -110,6 +110,9 @@ fn table() -> &'static HashMap<&'static str, &'static str> {
 ///
 /// 按页面分组，新增文案时把对应条目加到对应分组里。
 pub static EN: &[(&str, &str)] = &[
+    ("当前没有熔断器记录", "No circuit breaker records"),
+    ("；{} 项未落盘，{} 项落盘状态未知", "; {} not persisted, {} persistence unconfirmed"),
+    ("网关确认运行态生效；落盘状态需单独确认，config.yaml 为缺省", "Gateway confirms runtime application; persistence requires separate confirmation. config.yaml is the default"),
     ("返回运行态", "Return to runtime"),
     ("编辑本地路由配置", "Edit local route config"),
     ("前往路由配置", "Open route configuration"),

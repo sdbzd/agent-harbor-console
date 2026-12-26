@@ -475,15 +475,43 @@ pub fn refresh_provider_models(base: &str, provider: &str) -> Result<Value, Stri
         _ => serde_json::json!({ "raw": truncate(&raw, 200) }),
     };
     let all = get_json(base, "/admin/models/available")?;
-    let rows = all["models"].as_array()
-        .ok_or_else(|| "Model discovery response missing models array".to_string())?
-        .iter().filter(|m| m["provider"].as_str() == Some(provider))
-        .cloned().collect::<Vec<_>>();
-    if rows.iter().any(|m| m["model"].as_str().is_none_or(str::is_empty) || !m["enabled"].is_boolean()) {
-        return Err("Invalid model discovery row; refresh before applying choices".into());
-    }
+    let rows = provider_model_choices(&all, provider)?;
     Ok(serde_json::json!({ "refresh": refresh, "models": rows }))
 }
+
+fn provider_model_choices(all: &Value, provider: &str) -> Result<Vec<Value>, String> {
+    let array = all["models"].as_array()
+        .ok_or_else(|| "Model discovery response missing models array".to_string())?;
+    let mut seen = std::collections::HashSet::new();
+    let mut rows = Vec::new();
+    for row in array.iter().filter(|m| m["provider"].as_str() == Some(provider)) {
+        let name = row["model"].as_str().filter(|n| !n.trim().is_empty())
+            .ok_or_else(|| "Invalid model discovery identity".to_string())?;
+        if !row["enabled"].is_boolean() || !seen.insert(name) {
+            return Err("Invalid or duplicate model discovery row; refresh before applying choices".into());
+        }
+        rows.push(row.clone());
+    }
+    Ok(rows)
+}
+
+/// Reject a stale or changed picker catalog before any member of a batch is
+/// mutated. Individual toggles still perform their own gate read-back.
+pub fn verify_picker_catalog(base: &str, provider: &str, expected: &[(String, bool)]) -> Result<(), String> {
+    let rows = provider_model_choices(&get_json(base, "/admin/models/available")?, provider)?;
+    let mut actual = rows.iter().map(|row| (
+        row["model"].as_str().unwrap_or_default().to_owned(),
+        row["enabled"].as_bool().unwrap_or_default()
+    )).collect::<Vec<_>>();
+    actual.sort();
+    let mut expected = expected.to_vec();
+    expected.sort();
+    if actual != expected {
+        return Err("Model discovery changed; refresh and review choices before applying".into());
+    }
+    Ok(())
+}
+
 
 /// 熔断器：全部重置
 pub fn cb_reset_all(base: &str) -> Result<String, String> {
@@ -1426,19 +1454,75 @@ pub fn fetch_groups(base: &str) -> Result<Vec<RouteGroupView>, String> {
 }
 
 pub fn fetch_circuits(base: &str) -> Result<Vec<CircuitView>, String> {
-    let v = get_json(base, "/admin/circuit-breakers")?;
-    Ok(v["circuit_breakers"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|x| CircuitView {
-                    key: s(&x["key"]),
-                    state: s(&x["state"]),
-                    failure_count: u(&x["failure_count"]),
-                })
-                .collect()
-        })
-        .unwrap_or_default())
+    parse_circuits(&get_json(base, "/admin/circuit-breakers")?)
+}
+
+fn parse_circuits(v: &Value) -> Result<Vec<CircuitView>, String> {
+    let rows = v["circuit_breakers"].as_array()
+        .ok_or_else(|| "Circuit breaker list missing or invalid".to_string())?;
+    let mut seen = std::collections::HashSet::new();
+    let mut list = Vec::with_capacity(rows.len());
+    for row in rows {
+        let key = row["key"].as_str().filter(|k| !k.trim().is_empty())
+            .ok_or_else(|| "Invalid circuit breaker key".to_string())?;
+        let state = row["state"].as_str().filter(|s| matches!(*s, "open" | "half_open" | "closed"))
+            .ok_or_else(|| "Invalid circuit breaker state".to_string())?;
+        let failure_count = row["failure_count"].as_u64()
+            .ok_or_else(|| "Invalid circuit breaker failure count".to_string())?;
+        if !seen.insert(key) { return Err("Duplicate circuit breaker key".into()); }
+        list.push(CircuitView { key: key.into(), state: state.into(), failure_count });
+    }
+    Ok(list)
+}
+
+fn check_circuit_receipt(raw: &str, expected_key: Option<&str>) -> Result<(), String> {
+    let v: Value = serde_json::from_str(raw)
+        .map_err(|_| "Circuit breaker result unknown; refresh before retrying".to_string())?;
+    let v = checked_json(v)?;
+    if v["success"].as_bool() != Some(true) ||
+        expected_key.is_some_and(|key| v["key"].as_str() != Some(key)) {
+        return Err("Gateway did not confirm circuit breaker operation; refresh before retrying".into());
+    }
+    Ok(())
+}
+
+/// Read the selected gateway immediately before mutation. This cannot make a
+/// server-side race atomic, but it prevents a stale UI key from force-creating
+/// a breaker that was already absent in the current list.
+pub fn verified_circuit_action(base: &str, key: Option<&str>, force_open: bool) -> Result<(), String> {
+    let list = fetch_circuits(base)?;
+    if list.is_empty() || key.is_some_and(|k| !list.iter().any(|row| row.key == k)) {
+        return Err("Circuit breaker no longer exists; refresh before retrying".into());
+    }
+    let raw = match (key, force_open) {
+        (None, false) => cb_reset_all(base)?,
+        (Some(k), false) => cb_reset(base, k)?,
+        (Some(k), true) => cb_force_open(base, k)?,
+        _ => return Err("Invalid circuit breaker operation".into()),
+    };
+    check_circuit_receipt(&raw, key)
+}
+
+#[cfg(test)]
+#[test]
+fn circuit_and_picker_evidence_reject_invalid_and_duplicate_rows() {
+    use serde_json::json;
+    assert!(parse_circuits(&json!({})).is_err());
+    assert!(parse_circuits(&json!({"circuit_breakers":[]})).unwrap().is_empty());
+    let row = json!({"key":"p/k","state":"closed","failure_count":0});
+    assert_eq!(parse_circuits(&json!({"circuit_breakers":[row.clone()]})).unwrap()[0].failure_count,0);
+    assert!(parse_circuits(&json!({"circuit_breakers":[row.clone(),row]})).is_err());
+    assert!(parse_circuits(&json!({"circuit_breakers":[{"key":"p","state":"future","failure_count":0}]})).is_err());
+    assert!(parse_circuits(&json!({"circuit_breakers":[{"key":"p","state":"open"}]})).is_err());
+    assert!(check_circuit_receipt(r#"{"success":false,"key":"p","error":"not found"}"#,Some("p")).is_err());
+    assert!(check_circuit_receipt(r#"{"success":true,"key":"other"}"#,Some("p")).is_err());
+    assert!(check_circuit_receipt(r#"{"success":true,"key":"p"}"#,Some("p")).is_ok());
+    assert!(check_circuit_receipt(r#"{"success":true}"#,None).is_ok());
+    let model = json!({"provider":"p","model":"m","enabled":true});
+    assert!(provider_model_choices(&json!({"models":[model.clone(),model]}),"p").is_err());
+    assert!(provider_model_choices(&json!({"models":[{"provider":"p","model":"m"}]}),"p").is_err());
+    assert!(parse_strategy_view(&json!({})).is_err());
+    assert_eq!(parse_strategy_view(&json!({"strategy":{"effective":"least_rate","config":"least_rate"},"scoring":{"enabled":false,"weight_reliability":50,"weight_speed":25,"weight_intelligence":25,"min_reliability":0,"penalty_scale":20},"entries":[]})).unwrap().strategy_effective, "least_rate");
 }
 
 // ── 热重载 ───────────────────────────────────────────────────────────
@@ -1483,7 +1567,20 @@ fn jf64(v: &Value, key: &str, dflt: f64) -> f64 {
 
 pub fn fetch_strategy(base: &str) -> Result<StrategyView, String> {
     let v = get_json(base, "/admin/routing/strategy")?;
+    parse_strategy_view(&v)
+}
+
+fn parse_strategy_view(v: &Value) -> Result<StrategyView, String> {
     let s = &v["scoring"];
+    for k in ["effective", "config"] {
+        if v["strategy"][k].as_str().is_none_or(|x| x.trim().is_empty()) {
+            return Err("Missing runtime/config strategy identity".into());
+        }
+    }
+    if !s["enabled"].is_boolean() || ["weight_reliability", "weight_speed", "weight_intelligence", "min_reliability", "penalty_scale"]
+        .iter().any(|k| s[*k].as_f64().is_none_or(|n| !n.is_finite())) || !v["entries"].is_array() {
+        return Err("Invalid runtime strategy response".into());
+    }
     let mut entries = Vec::new();
     if let Some(arr) = v["entries"].as_array() {
         for e in arr {
@@ -1512,13 +1609,20 @@ pub fn fetch_strategy(base: &str) -> Result<StrategyView, String> {
     })
 }
 
-/// PUT {base}/admin/routing/strategy — 调整策略/权重（网关立即生效并落盘）
+/// PUT {base}/admin/routing/strategy — 调整运行态策略/权重；回执不包含落盘证据。
 pub fn put_strategy(base: &str, body: Value) -> Result<Value, String> {
     match super::auth::request("PUT", &url_of(base, "/admin/routing/strategy"))
         .timeout(Duration::from_secs(15))
         .send_json(body)
     {
-        Ok(resp) => resp.into_json::<Value>().map_err(|e| e.to_string()).and_then(checked_json),
+        Ok(resp) => {
+            let reply = checked_json(resp.into_json::<Value>().map_err(|e| e.to_string())?)?;
+            if reply["success"].as_bool() != Some(true) {
+                return Err("Gateway did not confirm applying runtime strategy".into());
+            }
+            parse_strategy_view(&reply)?;
+            Ok(reply)
+        }
         Err(ureq::Error::Status(code, resp)) => Err(format!(
             "HTTP {code} {}",
             truncate(&resp.into_string().unwrap_or_default(), 160)
@@ -1910,6 +2014,27 @@ mod connection_http_tests {
         (base, worker)
     }
 
+
+    #[test]
+    fn circuit_action_checks_fresh_identity_and_affirmative_receipt_over_http() {
+        let get = Some("GET /admin/circuit-breakers HTTP/1.1");
+        let post = Some("POST /admin/circuit-breakers/p/force-open HTTP/1.1");
+        let ok = "200 OK";
+        let list = r#"{"circuit_breakers":[{"key":"p","state":"closed","failure_count":0}]}"#;
+        let (base, worker) = serve_sequence(vec![(get,ok,r#"{"circuit_breakers":[]}"#,Duration::ZERO)]);
+        assert!(verified_circuit_action(&base,Some("missing"),true).is_err());
+        worker.join().unwrap();
+        for (reply, success) in [
+            (r#"{"success":false,"key":"p","error":"not found"}"#,false),
+            (r#"{"key":"p"}"#,false),
+            (r#"{"success":true,"key":"other"}"#,false),
+            (r#"{"success":true,"key":"p"}"#,true),
+        ] {
+            let (base, worker) = serve_sequence(vec![(get,ok,list,Duration::ZERO),(post,ok,reply,Duration::ZERO)]);
+            assert_eq!(verified_circuit_action(&base,Some("p"),true).is_ok(),success);
+            worker.join().unwrap();
+        }
+    }
 
     #[test]
     fn model_gate_durability_is_confirmed_over_http_without_replaying_toggle() {

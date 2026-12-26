@@ -21,17 +21,24 @@ use egui_extras::Column;
 use egui_phosphor::regular as ph;
 
 /// 策略候选（与网关 RoutingStrategy 的 snake_case 对应的常用四档）
-const STRATEGIES: [&str; 4] = ["scored", "least_failed", "round_robin", "priority"];
+const STRATEGIES: [&str; 5] = ["scored", "least_failed", "least_rate", "round_robin", "priority"];
+
+fn strategy_options(current: &str) -> Vec<&str> {
+    let mut choices = STRATEGIES.to_vec();
+    if !choices.contains(&current) { choices.push(current); }
+    choices
+}
 
 const ROW_H: f32 = 30.0;
 
-pub fn strategy_label(s: &str) -> &'static str {
+pub fn strategy_label(s: &str) -> &str {
     match s {
         "scored" => i18n::t("评分（scored）"),
         "least_failed" => i18n::t("最少失败（least_failed）"),
+        "least_rate" => "least_rate",
         "round_robin" => i18n::t("轮询（round_robin）"),
         "priority" => i18n::t("优先级（priority）"),
-        _ => "",
+        _ => s,
     }
 }
 
@@ -51,6 +58,7 @@ pub enum SortKey {
 }
 
 /// 调整草稿：点「调整」后进入编辑态；「应用」打包成 PUT 请求体
+#[derive(PartialEq)]
 pub struct Draft {
     pub strategy: String,
     pub enabled: bool,
@@ -120,6 +128,12 @@ fn save_presets(presets: &[Preset]) -> Option<String> {
 }
 
 impl StrategyUi {
+    pub(crate) fn accept_refresh(&mut self, previous: Option<&StrategyView>, next: &StrategyView) {
+        if previous.is_none_or(|old| Draft::from_view(old) != Draft::from_view(next)) {
+            self.draft = None;
+            self.active_preset = None;
+        }
+    }
     /// 点表头：同列切升降序，异列默认升序（数值列默认降序）
     fn toggle_sort(&mut self, key: SortKey) {
         let numeric = matches!(
@@ -273,18 +287,21 @@ fn show_surface(
                         skin::card(ui, |ui| {
                             surface::status(ui, e, Tone::Error);
                         });
+                        fb_act = fallbacks_section(ui, fb, catalog);
                         return;
                     }
                     if loading && strat.is_none() {
                         skin::card(ui, |ui| {
                             skin::muted(ui, i18n::t("加载中…"));
                         });
+                        fb_act = fallbacks_section(ui, fb, catalog);
                         return;
                     }
                     let Some(v) = strat else {
                         skin::card(ui, |ui| {
                             skin::muted(ui, i18n::t("暂无数据"));
                         });
+                        fb_act = fallbacks_section(ui, fb, catalog);
                         return;
                     };
 
@@ -294,18 +311,19 @@ fn show_surface(
                         skin::section_title(
                             ui,
                             i18n::t("路由策略与权重"),
-                            i18n::t("改动立即生效并落盘；config.yaml 为缺省，UI 调整优先"),
+                            i18n::t("网关确认运行态生效；落盘状态需单独确认，config.yaml 为缺省"),
                         );
                         ui.add_space(6.0);
 
                         if let Some(d) = &mut spui.draft {
                             // 编辑态：分段选择策略
-                            let active = STRATEGIES
-                                .iter()
-                                .position(|s| *s == d.strategy)
-                                .unwrap_or(0);
-                            let picked = skin::segmented(ui, &STRATEGIES, active);
-                            d.strategy = STRATEGIES[picked].to_string();
+                            // Preserve the runtime strategy on entry, including
+                            // the Core default least_rate and future variants.
+                            let choices = strategy_options(&d.strategy);
+                            let active = choices.iter().position(|s| *s == d.strategy).unwrap_or(0);
+                            let picked = skin::segmented(ui, &choices, active);
+                            let selected = choices[picked].to_string();
+                            d.strategy = selected;
                             ui.add_space(10.0);
 
                             // ── 2026-11-12 用户要求「策略调整应该有几个模式，可以自由切换，
@@ -704,9 +722,11 @@ fn show_surface(
     if cancel {
         spui.draft = None;
     }
-    if let Some(body) = staged {
-        spui.draft = None;
-        act = StrategyAction::Put(body);
+    if !cancel && !loading && err.is_none() {
+        if let Some(body) = staged {
+            spui.draft = None;
+            act = StrategyAction::Put(body);
+        }
     }
     (act, fb_act)
 }
@@ -1333,5 +1353,15 @@ mod scoped_strategy_theme_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn strategy_editor_preserves_current_core_default_and_other_variants() {
+    for current in ["least_rate", "random", "conditional", "future_strategy"] {
+        let choices = strategy_options(current);
+        assert_eq!(choices.iter().filter(|v| **v == current).count(), 1);
+        assert!(!strategy_label(current).is_empty());
     }
 }

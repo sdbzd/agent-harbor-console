@@ -16,6 +16,8 @@ pub struct ReliabilityUi {
     pub tab: usize, // 0 分析 1 熔断 2 部署 3 尝试
     pub only_fail: bool,
     pub search: String,
+    pub circuit_writable: bool,
+    pub circuit_notice: Option<String>,
 }
 
 /// 熔断器动作
@@ -100,7 +102,7 @@ fn show_surface(
                 )
                 .show(ui, |ui| match rui.tab {
                     0 => tab_analysis(ui, snap, analysis),
-                    1 => tab_circuits(ui, circuits, &mut cb),
+                    1 => tab_circuits(ui, circuits, rui.circuit_writable, rui.circuit_notice.as_deref(), &mut cb),
                     2 => tab_deployments(ui, deployments),
                     _ => tab_attempts(ui, attempts, errors, rui),
                 });
@@ -320,8 +322,15 @@ fn circuit_action_width(ui: &Ui) -> f32 {
         + 4.0 * ui.spacing().button_padding.x + 8.0 + 24.0).max(160.0)
 }
 
-fn tab_circuits(ui: &mut Ui, circuits: Option<&Vec<CircuitView>>, act: &mut Option<CbAction>) {
+fn tab_circuits(ui: &mut Ui, circuits: Option<&Vec<CircuitView>>, writable: bool, notice: Option<&str>, act: &mut Option<CbAction>) {
     let p = palette_for_ui(ui);
+    if let Some(notice) = notice {
+        ui.label(RichText::new(notice).color(p.amber));
+    }
+    if circuits.is_none() {
+        skin::card(ui, |ui| skin::muted(ui, i18n::t("暂无数据")));
+        return;
+    }
     let list = circuits.map(|v| v.as_slice()).unwrap_or(&[]);
     let open = list.iter().filter(|c| c.state == "open").count();
     let half = list.iter().filter(|c| c.state == "half_open").count();
@@ -331,7 +340,7 @@ fn tab_circuits(ui: &mut Ui, circuits: Option<&Vec<CircuitView>>, act: &mut Opti
             if open > 0 { p.red } else { p.text_muted }),
         (i18n::t("半开"), fmt_num(half as u64), i18n::t("个").into(),
             if half > 0 { p.amber } else { p.text_muted }),
-        (i18n::t("已关闭"), fmt_num(list.len().saturating_sub(open + half) as u64),
+        (i18n::t("已关闭"), fmt_num(list.iter().filter(|c| c.state == "closed").count() as u64),
             i18n::t("个").into(), p.green),
     ]);
     ui.add_space(14.0);
@@ -341,14 +350,16 @@ fn tab_circuits(ui: &mut Ui, circuits: Option<&Vec<CircuitView>>, act: &mut Opti
         ui.horizontal(|ui| {
             skin::section_title(ui, i18n::t("熔断器状态"), i18n::t("来源 /admin/circuit-breakers"));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if !list.is_empty() && small_btn(ui, i18n::t("全部重置")).clicked() {
-                    *act = Some(CbAction::ResetAll);
-                }
+                ui.add_enabled_ui(writable && !list.is_empty(), |ui| {
+                    if !list.is_empty() && small_btn(ui, i18n::t("全部重置")).clicked() {
+                        *act = Some(CbAction::ResetAll);
+                    }
+                });
             });
         });
         ui.add_space(8.0);
         if list.is_empty() {
-            skin::muted(ui, i18n::t("当前没有熔断器（或全部处于关闭状态）"));
+            skin::muted(ui, i18n::t("当前没有熔断器记录"));
             return;
         }
         let key_width = (ui.available_width() * 0.20).clamp(96.0, 220.0);
@@ -399,13 +410,15 @@ fn tab_circuits(ui: &mut Ui, circuits: Option<&Vec<CircuitView>>, act: &mut Opti
                         );
                     });
                     row.col(|ui| {
-                        ui.horizontal(|ui| {
-                            if small_btn(ui, i18n::t("重置")).clicked() {
-                                *act = Some(CbAction::Reset(c.key.clone()));
-                            }
-                            if small_btn(ui, i18n::t("强制打开")).clicked() {
-                                *act = Some(CbAction::ForceOpen(c.key.clone()));
-                            }
+                        ui.add_enabled_ui(writable, |ui| {
+                            ui.horizontal(|ui| {
+                                if small_btn(ui, i18n::t("重置")).clicked() {
+                                    *act = Some(CbAction::Reset(c.key.clone()));
+                                }
+                                if small_btn(ui, i18n::t("强制打开")).clicked() {
+                                    *act = Some(CbAction::ForceOpen(c.key.clone()));
+                                }
+                            });
                         });
                     });
                 });
@@ -990,7 +1003,7 @@ mod compact_reliability_tests {
                     let errors = vec![ErrRow {category:"fixture-aggregate-error".into(),
                         provider:"p".into(),model_id:"m".into(),total:7}];
                     for tab in 0..4 {
-                        let mut rui = ReliabilityUi {tab,..Default::default()};
+                        let mut rui = ReliabilityUi {tab,circuit_writable:true,..Default::default()};
                         let render = |rui: &mut ReliabilityUi, events: Vec<egui::Event>| {
                             let mut outcome = ReliabilityAction::None;
                             let frame = ctx.run_ui(egui::RawInput {

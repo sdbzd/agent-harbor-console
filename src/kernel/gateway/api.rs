@@ -1675,7 +1675,63 @@ fn urlencode(s: &str) -> String {
 /// R49 渠道规则库：拉取全量（平台级预制行 + 各渠道显式覆盖行）。
 /// 返回网关原始 JSON：{platform_rules:[...], providers:{name:[...]}}。
 pub fn fetch_provider_rules(base: &str) -> Result<Value, String> {
-    get_json(base, "/admin/provider-rules")
+    validate_provider_rules(get_json(base, "/admin/provider-rules")?)
+}
+
+// Core emits both collections, with explicit name or platform identity and a
+// string rule value. A malformed success must never replace last-good data.
+fn validate_provider_rules(value: Value) -> Result<Value, String> {
+    let invalid = || crate::i18n::t("渠道规则响应格式无效").to_string();
+    let identity = |s: &str| !s.is_empty() && s.trim() == s;
+    let platform = value.get("platform_rules").and_then(Value::as_array).ok_or_else(invalid)?;
+    let providers = value.get("providers").and_then(Value::as_object).ok_or_else(invalid)?;
+    let mut seen = std::collections::HashSet::new();
+    for row in platform {
+        let name = row.get("platform").and_then(Value::as_str).filter(|s| identity(s)).ok_or_else(invalid)?;
+        let key = row.get("rule_key").and_then(Value::as_str).filter(|s| identity(s)).ok_or_else(invalid)?;
+        if row.get("rule_value").and_then(Value::as_str).is_none()
+            || row.get("source").and_then(Value::as_str).is_none()
+            || !seen.insert((name, key)) {
+            return Err(invalid());
+        }
+    }
+    for (name, rows) in providers {
+        if !identity(name) { return Err(invalid()); }
+        let mut keys = std::collections::HashSet::new();
+        for row in rows.as_array().ok_or_else(invalid)? {
+            let key = row.get("rule_key").and_then(Value::as_str).filter(|s| identity(s)).ok_or_else(invalid)?;
+            if row.get("provider").and_then(Value::as_str) != Some(name.as_str())
+                || row.get("rule_value").and_then(Value::as_str).is_none()
+                || row.get("source").and_then(Value::as_str).is_none()
+                || !keys.insert(key) {
+                return Err(invalid());
+            }
+        }
+    }
+    drop(seen);
+    Ok(value)
+}
+
+#[cfg(test)]
+#[test]
+fn provider_rules_require_complete_collections_and_unique_exact_identities() {
+    use serde_json::json;
+    let row = json!({"provider":"a|b","platform":null,"rule_key":"c","rule_value":"","source":"manual"});
+    let preset = json!({"platform":"example.com","provider":null,"rule_key":"c","rule_value":"0","source":"builtin"});
+    assert!(validate_provider_rules(json!({"platform_rules":[],"providers":{}})).is_ok());
+    assert!(validate_provider_rules(json!({"platform_rules":[preset.clone()],"providers":{"a|b":[row.clone()]}})).is_ok());
+    for invalid in [
+        json!({"providers":{}}),
+        json!({"platform_rules":[],"providers":null}),
+        json!({"platform_rules":[],"providers":{"a|b":null}}),
+        json!({"platform_rules":[],"providers":{"wrong":[row.clone()]}}),
+        json!({"platform_rules":[],"providers":{"a|b":[row.clone(),row.clone()]}}),
+        json!({"platform_rules":[preset.clone(),preset],"providers":{}}),
+        json!({"platform_rules":[],"providers":{"a|b":[{"provider":"a|b","rule_key":"c","rule_value":null,"source":"manual"}]}}),
+        json!({"platform_rules":[],"providers":{"a|b":[{"provider":"a|b","rule_key":" c ","rule_value":"0","source":"manual"}]}}),
+    ] {
+        assert!(validate_provider_rules(invalid.clone()).is_err(), "{invalid}");
+    }
 }
 
 /// R49 渠道规则库：名字级 upsert（source=manual，优先于平台级预制行）。

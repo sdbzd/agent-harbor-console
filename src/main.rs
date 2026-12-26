@@ -1242,6 +1242,7 @@ impl App {
         self.sui.rules = None;
         self.sui.rules_draft.clear();
         self.sui.rules_loading = false;
+        self.sui.rules_failed = false;
         self.kui = {
             let mut keys = KeysUi::default();
             keys.io = self.io.clone();
@@ -1471,15 +1472,9 @@ impl eframe::App for App {
         }
         // R49 规则库拉取结果落地
         while let Ok(r) = self.rules_rx.try_recv() {
-            match r {
-                Ok(v) => {
-                    self.sui.rules = Some(v);
-                    // 数据刷新后草稿作废（避免编辑残留指向旧值）
-                    self.sui.rules_draft.clear();
-                }
-                Err(e) => self.toast = Some((e, theme::RED, Instant::now())),
+            if let Err(e) = self.sui.finish_rules(r) {
+                self.toast = Some((e, theme::RED, Instant::now()));
             }
-            self.sui.rules_loading = false;
         }
         // 写操作落地后重拉启用集，保证开关与网关真实状态一致
         if self.en_dirty {
@@ -2353,7 +2348,7 @@ impl eframe::App for App {
                     }
                     settings_page::Action::FetchRules => self.spawn_rules(),
                     settings_page::Action::PutRule { provider, rule_key, rule_value } => {
-                        if !self.sui.rules_loading {
+                        if self.sui.rules_writable() {
                             self.sui.rules_loading = true;
                             let tx = self.act_tx.clone();
                             let rules_tx = self.rules_tx.clone();
@@ -2372,6 +2367,11 @@ impl eframe::App for App {
                                         let _ = tx.send(if confirmed {
                                             Ok(i18n::tf("规则库已回读确认，待同步：{} / {}", &[&provider, &rule_key]))
                                         } else { Err(i18n::t("规则写入已应答，但回读未确认").into()) });
+                                        // A valid but different read-back is still an unconfirmed write.
+                                        // Keep the existing drafts locked until an explicit successful reload.
+                                        let r = if confirmed || r.is_err() { r } else {
+                                            Err(i18n::t("规则写入已应答，但回读未确认").into())
+                                        };
                                         let _ = rules_tx.send(r);
                                     }
                                     Err(e) => { let _ = rules_tx.send(Err(e)); }

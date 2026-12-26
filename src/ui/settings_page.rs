@@ -40,10 +40,11 @@ pub struct SettingsUi {
     pub url_draft: String,
     pub poll: u64,
     /// R49 渠道规则库面板：数据（网关原始 JSON）、加载态、编辑草稿
-    /// （key = "provider|rule_key" → 草稿值）。
+    /// Tuple identity avoids collisions when either component contains '|'.
     pub rules: Option<serde_json::Value>,
     pub rules_loading: bool,
-    pub rules_draft: std::collections::HashMap<String, String>,
+    pub rules_failed: bool,
+    pub rules_draft: std::collections::HashMap<(String, String), String>,
     /// Explicit local file scope; never seeded from a remote runtime response.
     pub(crate) agent_editor: Option<LocalAgentModelEditor>,
 }
@@ -56,13 +57,54 @@ impl Default for SettingsUi {
             poll: 3,
             rules: None,
             rules_loading: false,
+            rules_failed: false,
             rules_draft: std::collections::HashMap::new(),
             agent_editor: None,
         }
     }
 }
 
+fn rule_edit_row(ui: &mut egui::Ui, sui: &mut SettingsUi, provider: &str, key: &str, cur: &str, source: &str, action: &mut Action) -> egui::Response {
+    let writable = sui.rules_writable();
+    let draft = sui.rules_draft.entry((provider.to_owned(), key.to_owned())).or_insert_with(|| cur.to_owned());
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(key).monospace().small());
+        ui.add_enabled(writable, TextEdit::singleline(&mut *draft).desired_width(160.0).font(egui::TextStyle::Monospace));
+        // Evaluate the live draft after TextEdit processes this frame.
+        let changed = draft.as_str() != cur;
+        let save = ui.add_enabled(writable && changed, egui::Button::new(RichText::new(i18n::t("保存")).size(12.0)));
+        if save.clicked() {
+            *action = Action::PutRule { provider: provider.to_owned(), rule_key: key.to_owned(), rule_value: draft.clone() };
+        }
+        if changed { skin::muted(ui, &i18n::tf("原值 {}", &[&cur])); }
+        skin::muted(ui, source);
+        save
+    }).inner
+}
+
 impl SettingsUi {
+    pub(crate) fn rules_writable(&self) -> bool {
+        self.rules.is_some() && !self.rules_loading && !self.rules_failed
+    }
+
+    // Only a validated successful fetch may restore editing. Keep previous
+    // data and drafts visible but locked after a failed read or write.
+    pub(crate) fn finish_rules(&mut self, result: Result<serde_json::Value, String>) -> Result<(), String> {
+        self.rules_loading = false;
+        match result {
+            Ok(value) => {
+                self.rules = Some(value);
+                self.rules_draft.clear();
+                self.rules_failed = false;
+                Ok(())
+            }
+            Err(err) => {
+                self.rules_failed = true;
+                Err(err)
+            }
+        }
+    }
+
     pub fn leave_agent_editor(&mut self) { self.agent_editor = None; }
 }
 
@@ -356,6 +398,12 @@ fn show_surface(
                             }
                             if sui.rules_loading {
                                 skin::muted(ui, i18n::t("加载中…"));
+                            } else if sui.rules_failed {
+                                skin::muted(ui, if sui.rules.is_some() {
+                                    i18n::t("规则读取或保存未确认：下方为旧数据与草稿，仅供查看。请重新加载规则。")
+                                } else {
+                                    i18n::t("规则读取失败：尚无数据，请重新加载规则。")
+                                });
                             } else if sui.rules.is_none() {
                                 skin::muted(ui, i18n::t("未加载：点击「加载规则」从网关拉取 provider-rules.db 内容"));
                             }
@@ -400,31 +448,13 @@ fn show_surface(
                                     for row in rows {
                                         let Some(key) = row.get("rule_key").and_then(|v| v.as_str()) else { continue };
                                         let cur = row.get("rule_value").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                        let dkey = format!("{}|{}", provider, key);
-                                        let draft = sui.rules_draft.entry(dkey.clone()).or_insert_with(|| cur.clone()).clone();
-                                        ui.horizontal(|ui| {
-                                            ui.label(RichText::new(key).monospace().small());
-                                            ui.add_sized([160.0, 24.0], TextEdit::singleline(sui.rules_draft.get_mut(&dkey).unwrap()).font(egui::TextStyle::Monospace));
-                                            if draft != cur {
-                                                if ui.add_enabled(!sui.rules_loading, egui::Button::new(RichText::new(i18n::t("保存")).size(12.0).strong())).clicked() {
-                                                    action = Action::PutRule {
-                                                        provider: provider.clone(),
-                                                        rule_key: key.to_string(),
-                                                        rule_value: draft.clone(),
-                                                    };
-                                                }
-                                                skin::muted(ui, &i18n::tf("原值 {}", &[&cur]));
-                                            } else {
-                                                ui.add_enabled(false, egui::Button::new(RichText::new(i18n::t("保存")).size(12.0)));
-                                            }
-                                            let src = row.get("source").and_then(|v| v.as_str()).unwrap_or("");
-                                            skin::muted(ui, src);
-                                        });
+                                        let src = row.get("source").and_then(|v| v.as_str()).unwrap_or("");
+                                        let _ = rule_edit_row(ui, sui, provider, key, &cur, src, &mut action);
                                     }
                                     ui.add_space(6.0);
                                 }
                                 if !any {
-                                    skin::muted(ui, i18n::t("暂无渠道显式行——所有渠道继承平台级预制值"));
+                                    skin::muted(ui, i18n::t("未返回渠道显式覆盖规则"));
                                 }
                             }
                         }
@@ -701,7 +731,7 @@ fn settings_entry_paints_update_service_and_controls_without_actions_in_both_the
         let p = graphite::palette(&ctx);
         let mut sui = SettingsUi {
             updater: idle_paint_fixture(), url_draft: String::new(), poll: 3,
-            rules: None, rules_loading: false, rules_draft: Default::default(),
+            rules: None, rules_loading: false, rules_failed: false, rules_draft: Default::default(),
             agent_editor: None,
         };
         // Non-local, synthetic service: scan(false) cannot initiate a TCP probe,
@@ -783,5 +813,80 @@ fn settings_runtime_persistence_has_accurate_scope_and_explicit_action() {
         ];
         assert!(matches!(render(event(true)).1, Action::None));
         assert!(matches!(render(event(false)).1, Action::Save));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn settings_rules_failure_locks_old_rows_and_preserves_distinct_drafts() {
+    let mut state = SettingsUi::default();
+    assert!(!state.rules_writable());
+    assert!(state.finish_rules(Err("offline".into())).is_err());
+    assert!(state.rules_failed && state.rules.is_none());
+    let snapshot = serde_json::json!({"platform_rules":[],"providers":{}});
+    state.finish_rules(Ok(snapshot.clone())).unwrap();
+    assert!(state.rules_writable());
+    state.rules_draft.insert(("a|b".into(), "c".into()), "first".into());
+    state.rules_draft.insert(("a".into(), "b|c".into()), "second".into());
+    assert_eq!(state.rules_draft.len(), 2);
+    state.rules_loading = true;
+    assert!(!state.rules_writable());
+    assert!(state.finish_rules(Err("invalid response".into())).is_err());
+    assert!(!state.rules_writable());
+    assert_eq!(state.rules.as_ref(), Some(&snapshot));
+    assert_eq!(state.rules_draft.len(), 2);
+    state.finish_rules(Ok(snapshot)).unwrap();
+    assert!(state.rules_writable());
+    assert!(state.rules_draft.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn settings_rules_real_row_refuses_stale_click_and_submits_current_tuple_value() {
+    for dark in [false, true] {
+        let ctx = egui::Context::default();
+        theme::apply_light(&ctx);
+        theme::set_graphite(&ctx, dark);
+        let mut sui = SettingsUi::default();
+        let snapshot = serde_json::json!({"platform_rules":[],"providers":{}});
+        sui.finish_rules(Ok(snapshot.clone())).unwrap();
+        sui.rules_draft.insert(("a|b".into(),"c".into()), "new value".into());
+        sui.rules_draft.insert(("a".into(),"b|c".into()), "not this value".into());
+        let render = |sui: &mut SettingsUi, events| {
+            let mut action = Action::None;
+            let mut pos = egui::Pos2::ZERO;
+            let mut enabled = false;
+            let _frame = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 560.0))),
+                events, ..Default::default()
+            }, |ui| {
+                let response = rule_edit_row(ui, sui, "a|b", "c", "old", "manual", &mut action);
+                pos = response.rect.center();
+                enabled = response.enabled();
+            });
+            (pos, enabled, action)
+        };
+        let (pos, enabled, _) = render(&mut sui, vec![]);
+        assert!(enabled);
+        let click = |pressed| vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+        ];
+        sui.finish_rules(Err("offline".into())).unwrap_err();
+        assert!(!render(&mut sui, vec![]).1);
+        assert!(matches!(render(&mut sui, click(true)).2, Action::None));
+        assert!(matches!(render(&mut sui, click(false)).2, Action::None));
+        assert_eq!(sui.rules_draft.len(), 2);
+        sui.finish_rules(Ok(snapshot)).unwrap();
+        sui.rules_draft.insert(("a|b".into(),"c".into()), "new value".into());
+        sui.rules_draft.insert(("a".into(),"b|c".into()), "not this value".into());
+        let _ = render(&mut sui, vec![]);
+        assert!(matches!(render(&mut sui, click(true)).2, Action::None));
+        match render(&mut sui, click(false)).2 {
+            Action::PutRule { provider, rule_key, rule_value } => {
+                assert_eq!((provider.as_str(), rule_key.as_str(), rule_value.as_str()), ("a|b", "c", "new value"));
+            }
+            _ => panic!("fresh explicit save must emit the exact tuple and draft"),
+        }
     }
 }

@@ -1148,10 +1148,6 @@ fn provider_actions(
         open_picker(kui, base, &p.name, picker_tx);
     }
     ui.menu_button("···", |ui| {
-        if ui.add_enabled(runtime_accessible, Button::new(i18n::t("刷新模型清单"))).clicked() {
-            ui.close();
-            open_picker(kui, base, &p.name, picker_tx);
-        }
         if ui.add_enabled(runtime_accessible, Button::new(i18n::t("测试连通性"))).clicked() {
             ui.close();
             let b = base.to_string();

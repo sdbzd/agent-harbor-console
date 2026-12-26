@@ -20,6 +20,7 @@ use serde_yaml::Value;
 
 #[derive(Default)]
 pub struct RoutesUi {
+    pub(crate) runtime_connected: bool,
     pub tab: usize, // 0 路由 1 路由组 2 供应商 3 热重载
     pub search: String,
     pub open: std::collections::HashSet<String>,
@@ -62,6 +63,7 @@ pub enum RoutesAction {
     None,
     Refresh,
     Post(String),
+    ManageKeys(String),
     /// 只回报一条状态栏消息（弹窗内已完成写入）
     Note(Result<String, String>),
 }
@@ -177,7 +179,7 @@ fn show_surface(
                 .show(ui, |ui| match rui.tab {
                     0 => tab_routes(ui, if local { file_routes.as_ref() } else { routes }, rui, &mut act),
                     1 => tab_groups(ui, if local { file_groups.as_ref() } else { groups }, rui, &mut act),
-                    2 => tab_providers(ui, snap, circuits, &mut act),
+                    2 => tab_providers(ui, snap, circuits, rui.runtime_connected, &mut act),
                     _ => tab_hot(ui, hot, &mut act),
                 });
         });
@@ -447,6 +449,41 @@ mod responsive_route_layout_tests {
         }
     }
     #[test]
+    fn route_provider_actions_encode_identity_and_reject_stale_runtime() {
+        for dark in [false,true] {
+            for width in [1600.0,900.0] {
+                for connected in [false,true] {
+                    let ctx=crate::widgets::surface_paint_test_support::context(dark);
+                    let snap=Snapshot{ok:true,providers:vec![crate::gateway::ProviderView{
+                        name:"fixture/a?b#c".into(),keys:vec![crate::gateway::KeyView{
+                            masked:"raw-secret-canary-do-not-render".into(),..Default::default()}],
+                        ..Default::default()}],..Default::default()};
+                    let render=|events| {
+                        let mut action=RoutesAction::None;
+                        let out=ctx.run_ui(egui::RawInput{
+                            screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(width,560.0))),
+                            events,..Default::default()
+                        },|ui| graphite::scope(ui,|ui| {
+                            tab_providers(ui,&snap,None,connected,&mut action);
+                        }));
+                        (out,action)
+                    };
+                    render(Vec::new());
+                    let (first,_)=render(Vec::new());
+                    let pos=layout::text(&first.shapes,i18n::t("测试连通性")).center();
+                    assert!(pos.x>0.0 && pos.x<width);
+                    let pointer=|pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,
+                        pressed,modifiers:egui::Modifiers::NONE};
+                    render(vec![egui::Event::PointerMoved(pos),pointer(true)]);
+                    let (_,action)=render(vec![pointer(false)]);
+                    if connected {
+                        assert!(matches!(action,RoutesAction::Post(path) if path=="/admin/providers/fixture%2Fa%3Fb%23c/test"));
+                    } else { assert!(matches!(action,RoutesAction::None)); }
+                }
+            }
+        }
+    }
+    #[test]
     fn routes_actual_scope_paints_all_tabs_and_keeps_compact_provider_cards_visible() {
         use crate::widgets::surface_paint_test_support as paint;
         for dark in [false,true] {
@@ -512,7 +549,7 @@ mod responsive_route_layout_tests {
                     let mut act=RoutesAction::None;
                     let snap=Snapshot::default();
                     let before=ui.spacing().item_spacing.x;
-                    tab_providers(ui,&snap,None,&mut act);
+                    tab_providers(ui,&snap,None,false,&mut act);
                     assert_eq!(ui.spacing().item_spacing.x,before);
                     assert!(matches!(act,RoutesAction::None));
                 }));

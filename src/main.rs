@@ -2106,6 +2106,7 @@ impl eframe::App for App {
                 }
             }
             Page::Routes => {
+                self.rtu.runtime_connected = self.conn_ok;
                 let act = routes_page::show(
                     ui,
                     &snap,
@@ -2124,12 +2125,21 @@ impl eframe::App for App {
                         self.hot.force(&base, gateway::fetch_hot_reload);
                         self.circ.force(&base, gateway::fetch_circuits);
                     }
+                    routes_page::RoutesAction::ManageKeys(name) => {
+                        self.kui.leave_local_editor();
+                        self.kui.focus_provider(&name);
+                        self.page = Page::Keys;
+                    }
                     routes_page::RoutesAction::Post(path) => {
-                        let tx = self.act_tx.clone();
-                        let base = self.base_url.clone();
-                        std::thread::spawn(move || {
-                            let _ = tx.send(gateway::post_url(&base, &path));
-                        });
+                        if path.starts_with("/admin/providers/") && !self.conn_ok {
+                            self.toast = Some((i18n::t("网关未连接").to_owned(),theme::AMBER,Instant::now()));
+                        } else {
+                            let tx = self.act_tx.clone();
+                            let base = self.base_url.clone();
+                            std::thread::spawn(move || {
+                                let _ = tx.send(gateway::post_url(&base, &path));
+                            });
+                        }
                     }
                     routes_page::RoutesAction::Note(Err(e)) => {
                         self.toast = Some((e, theme::RED, Instant::now()));

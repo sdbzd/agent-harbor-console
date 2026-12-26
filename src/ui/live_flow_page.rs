@@ -1147,6 +1147,24 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_preview_distinguishes_terminal_requests_and_failed_dispatches() {
+        for (status,last_attempt,expected) in [("finished","finished",(0,1)),("failed","failed",(1,2))] {
+            let request=request_with(serde_json::json!({
+                "status":status,
+                "attempts":[{"provider":"first","model":"m","status":"failed","index":1},
+                            {"provider":"fallback","model":"m","status":last_attempt,"index":2}]
+            }));
+            let ui=LiveUi {
+                snapshot:Some(Snapshot {available:true,counters:None,dropped:0,requests:vec![request]}),
+                received:Some(Instant::now()),..Default::default()
+            };
+            let preview=ui.fresh_dashboard_preview().unwrap();
+            let failures=preview.groups.iter().flatten().map(|g|g.failures).sum::<usize>();
+            assert_eq!((preview.failed_requests_retained,failures),expected);
+        }
+    }
+
+    #[test]
     fn dashboard_preview_retained_evidence_bounds_group_attribution() {
         let row = |id: &str, provider: &str| request_with(serde_json::json!({
             "id":id, "status":"waiting", "last_response_ms":null, "last_upstream_ms":null,

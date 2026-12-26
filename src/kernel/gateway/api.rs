@@ -1227,7 +1227,18 @@ pub fn fetch_tasks(base: &str) -> Result<Vec<TaskView>, String> {
 
 pub fn fetch_routes(base: &str) -> Result<Vec<RouteView>, String> {
     let v = get_json(base, "/admin/routing/routes")?;
+    require_runtime_rows(&v, "routes")?;
     Ok(parse_route_rows(&v))
+}
+
+// An HTTP 200 with absent or malformed rows is a read error, not evidence of an empty runtime.
+fn require_runtime_rows<'a>(v: &'a Value, field: &str) -> Result<&'a Vec<Value>, String> {
+    let rows = v.get(field).and_then(Value::as_array)
+        .ok_or_else(|| format!("Invalid gateway response: {field} must be an array"))?;
+    if rows.iter().any(|row| row.get("name").and_then(Value::as_str).is_none_or(|name| name.trim().is_empty())) {
+        return Err(format!("Invalid gateway response: {field} contains an unnamed or malformed row"));
+    }
+    Ok(rows)
 }
 
 fn parse_route_rows(v: &Value) -> Vec<RouteView> {
@@ -1255,6 +1266,22 @@ fn parse_route_rows(v: &Value) -> Vec<RouteView> {
 mod route_reported_enabled_tests {
     use super::*;
     #[test]
+    fn runtime_route_arrays_distinguish_known_empty_from_invalid_payloads() {
+        for field in ["routes", "groups"] {
+            assert!(require_runtime_rows(&serde_json::json!({}), field).is_err());
+            for invalid in [serde_json::json!(null), serde_json::json!({}), serde_json::json!(""), serde_json::json!([null]), serde_json::json!([{"name":""}])] {
+                let mut data = serde_json::json!({});
+                data[field] = invalid;
+                assert!(require_runtime_rows(&data, field).is_err());
+            }
+            let mut data = serde_json::json!({});
+            data[field] = serde_json::json!([]);
+            assert!(require_runtime_rows(&data, field).unwrap().is_empty());
+            data[field] = serde_json::json!([{"name":"fixture"}]);
+            assert_eq!(require_runtime_rows(&data, field).unwrap().len(),1);
+        }
+    }
+    #[test]
     fn runtime_route_enabled_preserves_missing_invalid_false_and_true() {
         let data = serde_json::json!({"routes":[
             {"name":"missing"},
@@ -1273,6 +1300,7 @@ mod route_reported_enabled_tests {
 
 pub fn fetch_groups(base: &str) -> Result<Vec<RouteGroupView>, String> {
     let v = get_json(base, "/admin/routing/groups")?;
+    require_runtime_rows(&v, "groups")?;
     Ok(v["groups"]
         .as_array()
         .map(|a| {

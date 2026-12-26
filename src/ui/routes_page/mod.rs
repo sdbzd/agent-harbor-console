@@ -95,8 +95,6 @@ fn show_surface(
         act = RoutesAction::Note(Err(error));
     }
     let local = rui.local.is_some();
-    let file_routes = rui.local.as_ref().filter(|_| rui.tab == 0).map(|s| s.views.routes.clone());
-    let file_groups = rui.local.as_ref().filter(|_| rui.tab == 1).map(|s| s.views.groups.clone());
     Frame::new()
         .inner_margin(Margin {
             left: page_margin_x(ui),
@@ -166,6 +164,9 @@ fn show_surface(
                     ui.label(RichText::new(i18n::t("尚未取得所选网关运行态数据")).small().color(palette.text_muted));
                 }
             }
+            // Select local rows only after the active tab has processed input.
+            let file_routes = rui.local.as_ref().filter(|_| rui.tab == 0).map(|s| s.views.routes.clone());
+            let file_groups = rui.local.as_ref().filter(|_| rui.tab == 1).map(|s| s.views.groups.clone());
             ui.add_space(10.0);
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
@@ -763,6 +764,49 @@ mod responsive_route_layout_tests {
         assert!(matches!(act,RoutesAction::Note(Err(_))));
         assert!(rui.local.is_none() && rui.cfg.is_none() && rui.cfg_stamp.is_none());
         assert_eq!(std::fs::read(io.config_path()).unwrap(),(local_scope::tests::CONFIG.to_owned()+"# external change\n").into_bytes());
+    }
+
+    #[test]
+    fn local_route_empty_states_do_not_claim_runtime_and_tab_switch_uses_current_rows() {
+        let temp=local_scope::tests::Temp::new();
+        temp.put(local_scope::tests::CONFIG);
+        let io=temp.io();
+        let before=std::fs::read(io.config_path()).unwrap();
+        let mut rui=RoutesUi {io,..Default::default()};
+        rui.enter_local_editor().unwrap();
+        let snap=Snapshot::default();
+        let ctx=egui::Context::default();
+        crate::theme::apply_light(&ctx);
+        let input=|events| egui::RawInput {
+            screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(1600.0,1000.0))),
+            events,..Default::default()
+        };
+        let first=ctx.run_ui(input(Vec::new()),|ui| {
+            assert!(matches!(show(ui,&snap,None,None,None,None,&mut rui),RoutesAction::None));
+        });
+        let group_tab=layout::text(&first.shapes,i18n::t("路由组")).center();
+        let pointer=|pressed| egui::Event::PointerButton {
+            pos:group_tab,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE
+        };
+        let _=ctx.run_ui(input(vec![egui::Event::PointerMoved(group_tab),pointer(true)]),|ui| {
+            let _=show(ui,&snap,None,None,None,None,&mut rui);
+        });
+        let switched=ctx.run_ui(input(vec![pointer(false)]),|ui| {
+            let _=show(ui,&snap,None,None,None,None,&mut rui);
+        });
+        assert_eq!(rui.tab,1);
+        layout::text(&switched.shapes,"group");
+        let empty_routes=Vec::<RouteView>::new();
+        let empty_groups=Vec::<RouteGroupView>::new();
+        let output=ctx.run_ui(input(Vec::new()),|ui| {
+            let mut act=RoutesAction::None;
+            tab_routes(ui,Some(&empty_routes),&mut rui,&mut act);
+            tab_groups(ui,Some(&empty_groups),&mut rui,&mut act);
+            assert!(matches!(act,RoutesAction::None));
+        });
+        layout::text(&output.shapes,i18n::t("本地配置暂无路由"));
+        layout::text(&output.shapes,i18n::t("本地配置暂无路由组。可在分组管理中新建。"));
+        assert_eq!(std::fs::read(rui.io.config_path()).unwrap(),before);
     }
 
     #[test]

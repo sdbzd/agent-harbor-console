@@ -1186,7 +1186,7 @@ fn draw_live_group_links(ui:&mut Ui,s:&crate::ui::live_flow_page::LivePreview,he
     for (i,g) in groups.iter().enumerate() {
         let y=r.top()+(i as f32+0.5)*r.height()/groups.len() as f32;
         let dest=Rect::from_center_size(Pos2::new(r.right()-gw*0.5-3.0,y),Vec2::new(gw,h));
-        let label=format!("{} {}  {} {}  {} {}",hourly_tr("在途","Active"),g.active,hourly_tr("返回","Return"),g.returning,hourly_tr("失败","Failed"),g.failures);
+        let label=format!("{} {}  {} {}  {} {}",hourly_tr("在途","Active"),g.active,hourly_tr("返回","Return"),g.returning,hourly_tr("派发失败","Failed attempts"),g.failures);
         let name=g.name();
         // The original label is bounded at sampling, the box clips only visual text.
         let gp=p.with_clip_rect(dest.shrink(2.0));
@@ -1202,7 +1202,6 @@ fn draw_live_group_links(ui:&mut Ui,s:&crate::ui::live_flow_page::LivePreview,he
     }
     // The summary is ordinary layout content after the canvas, so it
     // never occludes any provider node or its hover target.
-    let shown_fail:usize=groups.iter().map(|g|g.failures).sum();
     ui.horizontal_wrapped(|ui| {
         for (label,value) in [
             (hourly_tr("其余组","Other groups"),s.remaining_groups),
@@ -1210,7 +1209,8 @@ fn draw_live_group_links(ui:&mut Ui,s:&crate::ui::live_flow_page::LivePreview,he
             (hourly_tr("等待","Waiting"),s.waiting_requests),
             (hourly_tr("有效输出","Useful"),s.active_useful_output_observed),
             (hourly_tr("下游入队","Enqueue"),s.downstream_recent),
-            (hourly_tr("保留失败","Retained failures"),s.failed_requests_retained.max(shown_fail)),
+            // A failed dispatch may have been followed by a successful fallback.
+            (hourly_tr("保留失败请求","Retained failed requests"),s.failed_requests_retained),
         ] {
             ui.label(RichText::new(format!("{label} {value}")).small().color(sub));
         }
@@ -3644,6 +3644,28 @@ mod hourly_token_tests {
                 let narrow=render(900.0,1100.0,Vec::new());
                 assert_eq!(exists(&narrow,rtk_name),0,"narrow group reopened after resize");
             }
+        }
+    }
+
+    #[test]
+    fn dashboard_topology_retained_failed_requests_not_failed_dispatches() {
+        use super::compact_layout_test_support as layout;
+        use crate::ui::live_flow_page::{LivePreview,PreviewGroup};
+        for (failed_requests,failed_attempts) in [(0,1),(1,2)] {
+            let ctx=egui::Context::default();
+            theme::apply_light(&ctx);
+            let p=LivePreview {
+                groups:[Some(PreviewGroup::from_sample("fixture-provider",0,0,failed_attempts,None)),None,None],
+                failed_requests_retained:failed_requests,..Default::default()
+            };
+            let out=ctx.run_ui(egui::RawInput {
+                screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(1200.0,560.0))),
+                ..Default::default()
+            },|ui| draw_live_group_links(ui,&p,174.0));
+            layout::text(&out.shapes,&format!("{} {}",hourly_tr("保留失败请求","Retained failed requests"),failed_requests));
+            layout::text(&out.shapes,&format!("{} 0  {} 0  {} {}",
+                hourly_tr("在途","Active"),hourly_tr("返回","Return"),
+                hourly_tr("派发失败","Failed attempts"),failed_attempts));
         }
     }
 

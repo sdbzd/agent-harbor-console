@@ -1887,10 +1887,12 @@ impl eframe::App for App {
                 match ui::radar_page::show(ui, &mut self.radar, self.conn_ok, busy) {
                     R::None => {}
                     R::Refresh => self.radar.refresh(&self.base_url),
-                    R::Draft { .. } | R::AddKey(_) => {
+                    R::OpenKeysForLocalConfig => {
                         // A selected gateway Radar row cannot select a local
                         // provider or credential file by coincidence of name.
                         self.kui.leave_local_editor();
+                        self.kui.search.clear();
+                        self.kui.filter = 0;
                         self.page = Page::Keys;
                         self.toast = Some((if i18n::is_zh() {
                             "请点击“编辑本地配置文件”，核对目录后重新选择渠道。".into()
@@ -1899,19 +1901,18 @@ impl eframe::App for App {
                         }, theme::AMBER, Instant::now()));
                     }
                     R::ManageKeys(name) => {
+                        self.kui.leave_local_editor();
                         self.kui.focus_provider(&name);
                         self.page = Page::Keys;
                     }
-                    R::DiscoverModels(name) => {
-                        keys_page::open_picker(&mut self.kui, &self.base_url, &name, &self.picker_tx);
-                    }
-                    R::ManageModels(name) => {
+                    R::ManageModels(name) if self.conn_ok && self.radar.data.err.is_none() && !self.radar.data.loading => {
                         self.mui.provider = Some(name.clone());
                         self.mui.search = name;
                         self.mui.filter = 0;
                         self.page = Page::Models;
                         self.spawn_models();
                     }
+                    R::ManageModels(_) => {}
                 }
             }
             Page::Dashboard => {

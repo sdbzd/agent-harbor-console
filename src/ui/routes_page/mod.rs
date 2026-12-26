@@ -920,7 +920,7 @@ mod responsive_route_layout_tests {
 // ConfigIo::default(), so even temporary discovery cannot inspect user paths.
 #[cfg(all(windows, feature = "fixture-frame-export"))]
 pub(crate) fn fixture_state(tab: usize, io: ConfigIo) -> RoutesUi {
-    RoutesUi { tab, io, search: String::new(), open: Default::default(),
+    RoutesUi { tab, io, runtime_connected: true, search: String::new(), open: Default::default(),
         cfg: None, gm: None, local: None, cfg_stamp: None, group_stamp: None }
 }
 

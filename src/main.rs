@@ -1250,8 +1250,7 @@ impl App {
         self.exclude_mtime = None;
         self.exclude.clear();
         self.exclude_err = None;
-        self.sui.agent_editing = false;
-        self.sui.agent_models_draft.clear();
+        self.sui.leave_agent_editor();
         self.radar = ui::radar_page::RadarUi::default();
         self.models = None;
         self.models_loading = false;
@@ -1867,6 +1866,7 @@ impl eframe::App for App {
         // File-only drafts never survive leaving the explicit Keys editor.
         if self.page != Page::Keys { self.kui.leave_local_editor(); }
         if self.page != Page::Routes { self.rtu.leave_local_editor(); }
+        if self.page != Page::Settings { self.sui.leave_agent_editor(); }
         // Without any validated snapshot, do not render invented zero counts
         // or enable runtime operations. Offline configuration remains accessible.
         if self.snapshot.is_none() && !self.page.file_backed() && self.page != Page::Radar {

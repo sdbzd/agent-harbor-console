@@ -8,8 +8,8 @@ use crate::ui::trace_page::observation_skin as skin;
 use crate::theme::graphite::{self, palette_for_ui};
 use egui::{Frame, Margin, RichText, TextEdit, Ui};
 
-use crate::kernel::config_io::{ConfigIo, Target};
-use serde_yaml::Value;
+use crate::kernel::config_io::ConfigIo;
+use crate::ui::routes_page::LocalAgentModelEditor;
 
 pub enum Action {
     None,
@@ -44,9 +44,8 @@ pub struct SettingsUi {
     pub rules: Option<serde_json::Value>,
     pub rules_loading: bool,
     pub rules_draft: std::collections::HashMap<String, String>,
-    /// F1：Agent 默认模型编辑（agent 名 → 模型草稿）+ 编辑模式开关
-    pub agent_models_draft: std::collections::HashMap<String, String>,
-    pub agent_editing: bool,
+    /// Explicit local file scope; never seeded from a remote runtime response.
+    pub(crate) agent_editor: Option<LocalAgentModelEditor>,
 }
 
 impl Default for SettingsUi {
@@ -58,14 +57,13 @@ impl Default for SettingsUi {
             rules: None,
             rules_loading: false,
             rules_draft: std::collections::HashMap::new(),
-            agent_models_draft: std::collections::HashMap::new(),
-            agent_editing: false,
+            agent_editor: None,
         }
     }
 }
 
-fn outline_btn(ui: &mut Ui, text: &str) -> bool {
-    skin::outline_button(ui, text).clicked()
+impl SettingsUi {
+    pub fn leave_agent_editor(&mut self) { self.agent_editor = None; }
 }
 
 fn appearance_controls(ui: &mut Ui, dark: bool) -> [egui::Response; 2] {
@@ -201,6 +199,10 @@ fn show_surface(
 ) -> Action {
     let p = palette_for_ui(ui);
     let mut action = Action::None;
+    if let Some(error) = sui.agent_editor.as_mut().and_then(|editor| editor.poll_validate(io).err()) {
+        sui.leave_agent_editor();
+        action = Action::Note(Err(error));
+    }
     if sui.url_draft.is_empty() {
         sui.url_draft = base.to_string();
     }
@@ -223,7 +225,7 @@ fn show_surface(
                     skin::page_header(
                         ui,
                         i18n::t("设置"),
-                        i18n::t("连接、轮询与网关配置概览（配置项只读，改动请走网关）"),
+                        i18n::t("连接、轮询、运行态概览与明确的本地配置编辑"),
                         |ui| {
                             if conn_ok {
                                 theme::dot(ui, p.green, 4.0);
@@ -502,25 +504,42 @@ fn show_surface(
                     skin::card(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
-                            skin::section_title(ui, i18n::t("Agent 默认模型"), i18n::t("来自 /admin/config.agents"));
-                            // F1：编辑模式开关——每个 agent 的默认模型可直接改
-                            // （写 adaptive_routing.agent_profiles.<agent>.model）
-                            if ui.button(RichText::new("✎").size(13.0)).on_hover_text(i18n::t("编辑默认模型")).clicked() {
-                                sui.agent_editing = !sui.agent_editing;
-                                if sui.agent_editing {
-                                    if let Some(c) = cfg {
-                                        for (agent, model) in &c.agent_models {
-                                            sui.agent_models_draft
-                                                .entry(agent.clone())
-                                                .or_insert_with(|| model.clone());
-                                        }
-                                    }
+                            skin::section_title(ui, i18n::t("Agent 默认模型"), if sui.agent_editor.is_some() { "config.yaml / agents" } else { i18n::t("来自 /admin/config.agents") });
+                            if sui.agent_editor.is_some() {
+                                if skin::outline_button(ui, i18n::t("返回运行态")).clicked() {
+                                    sui.leave_agent_editor();
+                                }
+                            } else if skin::outline_button(ui, i18n::t("编辑本地 Agent 默认模型")).clicked() {
+                                match LocalAgentModelEditor::enter(io) {
+                                    Ok(editor) => sui.agent_editor = Some(editor),
+                                    Err(e) => action = Action::Note(Err(e)),
                                 }
                             }
                         });
                         ui.add_space(8.0);
-                        match cfg {
-                            Some(c) if !c.agent_models.is_empty() && !sui.agent_editing => {
+                        if let Some(editor) = sui.agent_editor.as_mut() {
+                            skin::muted(ui, i18n::t("本地文件编辑（不代表所选网关运行态）"));
+                            ui.label(RichText::new(editor.path().display().to_string()).monospace().small()).on_hover_text(editor.path().display().to_string());
+                            skin::muted(ui, i18n::t("保存仅写入本地 config.yaml；运行态生效需另行确认。"));
+                            if editor.rows.is_empty() {
+                                skin::muted(ui, i18n::t("本地配置未定义 Agent。"));
+                            }
+                            let mut save = None;
+                            for row in &mut editor.rows {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(&row.name).small().color(p.text_muted));
+                                    ui.add(TextEdit::singleline(&mut row.draft).font(egui::TextStyle::Monospace).desired_width(220.0));
+                                    if ui.add_enabled(row.draft != row.current && !row.draft.trim().is_empty(), egui::Button::new(i18n::t("保存"))).clicked() {
+                                        save = Some((row.name.clone(), row.draft.clone()));
+                                    }
+                                });
+                            }
+                            if let Some((name, draft)) = save {
+                                action = Action::Note(editor.save(io, &name, &draft)
+                                    .map(|_| i18n::tf("{} 默认模型已写入本地 config.yaml；运行态未确认。", &[&name])));
+                            }
+                        } else { match cfg {
+                            Some(c) if !c.agent_models.is_empty() => {
                                 ui.horizontal_wrapped(|ui| {
                                     for (agent, model) in &c.agent_models {
                                         Frame::new()
@@ -548,51 +567,9 @@ fn show_surface(
                                     }
                                 });
                             }
-                            Some(c) if !c.agent_models.is_empty() => {
-                                for (agent, model) in &c.agent_models {
-                                    let draft = sui
-                                        .agent_models_draft
-                                        .get(agent)
-                                        .cloned()
-                                        .unwrap_or_else(|| model.clone());
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(format!("{agent} →"))
-                                                .size(11.5)
-                                                .color(p.text_muted),
-                                        );
-                                        let mut d = draft.clone();
-                                        ui.add_sized(
-                                            [220.0, 24.0],
-                                            TextEdit::singleline(&mut d)
-                                                .font(egui::TextStyle::Monospace)
-                                                .desired_width(f32::INFINITY),
-                                        );
-                                        sui.agent_models_draft.insert(agent.clone(), d.clone());
-                                        if d != *model && outline_btn(ui, i18n::t("保存")) {
-                                            let val = Value::String(d.clone());
-                                            // 实际落点=顶层 agents.<agent>.default_model
-                                            //（config.yaml「agents:」段；此前误写
-                                            // adaptive_routing.agent_profiles.*.model）
-                                            action = match io.set_path(
-                                                Target::Config,
-                                                &["agents", agent.as_str(), "default_model"],
-                                                &val,
-                                            ) {
-                                                Ok(()) => Action::Note(Ok(i18n::tf(
-                                                    "{} 默认模型已写入 config.yaml：{}（网关热重载后生效）",
-                                                    &[agent, &d],
-                                                ))),
-                                                Err(e) => Action::Note(Err(e)),
-                                            };
-                                        }
-                                    });
-                                }
-                            }
-                            _ => {
-                                skin::muted(ui, i18n::t("加载中…"));
-                            }
-                        }
+                            Some(_) => { skin::muted(ui, i18n::t("所选网关未报告 Agent 默认模型。")); },
+                            None => { skin::muted(ui, i18n::t("尚未取得所选网关运行态数据")); },
+                        } }
                     });
 
                     ui.add_space(10.0);
@@ -600,7 +577,7 @@ fn show_surface(
                         theme::dot(ui, p.text_muted, 3.0);
                         ui.label(
                             RichText::new(
-                                i18n::t("本控制台只读网关配置；所有修改请通过网关 API 或配置文件完成"),
+                                i18n::t("运行态与本地文件独立显示；本地写入不代表运行态已生效。"),
                             )
                             .small()
                             .color(p.text_muted),
@@ -725,7 +702,7 @@ fn settings_entry_paints_update_service_and_controls_without_actions_in_both_the
         let mut sui = SettingsUi {
             updater: idle_paint_fixture(), url_draft: String::new(), poll: 3,
             rules: None, rules_loading: false, rules_draft: Default::default(),
-            agent_models_draft: Default::default(), agent_editing: false,
+            agent_editor: None,
         };
         // Non-local, synthetic service: scan(false) cannot initiate a TCP probe,
         // no process owned, no install/force/refresh interaction is sent.
@@ -762,7 +739,7 @@ fn settings_entry_paints_update_service_and_controls_without_actions_in_both_the
         paint::assert_fill(&frame.shapes, p.secondary);
         assert_eq!(sui.url_draft, "http://example.invalid:9010");
         assert_eq!(sui.poll, 3);
-        assert!(!sui.agent_editing);
+        assert!(sui.agent_editor.is_none());
         assert!(!svc.busy());
     }
 }

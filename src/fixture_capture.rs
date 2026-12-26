@@ -348,8 +348,8 @@ fn fixture_metadata(ui: &mut Ui, count: usize) {
         provider:format!("fixture-channel-{:02}",i%3),model_id:format!("fixture/catalog-model-{i:02}"),
         display_name:format!("Synthetic model {i:02}"),context_window:Some(131_072),
         max_completion_tokens:Some(32_768),pricing_prompt:(i%2==0).then_some(0.0),
-        pricing_completion:(i%2==0).then_some(0.0),supports_tools:i%2==0,
-        supports_vision:i%3==0,supports_reasoning:i%2!=0,modality:"text".into(),..Default::default()
+        pricing_completion:(i%2==0).then_some(0.0),supports_tools:Some(i%2==0),
+        supports_vision:Some(i%3==0),supports_reasoning:Some(i%2!=0),modality:"text".into(),..Default::default()
     }).collect::<Vec<_>>();
     let mut state=crate::ui::metadata_page::MetaUi::default();
     let _=crate::ui::metadata_page::show(ui,Some(&meta),None,None,false,&mut state);

@@ -2154,12 +2154,16 @@ impl eframe::App for App {
                 }
             }
             Page::Metadata => {
-                let refresh = metadata_page::show(
+                let refresh = metadata_page::show_with_status(
                     ui,
                     self.mdm.value.as_ref(),
                     self.mds.value.as_ref(),
                     self.mdf.value.as_ref(),
-                    self.mdm.loading,
+                    [
+                        metadata_page::MetaLoad { loading: self.mdm.loading, error: self.mdm.err.as_deref(), loaded_at: self.mdm.loaded_at },
+                        metadata_page::MetaLoad { loading: self.mds.loading, error: self.mds.err.as_deref(), loaded_at: self.mds.loaded_at },
+                        metadata_page::MetaLoad { loading: self.mdf.loading, error: self.mdf.err.as_deref(), loaded_at: self.mdf.loaded_at },
+                    ],
                     &mut self.mdu,
                 );
                 if refresh {

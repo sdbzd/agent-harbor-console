@@ -1166,10 +1166,13 @@ pub fn fetch_errors(base: &str) -> Result<Vec<ErrRow>, String> {
 // ── 元数据 / 知识库 ──────────────────────────────────────────────────
 
 pub fn fetch_meta_models(base: &str) -> Result<Vec<MetaModelView>, String> {
-    let v = get_json(base, "/admin/metadata/models")?;
-    Ok(v["models"]
-        .as_array()
-        .map(|a| {
+    parse_meta_models(&get_json(base, "/admin/metadata/models")?)
+}
+
+fn parse_meta_models(v: &Value) -> Result<Vec<MetaModelView>, String> {
+    let a = v["models"].as_array().ok_or_else(|| "Missing/invalid metadata models array".to_owned())?;
+    if a.iter().any(|x| ["provider", "model_id"].iter().any(|k| !x[*k].as_str().is_some_and(|s| !s.trim().is_empty()))) { return Err("Invalid metadata model identity".into()); }
+    Ok({
             a.iter()
                 .map(|x| MetaModelView {
                     provider: s(&x["provider"]),
@@ -1177,24 +1180,26 @@ pub fn fetch_meta_models(base: &str) -> Result<Vec<MetaModelView>, String> {
                     display_name: s(&x["display_name"]),
                     context_window: x["context_window"].as_u64(),
                     max_completion_tokens: x["max_completion_tokens"].as_u64(),
-                    pricing_prompt: x["pricing_prompt"].as_f64(),
-                    pricing_completion: x["pricing_completion"].as_f64(),
-                    supports_tools: x["supports_tools"].as_bool().unwrap_or(false),
-                    supports_vision: x["supports_vision"].as_bool().unwrap_or(false),
-                    supports_reasoning: x["supports_reasoning"].as_bool().unwrap_or(false),
+                    pricing_prompt: x["pricing_prompt"].as_f64().filter(|n| n.is_finite() && *n >= 0.0),
+                    pricing_completion: x["pricing_completion"].as_f64().filter(|n| n.is_finite() && *n >= 0.0),
+                    supports_tools: x["supports_tools"].as_bool(),
+                    supports_vision: x["supports_vision"].as_bool(),
+                    supports_reasoning: x["supports_reasoning"].as_bool(),
                     modality: s(&x["architecture_modality"]),
                     last_updated_at: i(&x["last_updated_at"]),
                 })
                 .collect()
         })
-        .unwrap_or_default())
 }
 
 pub fn fetch_sync(base: &str) -> Result<Vec<SyncView>, String> {
-    let v = get_json(base, "/admin/metadata/sync")?;
-    Ok(v["sources"]
-        .as_array()
-        .map(|a| {
+    parse_sync(&get_json(base, "/admin/metadata/sync")?)
+}
+
+fn parse_sync(v: &Value) -> Result<Vec<SyncView>, String> {
+    let a = v["sources"].as_array().ok_or_else(|| "Missing/invalid metadata sources array".to_owned())?;
+    if a.iter().any(|x| !x["source_name"].as_str().is_some_and(|s| !s.trim().is_empty()) || ["items_found", "items_updated"].iter().any(|k| x[*k].as_u64().is_none()) || !x.get("error_message").is_some_and(|v| v.is_null() || v.is_string())) { return Err("Invalid metadata sync entry".into()); }
+    Ok({
             a.iter()
                 .map(|x| SyncView {
                     source: s(&x["source_name"]),
@@ -1205,14 +1210,16 @@ pub fn fetch_sync(base: &str) -> Result<Vec<SyncView>, String> {
                 })
                 .collect()
         })
-        .unwrap_or_default())
 }
 
 pub fn fetch_families(base: &str) -> Result<Vec<FamilyView>, String> {
-    let v = get_json(base, "/admin/models/families")?;
-    Ok(v["families"]
-        .as_array()
-        .map(|a| {
+    parse_families(&get_json(base, "/admin/models/families")?)
+}
+
+fn parse_families(v: &Value) -> Result<Vec<FamilyView>, String> {
+    let a = v["families"].as_array().ok_or_else(|| "Missing/invalid metadata families array".to_owned())?;
+    if a.iter().any(|x| !x["id"].as_str().is_some_and(|s| !s.trim().is_empty()) || x["provider_count"].as_u64().is_none() || !x["providers"].as_array().is_some_and(|v| v.iter().all(|p| p.as_str().is_some_and(|s| !s.trim().is_empty())))) { return Err("Invalid model family entry".into()); }
+    Ok({
             a.iter()
                 .map(|x| {
                     // tok/s 取该 family 所有变体里的最大值（family 是跨 provider 的同源模型组，
@@ -1240,7 +1247,28 @@ pub fn fetch_families(base: &str) -> Result<Vec<FamilyView>, String> {
                 })
                 .collect()
         })
-        .unwrap_or_default())
+}
+
+#[cfg(test)]
+#[test]
+fn metadata_catalog_reports_require_valid_arrays_and_rows() {
+    use serde_json::json;
+    assert!(parse_meta_models(&json!({"models":[]})).unwrap().is_empty());
+    assert!(parse_sync(&json!({"sources":[]})).unwrap().is_empty());
+    assert!(parse_families(&json!({"families":[]})).unwrap().is_empty());
+    for bad in [json!({}), json!({"models":{},"sources":{},"families":{}}), json!({"models":[{}],"sources":[{}],"families":[{}]})] {
+        assert!(parse_meta_models(&bad).is_err());
+        assert!(parse_sync(&bad).is_err());
+        assert!(parse_families(&bad).is_err());
+    }
+    let models = parse_meta_models(&json!({"models":[{"provider":"p","model_id":"m","supports_tools":true,"supports_vision":false,"supports_reasoning":false,"pricing_prompt":-1,"pricing_completion":0}]})).unwrap();
+    assert_eq!(models[0].supports_tools, Some(true));
+    assert_eq!(models[0].supports_vision, Some(false));
+    let unknown = parse_meta_models(&json!({"models":[{"provider":"p","model_id":"m","supports_vision":null}]})).unwrap();
+    assert_eq!(unknown[0].supports_vision, None);
+    assert_eq!(models[0].pricing_prompt, None);
+    assert_eq!(models[0].pricing_completion, Some(0.0));
+    assert!(parse_sync(&json!({"sources":[{"source_name":"s","items_found":-1,"items_updated":0}]})).is_err());
 }
 
 pub fn fetch_tasks(base: &str) -> Result<Vec<TaskView>, String> {

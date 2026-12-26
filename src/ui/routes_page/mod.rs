@@ -6,6 +6,7 @@ use crate::kernel::i18n;
 use crate::config_io::{ConfigIo, Target};
 mod local_scope;
 use local_scope::{LocalRouteScope, RouteRevision, EditPath};
+pub(crate) use local_scope::LocalAgentModelEditor;
 use crate::gateway::{CircuitView, RouteGroupView, RouteView, Snapshot};
 use crate::theme::{self, graphite::{self, palette_for_ui}};
 use crate::ui::trace_page::observation_skin as skin;

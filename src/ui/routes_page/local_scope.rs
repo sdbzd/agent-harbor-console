@@ -404,6 +404,97 @@ impl LocalRouteScope {
     
 }
 
+/// Explicit editor for Core's top-level agents.<name>.default_model.
+/// The runtime overview is never used to populate these rows.
+pub(crate) struct LocalAgentModelRow {
+    pub name: String,
+    pub current: String,
+    pub draft: String,
+}
+pub(crate) struct LocalAgentModelEditor {
+    scope: LocalRouteScope,
+    pub rows: Vec<LocalAgentModelRow>,
+}
+impl LocalAgentModelEditor {
+    pub(crate) fn enter(root: &ConfigIo) -> Result<Self, String> {
+        let scope = LocalRouteScope::enter(root)?;
+        let (_, doc) = scope.read_current(root, scope.revision)?;
+        let mut rows = Vec::new();
+        if let Some(agents) = doc.get("agents") {
+            let invalid = || crate::kernel::i18n::t("本地 Agent 配置格式无效，请检查 config.yaml。").to_owned();
+            let agents = agents.as_mapping().ok_or_else(invalid)?;
+            for (key, value) in agents {
+                let name = key.as_str().filter(|n| !n.trim().is_empty()).ok_or_else(invalid)?;
+                let model = value.get("default_model").and_then(|v| v.as_str()).ok_or_else(invalid)?;
+                rows.push(LocalAgentModelRow { name: name.to_owned(), current: model.to_owned(), draft: model.to_owned() });
+            }
+        }
+        rows.sort_by(|a,b| a.name.cmp(&b.name));
+        Ok(Self { scope, rows })
+    }
+
+    pub(crate) fn path(&self) -> std::path::PathBuf { self.scope.io.config_path() }
+    pub(crate) fn poll_validate(&mut self, root: &ConfigIo) -> Result<(), String> {
+        self.scope.poll_validate(root)
+    }
+    pub(crate) fn save(&mut self, root: &ConfigIo, name: &str, model: &str) -> Result<(), String> {
+        let row = self.rows.iter_mut().find(|r| r.name == name)
+            .ok_or_else(|| crate::kernel::i18n::t("本地 Agent 配置格式无效，请检查 config.yaml。").to_owned())?;
+        if model.trim().is_empty() {
+            return Err(crate::kernel::i18n::t("默认模型不能为空。").to_owned());
+        }
+        let path = ["agents", name, "default_model"];
+        let rev = self.scope.revision;
+        self.scope.apply(root, rev, &[EditPath::set(&path)], |io| {
+            io.set_path(crate::config_io::Target::Config, &path, &serde_yaml::Value::String(model.to_owned()))
+        })?;
+        row.current = model.to_owned();
+        row.draft = model.to_owned();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn agent_default_model_editor_uses_local_identity_and_rejects_stale_or_foreign_file() {
+    let a = tests::Temp::new(); let b = tests::Temp::new();
+    let config = "agents:\n  local:\n    default_model: old-local\nadaptive_routing:\n  agent_profiles:\n    local:\n      default_auto_model: unrelated\n";
+    a.put(config); b.put(config);
+    let root = a.io();
+    let mut editor = LocalAgentModelEditor::enter(&root).unwrap();
+    assert_eq!(editor.rows.len(), 1);
+    assert_eq!(editor.rows[0].current,"old-local");
+    assert!(editor.save(&root,"remote-only","wrong").is_err());
+    assert_eq!(std::fs::read_to_string(root.config_path()).unwrap(),config);
+    editor.save(&root,"local","new-local").unwrap();
+    let saved=std::fs::read_to_string(root.config_path()).unwrap();
+    let doc: serde_yaml::Value = serde_yaml::from_str(&saved).unwrap();
+    assert_eq!(doc["agents"]["local"]["default_model"].as_str(),Some("new-local"));
+    assert_eq!(doc["adaptive_routing"]["agent_profiles"]["local"]["default_auto_model"].as_str(),Some("unrelated"));
+    assert_eq!(editor.rows[0].current,"new-local");
+    assert!(editor.save(&b.io(),"local","wrong-dir").is_err());
+    assert_eq!(std::fs::read_to_string(b.io().config_path()).unwrap(),config);
+    let mut editor=LocalAgentModelEditor::enter(&root).unwrap();
+    a.put(&(saved.clone()+"# external edit\n"));
+    let before=std::fs::read(root.config_path()).unwrap();
+    assert!(editor.save(&root,"local","stale").is_err());
+    assert_eq!(std::fs::read(root.config_path()).unwrap(),before);
+}
+
+#[cfg(test)]
+#[test]
+fn agent_default_model_editor_rejects_invalid_shape_and_unsupported_scalar_layout() {
+    let a=tests::Temp::new();
+    let root=a.io();
+    a.put("agents:\n  bad:\n    default_model: false\n");
+    assert!(LocalAgentModelEditor::enter(&root).is_err());
+    a.put("agents:\n  local:\n    default_model: |-\n      old-local\n");
+    let before=std::fs::read(root.config_path()).unwrap();
+    let mut editor=LocalAgentModelEditor::enter(&root).unwrap();
+    assert!(editor.save(&root,"local","new").is_err());
+    assert_eq!(std::fs::read(root.config_path()).unwrap(),before);
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

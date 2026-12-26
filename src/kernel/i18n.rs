@@ -1187,6 +1187,15 @@ pub static EN: &[(&str, &str)] = &[
     ("筛选无匹配本地路由。清空筛选查看已读取条目。", "No local routes match the filter. Clear the filter to see the loaded entries."),
     ("尚未读取本地路由组配置", "Local route group configuration has not been read yet."),
     ("本地配置暂无路由组。可在分组管理中新建。", "No route groups in the local configuration. Create one in Group management."),
+    ("连接、轮询、运行态概览与明确的本地配置编辑", "Connection, polling, runtime overview and explicit local configuration editing"),
+    ("编辑本地 Agent 默认模型", "Edit local Agent default models"),
+    ("保存仅写入本地 config.yaml；运行态生效需另行确认。", "Save writes only local config.yaml; confirm runtime activation separately."),
+    ("本地配置未定义 Agent。", "No agents defined in local configuration."),
+    ("{} 默认模型已写入本地 config.yaml；运行态未确认。", "{} default model written to local config.yaml; runtime not verified."),
+    ("所选网关未报告 Agent 默认模型。", "Selected gateway did not report Agent default models."),
+    ("运行态与本地文件独立显示；本地写入不代表运行态已生效。", "Runtime and local files are displayed separately; local writes do not establish runtime activation."),
+    ("本地 Agent 配置格式无效，请检查 config.yaml。", "Invalid local Agent configuration; check config.yaml."),
+    ("默认模型不能为空。", "Default model must not be empty."),
 ];
 
 #[cfg(test)]

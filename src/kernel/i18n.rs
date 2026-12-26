@@ -1180,6 +1180,11 @@ pub static EN: &[(&str, &str)] = &[
     ("尚未读取运行态路由（未知，不等于为空）。本地 config.yaml 不代表运行态已生效。", "Runtime routes not read yet (unknown, not empty). The local config.yaml does not mean the runtime has picked it up."),
     ("运行态已知暂无路由。检查 config.yaml 的 routes 是本地配置，生效需网关重新加载后确认。", "Runtime is known to have no routes. Checking routes in config.yaml is local config; confirm after the gateway reloads."),
     ("筛选无匹配路由。清空上方筛选即可查看全部运行态路由。", "No routes match the filter. Clear the filter above to see all runtime routes."),
+    ("尚未读取本地路由配置", "Local route configuration has not been read yet."),
+    ("本地配置暂无路由", "No routes in the local configuration."),
+    ("筛选无匹配本地路由。清空筛选查看已读取条目。", "No local routes match the filter. Clear the filter to see the loaded entries."),
+    ("尚未读取本地路由组配置", "Local route group configuration has not been read yet."),
+    ("本地配置暂无路由组。可在分组管理中新建。", "No route groups in the local configuration. Create one in Group management."),
 ];
 
 #[cfg(test)]
@@ -1221,6 +1226,11 @@ mod tests {
     #[test]
     fn polish_batch_strings_have_english_without_cjk() {
         const KEYS: &[&str] = &[
+            "尚未读取本地路由配置",
+            "本地配置暂无路由",
+            "筛选无匹配本地路由。清空筛选查看已读取条目。",
+            "尚未读取本地路由组配置",
+            "本地配置暂无路由组。可在分组管理中新建。",
             "该渠道运行态暂无密钥。可在本地配置中用「＋ 添加密钥」添加；写入本地配置不代表运行态已生效，需网关重新加载后确认",
             "当前筛选下无匹配密钥（已返回 {} 条，运行态报告共 {} 把，两者不一致）；清空筛选可查看已返回条目",
             "当前筛选下无匹配密钥（已返回 {} 条）；清空筛选可查看已返回条目",

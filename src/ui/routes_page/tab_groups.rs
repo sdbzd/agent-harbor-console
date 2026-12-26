@@ -29,7 +29,8 @@ pub(super) fn tab_groups(
     let list = match groups {
         None => {
             skin::card(ui, |ui| {
-                skin::muted(ui, i18n::t("尚未读取运行态路由组（未知，不等于为空）。本地配置中的分组不代表运行态已生效。"));
+                skin::muted(ui, if revision.is_some() { i18n::t("尚未读取本地路由组配置") }
+                    else { i18n::t("尚未读取运行态路由组（未知，不等于为空）。本地配置中的分组不代表运行态已生效。") });
             });
             return;
         }
@@ -37,7 +38,8 @@ pub(super) fn tab_groups(
     };
     if list.is_empty() {
         skin::card(ui, |ui| {
-            skin::muted(ui, i18n::t("运行态已知暂无路由组。「分组管理」新建的是本地配置，运行态生效需网关重新加载后确认。"));
+            skin::muted(ui, if revision.is_some() { i18n::t("本地配置暂无路由组。可在分组管理中新建。") }
+                else { i18n::t("运行态已知暂无路由组。「分组管理」新建的是本地配置，运行态生效需网关重新加载后确认。") });
         });
         return;
     }

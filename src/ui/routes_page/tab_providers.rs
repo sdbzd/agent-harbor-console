@@ -4,7 +4,7 @@
 use crate::kernel::i18n;
 use crate::gateway::{CircuitView, Snapshot};
 use egui::{
-    Align, Color32, CornerRadius, Frame, Label, Layout, Margin, RichText, Stroke,
+    CornerRadius, Frame, Label, Margin, RichText,
     Ui,
 };
 
@@ -36,6 +36,7 @@ pub(super) fn tab_providers(
     ui: &mut Ui,
     snap: &Snapshot,
     circuits: Option<&Vec<CircuitView>>,
+    runtime_connected: bool,
     act: &mut RoutesAction,
 ) {
     let palette = palette_for_ui(ui);
@@ -75,12 +76,15 @@ pub(super) fn tab_providers(
         return;
     }
 
-    for p in &snap.providers {
+    for (index,p) in snap.providers.iter().enumerate() {
+        let unique = !p.name.trim().is_empty() && !matches!(p.name.as_str(), "."|"..")
+            && snap.providers.iter().filter(|other| other.name == p.name).count() == 1;
+        let ready = runtime_connected && snap.ok && unique;
         let (t, old) = theme::provider_status_meta(&p.computed_status);
         let c = route_status_ink(ui, old);
         skin::card(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(&p.name).size(13.5).strong());
                 ui.add_space(4.0);
                 status_dot(ui, c);
@@ -90,34 +94,24 @@ pub(super) fn tab_providers(
                 if !p.type_name.is_empty() {
                     surface::badge(ui, &p.type_name, Tone::Neutral);
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(i18n::t("测试")).size(11.5).color(palette.text))
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::new(1.0_f32, palette.border))
-                                .corner_radius(CornerRadius::same(6)),
-                        )
-                        .clicked()
-                    {
-                        *act = RoutesAction::Post(format!("/admin/providers/{}/test", p.name));
-                    }
-                    ui.add_space(4.0);
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(i18n::t("刷新")).size(11.5).color(palette.text))
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::new(1.0_f32, palette.border))
-                                .corner_radius(CornerRadius::same(6)),
-                        )
-                        .clicked()
-                    {
-                        *act = RoutesAction::Post(format!("/admin/providers/{}/refresh", p.name));
-                    }
-                });
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(unique,egui::Button::new(i18n::t("管理密钥"))).clicked() {
+                    *act = RoutesAction::ManageKeys(p.name.clone());
+                }
+                let segment = crate::gateway::enc_segment(&p.name);
+                if ui.add_enabled(ready,egui::Button::new(i18n::t("测试连通性"))).clicked() {
+                    *act = RoutesAction::Post(format!("/admin/providers/{segment}/test"));
+                }
+                let hint=if i18n::is_zh() { "仅刷新网关模型目录和健康状态，不打开选择器" }
+                    else { "Refresh the gateway model catalog and health only; no model picker." };
+                if ui.add_enabled(ready,egui::Button::new(i18n::t("刷新模型清单"))).on_hover_text(hint).clicked() {
+                    *act = RoutesAction::Post(format!("/admin/providers/{segment}/refresh"));
+                }
+                if !runtime_connected { skin::muted(ui,i18n::t("网关未连接")); }
             });
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 skin::kv(
                     ui,
                     i18n::t("密钥"),
@@ -157,16 +151,17 @@ pub(super) fn tab_providers(
                 ui.add_space(8.0);
                 skin::divider(ui);
                 ui.add_space(6.0);
+                egui::CollapsingHeader::new(i18n::t("密钥详情")).id_salt(("route-provider-keys",index)).default_open(false).show(ui,|ui| {
                 let fixed = 90.0 + 90.0 + 90.0 + 90.0 + 90.0;
                 let key_w = (ui.available_width() - fixed - 12.0).max(150.0);
                 for k in &p.keys {
                     let (st, old) = theme::key_status_meta(&k.status);
                     let sc = route_status_ink(ui, old);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.add_space(4.0);
                         col(ui, key_w, |ui| {
                             ui.add(
-                                Label::new(RichText::new(&k.masked).size(11.0).monospace())
+                                Label::new(RichText::new(crate::ui::keys_page::key_mask_for_display(&k.masked)).size(11.0).monospace())
                                     .truncate(),
                             );
                         });
@@ -194,6 +189,7 @@ pub(super) fn tab_providers(
                         });
                     });
                 }
+                });
             }
         });
         ui.add_space(8.0);

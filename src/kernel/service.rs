@@ -2,7 +2,13 @@
 //! TCP is a listener signal, not proof that the Gateway admin API is healthy.
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
+#[cfg(windows)]
+mod owned_core;
+#[cfg(windows)]
+use owned_core::OwnedChild as ManagedChild;
+#[cfg(not(windows))]
+type ManagedChild = std::process::Child;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -12,7 +18,34 @@ const START_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum SvcAction {
-    None, Start, Stop, Restart, Rescan, SetDir(String),
+    None, Start, Stop, Restart, Rescan, SetDir(String), InstallCore,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreInstallMode {
+    Drain,
+    /// Explicit Test operations and separately authorized detached cross-channel replacement.
+    /// Never used by the automatic updater.
+    Force,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoreInstallIntent {
+    SameChannel,
+    ManualCrossChannel(crate::kernel::updater::Channel),
+}
+
+#[cfg(windows)]
+impl CoreInstallIntent {
+    fn permits(self, candidate: &crate::kernel::updater::Candidate, current: &str, mode: CoreInstallMode) -> bool {
+        use crate::kernel::updater::{core_install_eligible, core_cross_channel_eligible, Channel};
+        match self {
+            Self::SameChannel => core_install_eligible(candidate, Some(current)) &&
+                (mode != CoreInstallMode::Force || Channel::Test.accepts(&candidate.release)),
+            Self::ManualCrossChannel(selected) => core_cross_channel_eligible(candidate, Some(current), selected),
+        }
+    }
 }
 
 pub fn candidates(dir: &Path) -> Vec<PathBuf> {
@@ -59,7 +92,7 @@ pub fn port_of(base_url: &str, dir: &Path) -> u16 {
     host_port_of(base_url).1.unwrap_or_else(|| port_from_config(dir))
 }
 
-fn start(exe: &Path, dir: &Path, port: u16) -> Result<Child, String> {
+fn start(exe: &Path, dir: &Path, port: u16) -> Result<ManagedChild, String> {
     if port_from_config(dir) != port {
         return Err(format!("Selected port {port} differs from config.yaml server.port; check settings"));
     }
@@ -68,19 +101,25 @@ fn start(exe: &Path, dir: &Path, port: u16) -> Result<Child, String> {
     }
     if port_open(port) { return Err(format!("Port {port} is already occupied; start cancelled")); }
     let exe = exe.canonicalize().map_err(|e| format!("Gateway executable: {e}"))?;
-    let mut c = Command::new(exe);
+    let mut c = Command::new(&exe);
     // Capture startup stderr instead of discarding the reason for an early exit.
     // Truncate on each launch; the gateway's own logging remains authoritative.
     let log = std::fs::File::create(dir.join("console-gateway-startup.log"))
         .map_err(|e| format!("Cannot open gateway launch log: {e}"))?;
-    let stderr = log.try_clone().map_err(|e| e.to_string())?;
-    c.current_dir(dir).stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(stderr));
+    let out = log.try_clone().map_err(|e| e.to_string())?;
+    let dir = dir.canonicalize().map_err(|e| format!("Gateway directory: {e}"))?;
+    c.current_dir(&dir).stdout(Stdio::from(out));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0000_0008 | 0x0000_0200);
+        owned_core::spawn(c, exe, dir, log)
     }
-    c.spawn().map_err(|e| format!("Gateway launch failed: {e}"))
+    #[cfg(not(windows))]
+    {
+        c.stdin(Stdio::null()).stderr(Stdio::from(log));
+        c.spawn().map_err(|e| format!("Gateway launch failed: {e}"))
+    }
 }
 
 /// Stop an externally started gateway only when the selected executable owns
@@ -130,7 +169,7 @@ fn stop_external(_: &Path, _: u16) -> Result<(), String> {
     Err("External process management is supported on Windows only".into())
 }
 
-fn stop_target(child: &mut Option<Child>, exe: &Path, port: u16) -> Result<(), String> {
+fn stop_target(child: &mut Option<ManagedChild>, exe: &Path, port: u16) -> Result<(), String> {
     if let Some(c) = child.as_mut() {
         if c.try_wait().map_err(|e| e.to_string())?.is_none() {
             c.kill().map_err(|e| format!("Gateway stop failed: {e}"))?;
@@ -150,9 +189,11 @@ fn stop_target(child: &mut Option<Child>, exe: &Path, port: u16) -> Result<(), S
 }
 
 struct Operation {
-    child: Option<Child>,
+    child: Option<ManagedChild>,
     result: Result<String, String>,
     launched: bool,
+    #[cfg(windows)]
+    detached_recovery: Option<owned_core::DetachedRecovery>,
 }
 
 pub struct Svc {
@@ -170,7 +211,9 @@ pub struct Svc {
     scanned: Option<Instant>,
     probe_rx: Option<mpsc::Receiver<bool>>,
     op_rx: Option<mpsc::Receiver<Operation>>,
-    child: Option<Child>,
+    child: Option<ManagedChild>,
+    #[cfg(windows)]
+    detached_recovery: Option<owned_core::DetachedRecovery>,
     pub operation: Option<SvcAction>,
     pub last_exit: Option<String>,
 }
@@ -183,13 +226,210 @@ impl Svc {
         Self { dir, exe, port, local: true, running: false, api_ok: false,
             checked: false, starting: None, msg: None, dir_draft: String::new(),
             scanned: None, probe_rx: None, op_rx: None, child: None,
+            #[cfg(windows)]
+            detached_recovery: None,
             operation: None, last_exit: None }
     }
 
-    pub fn busy(&self) -> bool { self.operation.is_some() }
+    pub fn busy(&self) -> bool { self.operation.is_some() || self.detached_recovery_pending() }
     pub fn has_child(&self) -> bool { self.child.is_some() }
 
+    pub fn detached_recovery_pending(&self) -> bool {
+        #[cfg(windows)] { self.detached_recovery.is_some() }
+        #[cfg(not(windows))] { false }
+    }
+    pub fn core_install_busy(&self) -> bool {
+        self.operation == Some(SvcAction::InstallCore) || self.detached_recovery_pending()
+    }
+    pub fn core_recovery_pending(&self) -> bool {
+        #[cfg(windows)]
+        { self.detached_recovery_pending() || self.child.as_ref().is_some_and(|c| c.pending_recovery.is_some()) }
+        #[cfg(not(windows))]
+        { false }
+    }
+
+    pub fn can_install_core(&self) -> bool {
+        #[cfg(windows)]
+        { self.local && self.api_ok && !self.busy() && self.child.as_ref().is_some_and(ManagedChild::can_drain) }
+        #[cfg(not(windows))]
+        { false }
+    }
+
+    // Advisory only; the explicit detached worker independently verifies
+    // the selected local path, actual process HANDLE and exclusive listener.
+    pub fn can_offer_detached_force(&self) -> bool {
+        #[cfg(windows)]
+        { self.local && self.running && self.api_ok && self.child.is_none() &&
+            self.exe.is_some() && !self.busy() && self.starting.is_none() }
+        #[cfg(not(windows))]
+        { false }
+    }
+
+    pub fn auto_file_owner_generation(&self) -> Option<u64> {
+        #[cfg(windows)]
+        { self.child.as_ref().filter(|_| self.can_install_core()).map(|c| c.generation) }
+        #[cfg(not(windows))]
+        { None }
+    }
+
+    pub fn verify_auto_file_owner(&mut self, dir: &Path, port: u16, generation: u64) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            if !self.can_install_core() || self.port != port || self.dir.as_path() != dir {
+                return Err("Auto editing requires the selected owned Core".into());
+            }
+            let exe = self.exe.as_deref().ok_or("Selected Core executable unavailable")?;
+            let child = self.child.as_mut().ok_or("Selected Core ownership unavailable")?;
+            if child.generation != generation { return Err("Owned Core changed; refresh and confirm again".into()); }
+            child.verify_auto_file_owner(dir, exe, port)
+        }
+        #[cfg(not(windows))]
+        { let _ = (dir, port); Err("Owned Core verification is unavailable".into()) }
+    }
+
+    pub fn owned_core_target(&self) -> Option<crate::kernel::updater::AutoCoreTarget> {
+        #[cfg(windows)]
+        {
+            self.child.as_ref().filter(|_| self.can_install_core()).map(|c| crate::kernel::updater::AutoCoreTarget {
+                dir: c.dir.clone(), port: self.port,
+            })
+        }
+        #[cfg(not(windows))]
+        { None }
+    }
+
+    pub fn begin_core_install(
+        &mut self, candidate: crate::kernel::updater::Candidate, archive: PathBuf, current: String,
+    ) -> Result<(), String> {
+        self.begin_core_install_mode(candidate, archive, current, CoreInstallMode::Drain)
+    }
+
+    #[cfg(windows)]
+    pub fn begin_core_install_mode(
+        &mut self, candidate: crate::kernel::updater::Candidate, archive: PathBuf, current: String,
+        mode: CoreInstallMode,
+    ) -> Result<(), String> {
+        self.begin_owned_core_install(candidate, archive, current, mode, CoreInstallIntent::SameChannel)
+    }
+
+    /// Dedicated explicit manual Test ↔ Stable replacement. Owned child drains.
+    #[cfg(windows)]
+    pub fn begin_core_cross_channel(
+        &mut self, candidate: crate::kernel::updater::Candidate, archive: PathBuf, current: String,
+        selected: crate::kernel::updater::Channel,
+    ) -> Result<(), String> {
+        self.begin_owned_core_install(candidate, archive, current, CoreInstallMode::Drain,
+            CoreInstallIntent::ManualCrossChannel(selected))
+    }
+    #[cfg(not(windows))]
+    pub fn begin_core_cross_channel(
+        &mut self, _: crate::kernel::updater::Candidate, _: PathBuf, _: String,
+        _: crate::kernel::updater::Channel,
+    ) -> Result<(), String> { Err("Windows only".into()) }
+
+    #[cfg(windows)]
+    fn begin_owned_core_install(
+        &mut self, candidate: crate::kernel::updater::Candidate, archive: PathBuf, current: String,
+        mode: CoreInstallMode, intent: CoreInstallIntent,
+    ) -> Result<(), String> {
+        if matches!(intent, CoreInstallIntent::ManualCrossChannel(_)) && mode != CoreInstallMode::Drain {
+            return Err("本 Console 持有的内核须等待请求结束后跨通道升级。".into());
+        }
+        if !self.can_install_core() || !intent.permits(&candidate, &current, mode) {
+            return Err("本机内核未受 Console 私有控制，或候选包不满足已授权的版本升级规则。".into());
+        }
+        let port = self.port;
+        let (tx, rx) = mpsc::channel();
+        // Transfer the handle only after the worker has been created successfully.
+        let (take, own) = mpsc::sync_channel::<Option<ManagedChild>>(1);
+        std::thread::Builder::new().name("harbor-owned-core-install".into()).spawn(move || {
+            let Ok(mut child) = own.recv() else { return; };
+            let before = child.as_ref().map(|c| c.id());
+            let result = owned_core::install(&mut child, &candidate, &archive, &current, port, mode, intent);
+            let launched = child.as_ref().is_some_and(|c| Some(c.id()) != before);
+            let _ = tx.send(Operation { child, result, launched, #[cfg(windows)] detached_recovery: None });
+        }).map_err(|e| e.to_string())?;
+        if let Err(e) = take.send(self.child.take()) {
+            self.child = e.0;
+            return Err("内核升级任务未启动，服务未更改。".into());
+        }
+        self.op_rx = Some(rx);
+        self.operation = Some(SvcAction::InstallCore);
+        self.msg = None;
+        self.last_exit = None;
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    pub fn begin_core_install_mode(
+        &mut self, _: crate::kernel::updater::Candidate, _: PathBuf, _: String, _: CoreInstallMode,
+    ) -> Result<(), String> { Err("Windows only".into()) }
+
+    /// One explicit Test-channel click. Never called by automatic work.
+    #[cfg(windows)]
+    pub fn begin_detached_core_install(
+        &mut self, candidate: crate::kernel::updater::Candidate, archive: PathBuf, current: String,
+    ) -> Result<(), String> {
+        self.begin_detached_core_install_intent(candidate, archive, current, CoreInstallIntent::SameChannel)
+    }
+
+    /// Dedicated explicit Test ↔ Stable replacement after prior Console ownership
+    /// was lost. The operator click authorizes interruption of only the exact
+    /// matching local process. Never called by automatic work.
+    #[cfg(windows)]
+    pub fn begin_detached_core_cross_channel(
+        &mut self, candidate: crate::kernel::updater::Candidate, archive: PathBuf, current: String,
+        selected: crate::kernel::updater::Channel,
+    ) -> Result<(), String> {
+        self.begin_detached_core_install_intent(candidate, archive, current, CoreInstallIntent::ManualCrossChannel(selected))
+    }
+    #[cfg(not(windows))]
+    pub fn begin_detached_core_cross_channel(
+        &mut self, _: crate::kernel::updater::Candidate, _: PathBuf, _: String,
+        _: crate::kernel::updater::Channel,
+    ) -> Result<(), String> { Err("Windows only".into()) }
+
+    #[cfg(windows)]
+    fn begin_detached_core_install_intent(
+        &mut self, candidate: crate::kernel::updater::Candidate, archive: PathBuf, current: String,
+        intent: CoreInstallIntent,
+    ) -> Result<(), String> {
+        if !self.can_offer_detached_force() || !intent.permits(&candidate, &current, CoreInstallMode::Force)
+        { return Err("当前本机 Core 或已校验较新版本不满足明确手动强杀条件。".into()); }
+        let exe = self.exe.clone().ok_or("No selected Core executable")?;
+        let dir = self.dir.clone();
+        let port = self.port;
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new().name("harbor-detached-core-install".into()).spawn(move || {
+            let mut child = None;
+            let mut detached_recovery = None;
+            let result = owned_core::install_detached(&mut child, &mut detached_recovery,
+                &exe, &dir, &candidate, &archive, &current, port, intent);
+            let launched = child.is_some();
+            let _ = tx.send(Operation { child, result, launched, detached_recovery });
+        }).map_err(|e| e.to_string())?;
+        self.op_rx = Some(rx);
+        self.operation = Some(SvcAction::InstallCore);
+        self.msg = None;
+        self.last_exit = None;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    pub fn begin_detached_core_install(
+        &mut self, _: crate::kernel::updater::Candidate, _: PathBuf, _: String,
+    ) -> Result<(), String> { Err("Windows only".into()) }
+
+    /// Explicit cancellation of waiting, not termination, restart or replacement.
+    pub fn abandon_detached_recovery(&mut self) {
+        #[cfg(windows)]
+        if self.detached_recovery.take().is_some() {
+            self.reset_probe();
+            self.msg = Some(Err("已停止等待原 Core 退出；没有替换文件。若进程随后退出，请核实本机状态并手动启动。".into()));
+        }
+    }
+
     pub fn set_target(&mut self, base_url: &str) {
+        if self.core_install_busy() { return; }
         let local = is_local(base_url);
         let port = port_of(base_url, &self.dir);
         if self.local != local || self.port != port {
@@ -204,6 +444,7 @@ impl Svc {
     }
 
     pub fn set_dir(&mut self, dir: PathBuf) {
+        if self.core_install_busy() { return; }
         self.dir = dir;
         self.exe = discover(&self.dir);
         self.child = None;
@@ -236,7 +477,7 @@ impl Svc {
     }
 
     pub fn begin(&mut self, action: SvcAction) -> Result<(), String> {
-        if !self.local || self.busy() { return Err("Local service operation unavailable or already running".into()); }
+        if !self.local || self.busy() || self.core_recovery_pending() { return Err("Local service operation unavailable while update/recovery is pending".into()); }
         if !matches!(action, SvcAction::Start | SvcAction::Stop | SvcAction::Restart) { return Err("Invalid service operation".into()); }
         if action == SvcAction::Start && (self.child.is_some() || self.running || self.starting.is_some()) {
             return Err("Gateway already running or starting".into());
@@ -263,7 +504,7 @@ impl Svc {
                     Ok("Selected gateway process stopped; port released".into())
                 }
             })();
-            let _ = tx.send(Operation { child, result, launched });
+            let _ = tx.send(Operation { child, result, launched, #[cfg(windows)] detached_recovery: None });
         });
         self.op_rx = Some(rx);
         self.operation = Some(action);
@@ -279,6 +520,8 @@ impl Svc {
                     self.op_rx = None;
                     self.operation = None;
                     self.child = op.child;
+                    #[cfg(windows)]
+                    { self.detached_recovery = op.detached_recovery; }
                     self.starting = op.launched.then(Instant::now);
                     self.reset_probe();
                     self.msg = Some(op.result);
@@ -291,9 +534,62 @@ impl Svc {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+        #[cfg(windows)]
+        if let Some(pending) = self.detached_recovery.as_ref() {
+            // A late exit can only recover the verified original image; a
+            // retained handle (never a newly opened PID) decides readiness.
+            if self.last_exit.as_deref().is_some_and(|e| e.starts_with("原版本恢复任务未启动")) {
+                return; // Do not loop on a failed worker launch; operator can abandon waiting.
+            }
+            match pending.exited() {
+                Ok(true) => {
+                    let (tx, rx) = mpsc::channel();
+                    let (take, work) = mpsc::sync_channel::<owned_core::DetachedRecovery>(1);
+                    let worker = std::thread::Builder::new().name("harbor-detached-core-recovery".into()).spawn(move || {
+                        if let Ok(pending) = work.recv() {
+                            let (child, message) = pending.recover();
+                            let launched = child.is_some();
+                            let _ = tx.send(Operation { child, launched, result: Err(message), detached_recovery: None });
+                        }
+                    });
+                    match worker {
+                        Ok(_) => {
+                            if let Err(e) = take.send(self.detached_recovery.take().unwrap()) {
+                                self.detached_recovery = Some(e.0);
+                                self.last_exit = Some("原版本恢复任务未启动；仍保留进程 HANDLE 与部署锁。".into());
+                            } else {
+                                self.op_rx = Some(rx);
+                                self.operation = Some(SvcAction::InstallCore);
+                                self.msg = Some(Err("原 Core 已退出，正在恢复已校验的原版本，不安装新包。".into()));
+                            }
+                        }
+                        Err(e) => self.last_exit = Some(format!("原版本恢复任务未启动：{e}")),
+                    }
+                }
+                Ok(false) => (),
+                Err(e) => self.last_exit = Some(format!("仍无法确认原 Core 退出：{e}")),
+            }
+            return;
+        }
         if let Some(child) = self.child.as_mut() {
+            #[cfg(windows)]
+            child.observe_ready();
             match child.try_wait() {
                 Ok(Some(status)) => {
+                    #[cfg(windows)]
+                    if let Some(restore) = child.pending_recovery.take() {
+                        let (tx, rx) = mpsc::channel();
+                        self.child = None;
+                        self.op_rx = Some(rx);
+                        self.operation = Some(SvcAction::InstallCore);
+                        self.msg = Some(Err("内核迟到退出，正在重启已校验的原版本。".into()));
+                        std::thread::spawn(move || {
+                            let (child, message) = restore.recover();
+                            let launched = child.is_some();
+                            let _ = tx.send(Operation { child, launched, result: Err(message), detached_recovery: None });
+                        });
+                        return;
+                    }
                     self.child = None;
                     self.starting = None;
                     self.api_ok = false;

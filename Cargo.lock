@@ -632,13 +632,14 @@ dependencies = [
 
 [[package]]
 name = "fag-console"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "eframe",
  "egui",
  "egui-phosphor",
  "egui_extras",
+ "image",
  "serde",
  "serde_json",
  "serde_yaml",

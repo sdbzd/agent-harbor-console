@@ -31,6 +31,9 @@ pub(crate) fn parse_key(k: &Value) -> KeyView {
     KeyView {
         key_id: s(&k["key_id"]),
         masked: s(&k["key"]),
+        operator_disabled: k["operator_disabled"].as_bool(),
+        disabled_by_config: k["disabled_by_config"].as_bool(),
+        in_flight: k["in_flight"].as_u64(),
         status: s(&k["status"]),
         success_count: u(&k["success_count"]),
         fail_count: u(&k["fail_count"]),
@@ -62,7 +65,10 @@ pub(crate) fn parse_provider(p: &Value) -> ProviderView {
         priority: p["priority"].as_i64().unwrap_or(0),
         models_count: u(&p["models_count"]),
         available_keys: u(&p["available_keys"]),
+        available_keys_reported: p["available_keys"].as_u64(),
         total_keys: u(&p["total_keys"]),
+        total_keys_reported: p["total_keys"].as_u64(),
+        keys_reported: p["keys"].is_array(),
         last_error: p["last_error"].as_str().map(String::from),
         base_url: p["base_url"].as_str().unwrap_or("").to_string(),
         type_name: s(&p["type"]),
@@ -74,13 +80,24 @@ pub(crate) fn parse_provider(p: &Value) -> ProviderView {
 }
 
 pub(crate) fn parse_status(v: Value) -> Snapshot {
-    let mut providers: Vec<ProviderView> = v["providers"]
-        .as_array()
-        .map(|a| a.iter().map(parse_provider).collect())
-        .unwrap_or_default();
+    let Some(rows) = v["providers"].as_array() else {
+        return Snapshot::err("Invalid Gateway admin/status providers array");
+    };
+    let mut names = std::collections::HashSet::new();
+    let mut providers = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(name) = row["name"].as_str().filter(|name| !name.trim().is_empty()) else {
+            return Snapshot::err("Invalid Gateway admin/status provider identity");
+        };
+        if !names.insert(name) {
+            return Snapshot::err("Duplicate Gateway admin/status provider identity");
+        }
+        providers.push(parse_provider(row));
+    }
     // DashMap 遍历顺序随机——按名称排序（大小写不敏感）保证 UI 稳定
     providers.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     Snapshot {
+        sample_started: None,
         ok: true,
         error: None,
         version: s(&v["version"]),
@@ -113,7 +130,8 @@ pub(crate) fn parse_model(m: &Value) -> ModelView {
         provider: s(&m["provider"]),
         overall_status: s(&m["overall_status"]),
         provider_status: s(&m["provider_status"]),
-        enabled: m["enabled"].as_bool().unwrap_or(true),
+        enabled: m["enabled"].as_bool().unwrap_or(false),
+        reported_enabled: m["enabled"].as_bool(),
         available_keys: u(&m["available_keys"]),
         supported_keys: u(&m["supported_keys"]),
         context_window: m["context_window"].as_u64(),
@@ -255,11 +273,75 @@ mod usage_total_tests {
     use serde_json::json;
 
     #[test]
+    fn model_enabled_requires_explicit_boolean_evidence() {
+        for raw in [json!({}), json!({"enabled":null}), json!({"enabled":"true"}), json!({"enabled":1})] {
+            let row = parse_model(&raw);
+            assert_eq!(row.reported_enabled, None);
+            assert!(!row.enabled);
+        }
+        for on in [false, true] {
+            let row = parse_model(&json!({"enabled":on}));
+            assert_eq!(row.reported_enabled, Some(on));
+            assert_eq!(row.enabled, on);
+        }
+    }
+
+    #[test]
     fn mixed_reported_and_estimated_tokens_are_not_double_counted() {
         let v = json!({"total_prompt_tokens": 90, "total_completion_tokens": 60,
                        "reported_tokens": 100, "estimated_tokens": 50});
         assert_eq!(parse_model_usage(&v).total_tokens, 150);
         assert_eq!(parse_summary(&v).total_tokens, 150);
+    }
+
+    #[test]
+    fn provider_key_evidence_distinguishes_missing_invalid_and_known_empty() {
+        // 缺失：total_keys 假零，但证据为 None / 未报告列表
+        let missing = parse_provider(&json!({"name": "a"}));
+        assert_eq!(missing.total_keys, 0);
+        assert_eq!(missing.total_keys_reported, None);
+        assert!(!missing.keys_reported);
+        // 非法类型同样未知，不冒充已知空
+        let invalid = parse_provider(&json!({"name": "b", "total_keys": "0", "keys": {}}));
+        assert_eq!(invalid.total_keys_reported, None);
+        assert!(!invalid.keys_reported);
+        // 已知空：明确 0 + 空数组
+        let known = parse_provider(&json!({"name": "c", "total_keys": 0, "keys": []}));
+        assert_eq!(known.total_keys_reported, Some(0));
+        assert!(known.keys_reported);
+    }
+
+    #[test]
+    fn reported_key_counts_distinguish_zero_missing_invalid_inconsistent_and_overflow() {
+        let counts = |providers: Value| parse_status(json!({"providers":providers})).reported_key_counts();
+        assert_eq!(counts(json!([])), ReportedKeyCounts {available:Some(0),total:Some(0)});
+        assert_eq!(counts(json!([{"name":"a","available_keys":0,"total_keys":0}])),
+            ReportedKeyCounts {available:Some(0),total:Some(0)});
+        let known = counts(json!([{"name":"a","available_keys":2,"total_keys":3},
+            {"name":"b","available_keys":2,"total_keys":6}]));
+        assert_eq!(known, ReportedKeyCounts {available:Some(4),total:Some(9)});
+        assert_eq!(known.ratio(), Some(4.0/9.0));
+        for bad in [json!(null), json!("0"), json!(-1), json!(0.5)] {
+            let c = counts(json!([{"name":"a","available_keys":bad,"total_keys":9}]));
+            assert_eq!(c, ReportedKeyCounts {available:None,total:Some(9)});
+            assert!(c.ratio().is_none());
+        }
+        assert_eq!(counts(json!([{"name":"a","available_keys":2}])),
+            ReportedKeyCounts {available:Some(2),total:None});
+        assert_eq!(counts(json!([{"name":"a","total_keys":3},{"name":"b","available_keys":2,"total_keys":6}])),
+            ReportedKeyCounts {available:None,total:Some(9)});
+        assert_eq!(counts(json!([{"name":"a","available_keys":4,"total_keys":3},
+            {"name":"b","available_keys":1,"total_keys":6}])),
+            ReportedKeyCounts {available:None,total:Some(9)});
+        assert_eq!(counts(json!([{"name":"a","available_keys":u64::MAX,"total_keys":u64::MAX},
+            {"name":"b","available_keys":1,"total_keys":1}])), ReportedKeyCounts::default());
+        assert!(counts(json!([])).ratio().is_none());
+        for invalid in [json!(null), json!({}), json!([null]), json!([{"name":" "}]),
+            json!([{"name":"a"},{"name":"a"}])] {
+            let snap = parse_status(json!({"providers":invalid}));
+            assert!(!snap.ok);
+            assert_eq!(snap.reported_key_counts(), ReportedKeyCounts::default());
+        }
     }
 
     #[test]

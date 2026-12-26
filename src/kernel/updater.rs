@@ -85,15 +85,34 @@ impl Channel {
     pub fn accepts(self, release: &Release) -> bool { self.key(release).is_some() }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoCoreTarget {
+    pub dir: PathBuf,
+    pub port: u16,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AutoCoreAttempt {
+    pub target: AutoCoreTarget,
+    pub tag: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub automatic: bool,
     pub experimental: bool,
     pub channel: Option<Channel>,
+    /// Deliberate opt-in scoped to one local Test deployment. Never inferred
+    /// from the legacy general-purpose automatic flag.
+    pub auto_core_test: Option<AutoCoreTarget>,
+    pub last_auto_core_attempt: Option<AutoCoreAttempt>,
 }
 impl Default for Preferences {
-    fn default() -> Self { Self { automatic: false, experimental: false, channel: None } }
+    fn default() -> Self {
+        Self { automatic: false, experimental: false, channel: None,
+            auto_core_test: None, last_auto_core_attempt: None }
+    }
 }
 impl Preferences {
     pub fn selected_channel(&self) -> Channel {
@@ -126,6 +145,31 @@ fn select(component: Component, releases: Vec<Release>, channel: Channel) -> Opt
     select_newer(component, &releases, channel, None)
 }
 
+fn verified_release_asset(component: Component, release: &Release) -> Option<(&Asset, String)> {
+    release.assets.iter().find_map(|asset| {
+        let expected = format!("https://github.com/sdbzd/{}/releases/download/{}/{}", component.repo(), release.tag_name, asset.name);
+        if !component.asset_matches(&asset.name) || !valid_segment(&asset.name) ||
+            asset.browser_download_url != expected || asset.size == 0 || asset.size > 256 * 1024 * 1024 { return None; }
+        verified_digest(asset).map(|sha256| (asset, sha256))
+    })
+}
+
+/// Read-only history for the already fetched public releases page; not an install source.
+pub fn verified_test_history(component: Component, releases: &[Release]) -> Vec<&Release> {
+    let mut rows: Vec<_> = releases.iter().filter_map(|release| {
+        let key = Channel::Test.key(release)?;
+        release.published_at.as_deref().filter(|date| !date.is_empty())?;
+        verified_release_asset(component, release)?;
+        Some((key, release))
+    }).collect();
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.published_at.cmp(&a.1.published_at)));
+    rows.into_iter().map(|(_, release)| release).collect()
+}
+
+pub fn is_installed_test_release(release: &Release, current: Option<&str>) -> bool {
+    Channel::Test.key(release).is_some_and(|key| current.and_then(version_key) == Some((Channel::Test, key)))
+}
+
 pub fn select_newer(component: Component, releases: &[Release], channel: Channel, current: Option<&str>) -> Option<Candidate> {
     // The user may deliberately change channels. Compare to the currently
     // installed version only within the selected channel, never across lanes.
@@ -135,21 +179,14 @@ pub fn select_newer(component: Component, releases: &[Release], channel: Channel
         comparable.is_none_or(|floor| key > floor).then_some((key, row))
     }).collect();
     eligible.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.published_at.cmp(&a.1.published_at)));
-    for (_, release) in eligible {
-        for asset in &release.assets {
-            let expected = format!("https://github.com/sdbzd/{}/releases/download/{}/{}", component.repo(), release.tag_name, asset.name);
-            if !component.asset_matches(&asset.name) || !valid_segment(&asset.name) ||
-                asset.browser_download_url != expected || asset.size == 0 || asset.size > 256 * 1024 * 1024 { continue; }
-            if let Some(sha256) = verified_digest(asset) {
-                return Some(Candidate { component, release: release.clone(), asset: asset.clone(), sha256 });
-            }
-        }
-    }
-    None
+    eligible.into_iter().find_map(|(_, release)| {
+        verified_release_asset(component, release).map(|(asset, sha256)|
+            Candidate { component, release: release.clone(), asset: asset.clone(), sha256 })
+    })
 }
 
 #[cfg(windows)]
-fn windows_powershell(script: &str) -> Result<Command, String> {
+pub(super) fn windows_powershell(script: &str) -> Result<Command, String> {
     use std::os::windows::process::CommandExt;
     let root = std::env::var_os("SystemRoot").filter(|v| !v.is_empty())
         .ok_or("Windows SystemRoot unavailable")?;
@@ -195,11 +232,75 @@ pub fn current_for_channel(component: Component, channel: Channel, core_version:
     version.filter(|v| version_key(v).is_some_and(|(lane, _)| lane == channel))
 }
 
+/// Ordinary replacement, unlike downloads, requires a fresh same-channel version.
+/// Explicit cross-channel replacement uses a different capability below.
+pub fn core_install_eligible(candidate: &Candidate, current: Option<&str>) -> bool {
+    let Some((channel, current)) = current.and_then(version_key) else { return false; };
+    candidate.component == Component::Core &&
+        channel.key(&candidate.release).is_some_and(|key| key > current) &&
+        Component::Core.asset_matches(&candidate.asset.name) &&
+        valid_segment(&candidate.asset.name) &&
+        verified_digest(&candidate.asset).as_deref() == Some(candidate.sha256.as_str()) &&
+        (1..=256 * 1024 * 1024).contains(&candidate.asset.size) &&
+        candidate.asset.browser_download_url == format!(
+            "https://github.com/sdbzd/agent-harbor/releases/download/{}/{}",
+            candidate.release.tag_name, candidate.asset.name)
+}
+
+/// Explicit manual Test ↔ Stable replacement only, to a published strictly
+/// newer full version in the user's selected target channel. Never automatic.
+pub fn core_cross_channel_eligible(candidate: &Candidate, current: Option<&str>, selected: Channel) -> bool {
+    let Some((installed, current)) = current.and_then(version_key) else { return false; };
+    if !matches!((installed, selected), (Channel::Test, Channel::Stable) | (Channel::Stable, Channel::Test)) ||
+        candidate.component != Component::Core ||
+        !selected.key(&candidate.release).is_some_and(|key| key > current) ||
+        !candidate.release.published_at.as_deref().is_some_and(|date| !date.is_empty())
+    { return false; }
+    // Revalidate the exact selected release asset, not a substituted Candidate.
+    let Some((asset, digest)) = verified_release_asset(Component::Core, &candidate.release) else { return false; };
+    asset.name == candidate.asset.name &&
+        asset.size == candidate.asset.size &&
+        asset.browser_download_url == candidate.asset.browser_download_url &&
+        asset.digest == candidate.asset.digest &&
+        digest == candidate.sha256 &&
+        candidate.release.assets.iter().filter(|a| a.name == asset.name).count() == 1
+}
+
+pub fn auto_core_test_eligible(
+    prefs: &Preferences, target: &AutoCoreTarget, candidate: &Candidate, current: Option<&str>,
+) -> bool {
+    if prefs.selected_channel() != Channel::Test || prefs.auto_core_test.as_ref() != Some(target)
+        || current.and_then(version_key).is_none_or(|(channel, _)| channel != Channel::Test) ||
+        !core_install_eligible(candidate, current)
+    { return false; }
+    let key = Channel::Test.key(&candidate.release).unwrap();
+    prefs.last_auto_core_attempt.as_ref()
+        .filter(|a| &a.target == target)
+        .and_then(|a| version_key(&a.tag))
+        .is_none_or(|(lane, last)| lane != Channel::Test || key > last)
+}
+
+pub const RELEASE_PAGE_SIZE: usize = 30;
+pub const MAX_HISTORY_PAGES: u8 = 10;
+
 pub fn discover(component: Component) -> Result<Vec<Release>, String> {
-    let url = format!("https://api.github.com/repos/sdbzd/{}/releases?per_page=30", component.repo());
+    let url = format!("https://api.github.com/repos/sdbzd/{}/releases?per_page={RELEASE_PAGE_SIZE}", component.repo());
+    discover_url(&url)
+}
+
+/// Later pages are for read-only history, never for the installer.
+pub fn discover_history_page(component: Component, page: u8) -> Result<Vec<Release>, String> {
+    if !(2..=MAX_HISTORY_PAGES).contains(&page) {
+        return Err("历史页码超出范围".into());
+    }
+    let url = format!("https://api.github.com/repos/sdbzd/{}/releases?per_page={RELEASE_PAGE_SIZE}&page={page}", component.repo());
+    discover_url(&url)
+}
+
+fn discover_url(url: &str) -> Result<Vec<Release>, String> {
     let json = powershell(
         "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; (Invoke-WebRequest -UseBasicParsing -Uri $env:HARBOR_UPDATE_URL -Headers @{'User-Agent'='Agent-Harbor-Console';'Accept'='application/vnd.github+json'} -TimeoutSec 25).Content",
-        &[("HARBOR_UPDATE_URL", &url)]
+        &[("HARBOR_UPDATE_URL", url)]
     )?;
     serde_json::from_str(json.trim_start_matches('\u{feff}').trim()).map_err(|e| e.to_string())
 }
@@ -269,6 +370,34 @@ mod tests {
         }
         assert!(!Preferences::default().automatic);
     }
+    #[test]
+    fn test_history_includes_installed_and_older_but_does_not_change_the_upgrade_pick() {
+        let old = release("v1.0.0-test.9", true, "2026-01-08");
+        let current = release("v1.0.0-test.10", true, "2026-01-01");
+        let next = release("v1.0.0-test.11", true, "2026-01-02");
+        let mut draft = release("v1.0.0-test.12", true, "2026-01-02");
+        draft.draft = true;
+        let mut no_digest = release("v1.0.0-test.13", true, "2026-01-02");
+        no_digest.assets[0].digest = None;
+        let mut unpublished = release("v1.0.0-test.14", true, "2026-01-02");
+        unpublished.published_at = None;
+        let mut unsafe_url = release("v1.0.0-test.15", true, "2026-01-02");
+        unsafe_url.assets[0].browser_download_url = "https://example.com/fag-console.exe".into();
+        let mut rows = vec![old, next, current, draft, no_digest, unsafe_url,
+            release("v1.0.0-preview.1", true, "2026-01-02"),
+            release("v1.0.0", false, "2026-01-02")];
+        let history = verified_test_history(Component::Console, &rows);
+        assert_eq!(history.iter().map(|row| row.tag_name.as_str()).collect::<Vec<_>>(),
+            ["v1.0.0-test.11", "v1.0.0-test.10", "v1.0.0-test.9"]);
+        assert!(is_installed_test_release(history[1], Some("1.0.0-test.10")));
+        assert!(!is_installed_test_release(history[1], Some("1.0.0-test.9")));
+        let pick = select_newer(Component::Console, &rows, Channel::Test, Some("1.0.0-test.10")).unwrap();
+        assert_eq!(pick.release.tag_name, "v1.0.0-test.11");
+        assert!(select_newer(Component::Console, &rows, Channel::Test, Some("1.0.0-test.11")).is_none());
+        rows.push(unpublished);
+        assert_eq!(verified_test_history(Component::Console, &rows).len(), 3);
+    }
+
     #[test]
     fn numeric_test_order_blocks_a_late_backfill_and_current_version() {
         let rows = vec![
@@ -527,6 +656,89 @@ mod core_discovery_tests {
             }],
             body: None,
         }
+    }
+
+    #[test]
+    fn direct_core_install_needs_a_newer_same_channel_identity_and_digest() {
+        let candidate = select_newer(Component::Core, &[release("v2.0.0-test.11")], Channel::Test, None).unwrap();
+        assert!(core_install_eligible(&candidate, Some("2.0.0-test.10")));
+        assert!(!core_install_eligible(&candidate, None));
+        assert!(!core_install_eligible(&candidate, Some("2.0.0-test.11")));
+        assert!(!core_install_eligible(&candidate, Some("2.0.0-test.12")));
+        assert!(!core_install_eligible(&candidate, Some("1.9.9-preview.8")));
+        let mut altered = candidate;
+        altered.sha256 = "0".repeat(64);
+        assert!(!core_install_eligible(&altered, Some("2.0.0-test.10")));
+    }
+
+    #[test]
+    fn explicit_cross_channel_is_strictly_newer_verified_and_never_auto() {
+        let mut stable = release("v0.3.2");
+        stable.published_at = Some("2026-12-23T00:00:00Z".into());
+        let candidate = select_newer(Component::Core, &[stable], Channel::Stable, None).unwrap();
+        assert!(core_cross_channel_eligible(&candidate, Some("0.3.2-test.9"), Channel::Stable));
+        assert!(core_cross_channel_eligible(&candidate, Some("v0.3.1-test.99"), Channel::Stable));
+        for current in [None, Some("garbage"), Some("0.3.3-test.1"),
+            Some("0.3.2"), Some("0.3.2-preview.9"), Some("0.3.2-rc.1")] {
+            assert!(!core_cross_channel_eligible(&candidate, current, Channel::Stable), "{current:?}");
+        }
+        assert!(!core_install_eligible(&candidate, Some("0.3.2-test.9")));
+        let mut test_release = release("v0.3.3-test.1");
+        test_release.published_at = Some("2026-12-23T00:00:00Z".into());
+        let test = select_newer(Component::Core, &[test_release], Channel::Test, None).unwrap();
+        assert!(core_cross_channel_eligible(&test, Some("0.3.2"), Channel::Test));
+        assert!(core_cross_channel_eligible(&test, Some("v0.3.2"), Channel::Test));
+        for current in [None, Some("garbage"), Some("0.3.3"), Some("0.3.4"),
+            Some("0.3.2-test.9"), Some("0.3.3-test.1"), Some("0.3.2-preview.9"), Some("0.3.2-rc.1")] {
+            assert!(!core_cross_channel_eligible(&test, current, Channel::Test), "{current:?}");
+        }
+        for wrong in [Channel::Stable, Channel::Preview] {
+            assert!(!core_cross_channel_eligible(&test, Some("0.3.2"), wrong));
+        }
+        assert!(!core_cross_channel_eligible(&candidate, Some("0.3.2-test.9"), Channel::Test));
+        assert!(!core_install_eligible(&test, Some("0.3.2")));
+        let target = AutoCoreTarget { dir: PathBuf::from("fixture"), port: 4321 };
+        let prefs = Preferences { channel: Some(Channel::Test), auto_core_test: Some(target.clone()), ..Preferences::default() };
+        assert!(!auto_core_test_eligible(&prefs, &target, &candidate, Some("0.3.2-test.9")));
+        assert!(!auto_core_test_eligible(&prefs, &target, &test, Some("0.3.2")));
+        assert!(auto_core_test_eligible(&prefs, &target, &test, Some("0.3.2-test.9")));
+        for (base, installed, selected) in [(&candidate, "0.3.2-test.9", Channel::Stable), (&test, "0.3.2", Channel::Test)] {
+            for tamper in 0..10 {
+                let mut bad = base.clone();
+                match tamper {
+                    0 => bad.component = Component::Console,
+                    1 => bad.release.draft = true,
+                    2 => bad.release.prerelease = !bad.release.prerelease,
+                    3 => bad.release.published_at = None,
+                    4 => bad.sha256 = "b".repeat(64),
+                    5 => bad.asset.size += 1,
+                    6 => bad.asset.browser_download_url = "https://example.invalid/asset.zip".into(),
+                    7 => bad.asset.digest = None,
+                    8 => bad.release.assets.clear(),
+                    9 => bad.release.assets.push(bad.asset.clone()),
+                    _ => unreachable!(),
+                }
+                assert!(!core_cross_channel_eligible(&bad, Some(installed), selected), "tamper {tamper}");
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_test_install_requires_explicit_bound_consent_and_remembers_attempts() {
+        let mut prefs: Preferences = serde_json::from_str(r#"{"automatic":true,"channel":"test"}"#).unwrap();
+        let target = AutoCoreTarget { dir: PathBuf::from("fixture"), port: 4321 };
+        let other = AutoCoreTarget { dir: PathBuf::from("other"), port: 4321 };
+        let candidate = select_newer(Component::Core, &[release("v2.0.0-test.11")], Channel::Test, None).unwrap();
+        let newer = select_newer(Component::Core, &[release("v2.0.0-test.12")], Channel::Test, None).unwrap();
+        assert!(!auto_core_test_eligible(&prefs, &target, &candidate, Some("2.0.0-test.10")));
+        prefs.auto_core_test = Some(target.clone());
+        assert!(auto_core_test_eligible(&prefs, &target, &candidate, Some("2.0.0-test.10")));
+        assert!(!auto_core_test_eligible(&prefs, &other, &candidate, Some("2.0.0-test.10")));
+        assert!(!auto_core_test_eligible(&prefs, &target, &candidate, Some("2.0.0-preview.1")));
+        prefs.last_auto_core_attempt = Some(AutoCoreAttempt { target: target.clone(), tag: candidate.release.tag_name.clone() });
+        let restored = serde_json::from_str::<Preferences>(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert!(!auto_core_test_eligible(&restored, &target, &candidate, Some("2.0.0-test.10")));
+        assert!(auto_core_test_eligible(&restored, &target, &newer, Some("2.0.0-test.10")));
     }
 
     #[test]

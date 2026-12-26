@@ -8,6 +8,10 @@ mod ready_marker;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod update_paint;
+#[cfg(all(not(windows), feature = "fixture-frame-export"))]
+compile_error!("fixture-frame-export is a Windows-only synthetic diagnostic");
+#[cfg(all(windows, feature = "fixture-frame-export"))]
+mod fixture_capture;
 
 // 内核层（纯逻辑，零 egui）。用 `pub use` 把旧路径原样保留，
 // 让 UI 文件在 Phase 1 一行都不用改：
@@ -123,13 +127,472 @@ impl Page {
     }
 }
 
+// Shared with the frame test so it inspects the actual label and paint, not a duplicate.
+fn show_pending_model_save(ui: &mut egui::Ui, state: &PendingModelSave) {
+    if state.pending {
+        egui::Panel::top("pending_model_gate_save").show_inside(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(i18n::t(UNSAVED_MODEL_GATE)).color(theme::AMBER)).wrap());
+        });
+    }
+}
+
+#[cfg(test)]
+mod pending_model_save_frame_tests {
+    use super::*;
+
+    fn count_banner(shape: &egui::Shape, clip: egui::Rect, expected: &str) -> usize {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == expected => {
+                assert!(!text.galley.elided, "warning must be fully present");
+                assert!(clip.intersects(text.galley.rect.translate(text.pos.to_vec2())));
+                for section in &text.galley.job.sections {
+                    let color = text.override_text_color.unwrap_or_else(|| {
+                        let color = section.format.color;
+                        if color == Color32::PLACEHOLDER { text.fallback_color } else { color }
+                    });
+                    assert_eq!(color, theme::AMBER);
+                }
+                1
+            }
+            egui::Shape::Vec(children) => children.iter().map(|child| count_banner(child, clip, expected)).sum(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn actual_headless_warning_survives_other_toasts_and_requires_fresh_save() {
+        for width in [860.0, 1280.0] {
+            let ctx = egui::Context::default();
+            let mut pending = PendingModelSave::default();
+            let expected = i18n::t(UNSAVED_MODEL_GATE);
+            let render = |pending: &PendingModelSave, unrelated_error: Option<&str>| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 600.0))),
+                    ..Default::default()
+                };
+                let frame = ctx.run_ui(input, |ui| {
+                    show_pending_model_save(ui, pending);
+                    if let Some(error) = unrelated_error { ui.colored_label(theme::RED, error); }
+                });
+                frame.shapes.iter().map(|shape| count_banner(&shape.shape, shape.clip_rect, expected)).sum::<usize>()
+            };
+            assert_eq!(render(&pending, Some("catalog refresh failed")), 0);
+            pending.mutation_started();
+            pending.mark_unsaved();
+            assert_eq!(render(&pending, Some("analytics failed")), 1);
+            let old = pending.ticket(false);
+            pending.mutation_started();
+            pending.apply(&ManualSaveReceipt { ticket: old, result: Ok(()) });
+            assert_eq!(render(&pending, Some("config failed")), 1);
+            let ticket = pending.ticket(false);
+            pending.apply(&ManualSaveReceipt { ticket, result: Err("missing success".into()) });
+            assert_eq!(render(&pending, None), 1);
+            pending.apply(&ManualSaveReceipt { ticket, result: Ok(()) });
+            assert_eq!(render(&pending, None), 0);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NoticeScope { Runtime, LocalFile }
+
+fn apply_operation_notice(toast: &mut Option<(String,Color32,Instant)>, en_dirty: &mut bool,
+    scope: NoticeScope, result: Result<String,String>) {
+    match result {
+        Ok(msg) => {
+            // Only an actual runtime operation receipt triggers the existing
+            // enabled-model/catalog refresh. Local file effects are unconfirmed.
+            if matches!(scope,NoticeScope::Runtime) { *en_dirty=true; }
+            *toast=Some((msg,if matches!(scope,NoticeScope::Runtime) {theme::GREEN} else {theme::AMBER},Instant::now()));
+        }
+        Err(error)=>*toast=Some((error,theme::RED,Instant::now())),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn local_file_notice_never_schedules_runtime_refresh_but_runtime_receipt_does() {
+    let mut toast=None;
+    let mut dirty=false;
+    apply_operation_notice(&mut toast,&mut dirty,NoticeScope::LocalFile,Ok("local".into()));
+    assert!(!dirty && toast.as_ref().unwrap().1==theme::AMBER);
+    apply_operation_notice(&mut toast,&mut dirty,NoticeScope::LocalFile,Err("local error".into()));
+    assert!(!dirty && toast.as_ref().unwrap().1==theme::RED);
+    apply_operation_notice(&mut toast,&mut dirty,NoticeScope::Runtime,Ok("remote receipt".into()));
+    assert!(dirty && toast.as_ref().unwrap().1==theme::GREEN);
+    apply_operation_notice(&mut toast,&mut dirty,NoticeScope::LocalFile,Ok("later local".into()));
+    assert!(dirty && toast.as_ref().unwrap().1==theme::AMBER);
+}
+
+const UNSAVED_MODEL_GATE: &str =
+    "已生效但未保存。检查写入权限后，在设置中重试保存，不要再次切换。";
+
+#[derive(Default)]
+struct PendingModelSave {
+    generation: u64,
+    pending: bool,
+}
+
+struct ManualSaveReceipt {
+    ticket: Option<u64>,
+    result: Result<(), String>,
+}
+
+impl PendingModelSave {
+    fn mutation_started(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+    fn mark_unsaved(&mut self) {
+        self.pending = true;
+    }
+    fn ticket(&self, model_op_busy: bool) -> Option<u64> {
+        (self.pending && !model_op_busy).then_some(self.generation)
+    }
+    fn apply(&mut self, receipt: &ManualSaveReceipt) {
+        if receipt.result.is_ok() && receipt.ticket == Some(self.generation) {
+            self.pending = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod pending_model_save_tests {
+    use super::*;
+
+    fn success(ticket: Option<u64>) -> ManualSaveReceipt {
+        ManualSaveReceipt { ticket, result: Ok(()) }
+    }
+
+    #[test]
+    fn older_or_inflight_save_cannot_clear_newer_or_unknown_mutation() {
+        let mut pending = PendingModelSave::default();
+        pending.mutation_started();
+        pending.mark_unsaved();
+        let older = pending.ticket(false);
+        pending.mutation_started();
+        pending.apply(&success(older));
+        assert!(pending.pending);
+        pending.apply(&success(pending.ticket(true)));
+        assert!(pending.pending);
+        pending.apply(&success(pending.ticket(false)));
+        assert!(!pending.pending);
+    }
+
+    #[test]
+    fn failed_or_unconfirmed_save_leaves_warning() {
+        let mut pending = PendingModelSave::default();
+        pending.mark_unsaved();
+        for error in ["success:false", "missing success"] {
+            pending.apply(&ManualSaveReceipt { ticket: pending.ticket(false), result: Err(error.into()) });
+            assert!(pending.pending);
+        }
+        pending.apply(&success(None));
+        assert!(pending.pending);
+    }
+
+    #[test]
+    fn changing_endpoint_disconnects_old_save_receipts() {
+        let (old_tx, old_rx) = std::sync::mpsc::channel::<ManualSaveReceipt>();
+        let (new_tx, new_rx) = std::sync::mpsc::channel::<ManualSaveReceipt>();
+        drop(old_rx);
+        let mut pending = PendingModelSave::default();
+        pending.mark_unsaved();
+        assert!(old_tx.send(success(pending.ticket(false))).is_err());
+        assert!(new_rx.try_recv().is_err());
+        assert!(pending.pending);
+        new_tx.send(success(pending.ticket(false))).unwrap_or_else(|_| panic!("new endpoint receiver dropped"));
+        pending.apply(&new_rx.try_recv().unwrap());
+        assert!(!pending.pending);
+    }
+}
+
+/// A Dashboard usage receipt cannot attest post-recovery freshness if its
+/// worker was already running when a valid management snapshot recovered.
+#[derive(Default)]
+struct UsageReceiptGate {
+    discard_inflight: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum UsageReceiptAction {
+    Apply,
+    Discard,
+    RefreshQueued,
+}
+
+impl UsageReceiptGate {
+    fn on_reconnect(&mut self, loading: bool) {
+        self.discard_inflight |= loading;
+    }
+
+    fn finish(&mut self, queued_refresh: bool) -> UsageReceiptAction {
+        let superseded = std::mem::take(&mut self.discard_inflight);
+        if queued_refresh {
+            UsageReceiptAction::RefreshQueued
+        } else if superseded {
+            UsageReceiptAction::Discard
+        } else {
+            UsageReceiptAction::Apply
+        }
+    }
+}
+
+#[cfg(test)]
+mod dashboard_usage_receipt_tests {
+    use super::*;
+
+    #[test]
+    fn dashboard_reconnect_discards_old_value_or_error_and_preserves_age() {
+        for receipt in [Ok(99u64), Err("pre-recovery timeout")] {
+            let mut gate = UsageReceiptGate::default();
+            let mut value = Some(1);
+            let mut loaded_at = Some(10);
+            let mut err = Some("last observed error");
+            gate.on_reconnect(true);
+            gate.on_reconnect(true);
+            let action = gate.finish(false);
+            // This is the same decision at App's receipt boundary; the old
+            // value/error would otherwise get applied to the displayed cache.
+            if action == UsageReceiptAction::Apply {
+                match receipt {
+                    Ok(v) => { value = Some(v); loaded_at = Some(100); err = None; }
+                    Err(e) => err = Some(e),
+                }
+            }
+            assert_eq!(action, UsageReceiptAction::Discard);
+            assert_eq!((value, loaded_at, err), (Some(1), Some(10), Some("last observed error")));
+            // The next post-recovery read, if the Dashboard is visible, can apply.
+            assert_eq!(gate.finish(false), UsageReceiptAction::Apply);
+        }
+    }
+
+    #[test]
+    fn dashboard_queued_range_refresh_supersedes_old_result_only_once() {
+        let mut gate = UsageReceiptGate::default();
+        gate.on_reconnect(true);
+        // A user already queued a range change or explicit refresh. Launch
+        // that one request; do not discard its successful eventual result.
+        assert_eq!(gate.finish(true), UsageReceiptAction::RefreshQueued);
+        assert_eq!(gate.finish(false), UsageReceiptAction::Apply);
+        // Existing non-recovery coalescing remains the same.
+        assert_eq!(gate.finish(true), UsageReceiptAction::RefreshQueued);
+        gate.on_reconnect(false);
+        assert_eq!(gate.finish(false), UsageReceiptAction::Apply);
+        // Address change resets the gate and disconnects the old receiver.
+        gate.on_reconnect(true);
+        gate = UsageReceiptGate::default();
+        assert_eq!(gate.finish(false), UsageReceiptAction::Apply);
+    }
+}
+
+/// The recent trace worker is serialized by begin(): each successful begin
+/// produces exactly one spawn_read receipt (including spawn/panic errors).
+/// An address change replaces the receiver and resets this gate; within one
+/// receiver, a superseded flag therefore identifies exactly the sole pending
+/// worker. Like the Dashboard gate, repeated recovery is idempotent.
+#[derive(Default)]
+struct TraceReceiptGate {
+    discard_inflight: bool,
+}
+
+type TraceReadResult = Result<(Vec<trace_page::RequestTrace>, usize), String>;
+
+impl TraceReceiptGate {
+    fn begin(&mut self, trace: &mut trace_page::TraceState) -> bool {
+        if trace.loading { return false; }
+        trace.loading = true;
+        trace.last_poll = Some(Instant::now());
+        true
+    }
+
+    fn on_reconnect(&mut self, trace: &mut trace_page::TraceState) {
+        self.discard_inflight |= trace.loading;
+        // Retry via the existing visible/unpaused polling path once the old
+        // worker drains. Do not spawn a concurrent or hidden-page read.
+        trace.last_poll = None;
+    }
+
+    fn finish(&mut self, trace: &mut trace_page::TraceState, result: TraceReadResult) {
+        if !trace.loading { return; }
+        trace.loading = false;
+        if std::mem::take(&mut self.discard_inflight) {
+            // A read started before recovery cannot attest current freshness,
+            // whether its old receipt contains data or an error.
+            return;
+        }
+        match result {
+            Ok((traces, total)) => trace.apply_traces(traces, total),
+            Err(e) => trace.err = Some(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod trace_reconnect_receipt_tests {
+    use super::*;
+
+    fn sample(id: &str) -> TraceReadResult {
+        Ok((vec![trace_page::RequestTrace {
+            request_id: id.into(),
+            ..Default::default()
+        }], 1))
+    }
+
+    #[test]
+    fn trace_reconnect_discards_old_value_or_error_at_actual_receipt_boundary() {
+        for stale in [sample("pre-recovery"), Err("pre-recovery timeout".into())] {
+            let mut trace = trace_page::TraceState::default();
+            let mut gate = TraceReceiptGate::default();
+            assert!(gate.begin(&mut trace));
+            gate.finish(&mut trace, sample("last-good"));
+            assert!(gate.begin(&mut trace));
+            gate.finish(&mut trace, Err("last observed error".into()));
+            let age = trace.last_success;
+            let prior_selected = trace.expanded.clone();
+
+            assert!(gate.begin(&mut trace));
+            gate.on_reconnect(&mut trace);
+            gate.on_reconnect(&mut trace); // Multiple recoveries, same worker.
+            assert!(trace.loading);
+            assert!(trace.last_poll.is_none());
+            assert!(!gate.begin(&mut trace)); // No duplicate/manual in-flight read.
+            gate.finish(&mut trace, stale);
+            assert!(!trace.loading);
+            assert!(trace.last_poll.is_none()); // Existing scheduler is now due.
+            assert_eq!(trace.last_success, age);
+            assert_eq!(trace.err.as_deref(), Some("last observed error"));
+            assert_eq!(trace.total, 1);
+            assert_eq!(trace.traces[0].request_id, "last-good");
+            assert_eq!(trace.expanded, prior_selected);
+
+            assert!(gate.begin(&mut trace)); // Existing post-recovery read.
+            assert!(trace.last_poll.is_some());
+            gate.finish(&mut trace, sample("fresh"));
+            assert!(trace.err.is_none());
+            assert_eq!(trace.traces[0].request_id, "fresh");
+            assert_eq!(trace.expanded, prior_selected); // Existing pin unchanged.
+        }
+    }
+
+    #[test]
+    fn trace_reconnect_never_starts_hidden_or_paused_work_and_target_reset_isolated() {
+        let mut trace = trace_page::TraceState::default();
+        let mut gate = TraceReceiptGate::default();
+        trace.paused = true;
+        trace.tab = 2;
+        gate.on_reconnect(&mut trace);
+        assert!(trace.paused);
+        assert_eq!(trace.tab, 2);
+        assert!(!trace.loading);
+        assert!(!gate.discard_inflight);
+        assert!(trace.last_poll.is_none());
+
+        // Recovery with no worker must not poison the next user-directed
+        // poll on an allowed tab while paused.
+        trace.tab = 1;
+        assert!(gate.begin(&mut trace));
+        gate.finish(&mut trace, sample("paused-manual"));
+        assert_eq!(trace.traces[0].request_id, "paused-manual");
+        let age = trace.last_success;
+        assert!(age.is_some());
+
+        // A pending manual read also drains without scheduling work itself.
+        assert!(gate.begin(&mut trace));
+        gate.on_reconnect(&mut trace);
+        gate.finish(&mut trace, sample("old"));
+        assert!(trace.paused);
+        assert_eq!(trace.tab, 1);
+        assert!(!trace.loading);
+        assert_eq!(trace.traces[0].request_id, "paused-manual");
+        assert_eq!(trace.last_success, age);
+        assert!(!gate.discard_inflight);
+
+        // invalidate() replaces the channel, state and gate together.
+        let (old_tx, old_rx) = std::sync::mpsc::channel::<TraceReadResult>();
+        assert!(gate.begin(&mut trace));
+        gate.on_reconnect(&mut trace);
+        drop(old_rx);
+        trace = trace_page::TraceState::default();
+        gate = TraceReceiptGate::default();
+        let (new_tx, new_rx) = std::sync::mpsc::channel::<TraceReadResult>();
+        assert!(old_tx.send(sample("old-target")).is_err());
+        assert!(new_rx.try_recv().is_err());
+        assert!(gate.begin(&mut trace));
+        new_tx.send(sample("new-target")).unwrap_or_else(|_| panic!("new target receiver dropped"));
+        gate.finish(&mut trace, new_rx.try_recv().unwrap_or_else(|_| panic!("missing new target receipt")));
+        assert_eq!(trace.traces[0].request_id, "new-target");
+        assert!(!trace.loading);
+        assert!(!trace.paused);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AutoCatalogStamp { generation: Option<u64>, serial: u64 }
+#[derive(Default)]
+struct AutoCatalogGate {
+    generation: Option<u64>,
+    serial: u64,
+    complete: bool,
+}
+impl AutoCatalogGate {
+    fn invalidate(&mut self) {
+        self.serial = self.serial.checked_add(1).expect("Auto catalog generation exhausted");
+        self.complete = false;
+    }
+    fn sync_owner(&mut self, generation: Option<u64>) -> bool {
+        if self.generation == generation { return false; }
+        self.generation = generation;
+        self.invalidate();
+        true
+    }
+    fn stamp(&self) -> AutoCatalogStamp {
+        AutoCatalogStamp { generation: self.generation, serial: self.serial }
+    }
+    fn accept(&mut self, stamp: AutoCatalogStamp, complete: bool) -> bool {
+        if stamp != self.stamp() { return false; }
+        self.complete = complete && stamp.generation.is_some();
+        true
+    }
+    fn ready(&self, owner: Option<u64>) -> bool {
+        self.complete && owner.is_some() && self.generation == owner
+    }
+}
+#[cfg(test)]
+mod auto_catalog_generation_tests {
+    use super::*;
+    #[test]
+    fn catalogue_receipt_cannot_cross_owned_replacement_or_reconnect() {
+        let mut gate = AutoCatalogGate::default();
+        assert!(gate.sync_owner(Some(1)));
+        let before = gate.stamp();
+        assert!(gate.accept(before, true));
+        assert!(gate.ready(Some(1)));
+        assert!(!gate.ready(Some(2)));
+        // Same address and deployment, replacement or rollback has a new handle.
+        assert!(gate.sync_owner(Some(2)));
+        assert!(!gate.accept(before, true));
+        assert!(!gate.ready(Some(2)));
+        let current = gate.stamp();
+        assert!(gate.accept(current, true));
+        assert!(gate.ready(Some(2)));
+        gate.invalidate();
+        assert!(!gate.accept(current, true)); // reconnect / explicit refresh
+        assert!(!gate.ready(Some(2)));
+        assert!(gate.sync_owner(None)); // busy, detached or failed transition
+        let no_owner = gate.stamp();
+        assert!(gate.accept(no_owner, true));
+        assert!(!gate.ready(None));
+        assert!(gate.sync_owner(Some(2)));
+        assert!(!gate.accept(no_owner, true));
+    }
+}
+
 struct App {
     #[cfg(windows)]
     update_paint: Option<update_paint::PaintReceipt>,
     repaint: kernel::repaint::Repaint,
     page: Page,
     titled: Option<Page>,
-    nav_collapsed: bool,
     snap_rx: Receiver<Snapshot>,
     heartbeat_rx: Receiver<gateway::Heartbeat>,
     cmd_tx: Sender<Cmd>,
@@ -143,11 +606,14 @@ struct App {
     detail_rx: Receiver<Result<serde_json::Value, String>>,
     picker_tx: Sender<keys_page::PickerMsg>,
     picker_rx: Receiver<keys_page::PickerMsg>,
-    models_tx: Sender<Result<Vec<ModelView>, String>>,
-    models_rx: Receiver<Result<Vec<ModelView>, String>>,
-    model_op_tx: Sender<Result<String, String>>,
-    model_op_rx: Receiver<Result<String, String>>,
+    models_tx: Sender<Result<(Vec<ModelView>, bool, AutoCatalogStamp), String>>,
+    models_rx: Receiver<Result<(Vec<ModelView>, bool, AutoCatalogStamp), String>>,
+    model_op_tx: Sender<Result<(String, gateway::GatePersistence), String>>,
+    model_op_rx: Receiver<Result<(String, gateway::GatePersistence), String>>,
     model_op_busy: bool,
+    pending_model_save: PendingModelSave,
+    manual_save_tx: Sender<ManualSaveReceipt>,
+    manual_save_rx: Receiver<ManualSaveReceipt>,
     analytics_tx: Sender<Result<AnalyticsView, String>>,
     analytics_rx: Receiver<Result<AnalyticsView, String>>,
     config_tx: Sender<Result<ConfigView, String>>,
@@ -167,6 +633,8 @@ struct App {
     diag_rx: Receiver<Result<serde_json::Value, String>>,
     strategy: Option<gateway::StrategyView>,
     strategy_loading: bool,
+    strategy_err: Option<String>,
+    strategy_write_busy: bool,
     usage_tx: Sender<Result<gateway::UsageView, String>>,
     usage_rx: Receiver<Result<gateway::UsageView, String>>,
     usage: Option<gateway::UsageView>,
@@ -174,6 +642,7 @@ struct App {
     usage_loaded_at: Option<Instant>,
     usage_loading: bool,
     usage_pending: bool,
+    usage_receipt_gate: UsageReceiptGate,
     usage_history: gateway::UsageHistory,
     fetch_attempts: HashMap<&'static str, Instant>,
     /// RTK 压缩累计统计（GET /admin/keys → rtk_totals）。harbor 0.3.0 起
@@ -185,8 +654,9 @@ struct App {
     heat_range: gateway::HeatRange,
     // ── 日志页（增量游标，GET /admin/logs）──
     logs_tx: Sender<Result<gateway::LogsView, String>>,
-    trace_rx: Receiver<Result<(Vec<trace_page::RequestTrace>, usize), String>>,
-    trace_tx: Sender<Result<(Vec<trace_page::RequestTrace>, usize), String>>,
+    trace_rx: Receiver<TraceReadResult>,
+    trace_tx: Sender<TraceReadResult>,
+    trace_receipt_gate: TraceReceiptGate,
     logs_rx: Receiver<Result<gateway::LogsView, String>>,
     logs: logs_page::LogsState,
     trace: trace_page::TraceState,
@@ -197,6 +667,7 @@ struct App {
     models_err: Option<String>,
     /// 上次发起模型清单拉取的时刻（用于定时静默刷新）
     models_refreshed_at: Option<Instant>,
+    auto_catalog_gate: AutoCatalogGate,
     /// 配置读写目录（`config.yaml` / `keys.yaml` 所在目录）。裸目录启动参数可改它。
     /// 所有写操作都必须走这里，**不能**用 `ConfigIo::default()` —— 那会绕过
     /// 「拿副本试点击」的安全阀，把测试点击写进线上配置。
@@ -211,7 +682,7 @@ struct App {
     exclude: Vec<String>,
     exclude_loaded: bool,
     exclude_mtime: Option<std::time::SystemTime>,
-    /// 读 `config.yaml` 失败的原因（只用于提示，不阻塞开关）
+    /// 文件不可验证时 Auto 状态未知，禁止本地写入。
     exclude_err: Option<String>,
     /// 启用集（/v1/models 的 data[].id）——模型页开关的唯一事实来源
     en: Fetcher<Vec<String>>,
@@ -249,6 +720,7 @@ struct App {
     // ── 可靠性页（分析 / 熔断 / 部署 / 尝试）──
     ana: Fetcher<gateway::AnalysisView>,
     circ: Fetcher<Vec<gateway::CircuitView>>,
+    circuit_action_rx: Option<Receiver<Result<(), String>>>,
     depl: Fetcher<Vec<gateway::DeploymentView>>,
     att: Fetcher<Vec<gateway::AttemptView>>,
     errs: Fetcher<Vec<gateway::ErrRow>>,
@@ -279,6 +751,7 @@ impl App {
             .find_map(|a| Page::from_arg(a))
             .unwrap_or(Page::Dashboard);
         let stt = kernel::store::settings::load();
+        theme::set_graphite(&ctx, stt.graphite());
         // One deployment directory for executable and local config, with explicit overrides first.
         let cfg_dir = args
             .iter().filter(|a| !a.contains("://"))
@@ -309,6 +782,7 @@ impl App {
         let (picker_tx, picker_rx) = std::sync::mpsc::channel();
         let (models_tx, models_rx) = std::sync::mpsc::channel();
         let (model_op_tx, model_op_rx) = std::sync::mpsc::channel();
+        let (manual_save_tx, manual_save_rx) = std::sync::mpsc::channel();
         let (analytics_tx, analytics_rx) = std::sync::mpsc::channel();
         let (config_tx, config_rx) = std::sync::mpsc::channel();
         let (strategy_tx, strategy_rx) = std::sync::mpsc::channel();
@@ -331,7 +805,6 @@ impl App {
             repaint: repaint.clone(),
             page: start_page,
             titled: None,
-            nav_collapsed: false,
             snap_rx,
             heartbeat_rx,
             cmd_tx,
@@ -350,6 +823,9 @@ impl App {
             model_op_tx,
             model_op_rx,
             model_op_busy: false,
+            pending_model_save: PendingModelSave::default(),
+            manual_save_tx,
+            manual_save_rx,
             analytics_tx,
             analytics_rx,
             config_tx,
@@ -372,14 +848,16 @@ impl App {
             usage_loaded_at: None,
             usage_loading: false,
             usage_pending: false,
+            usage_receipt_gate: UsageReceiptGate::default(),
             usage_history: gateway::UsageHistory::new(repaint.clone()),
             fetch_attempts: HashMap::new(),
             rtk: Fetcher::with_repaint(repaint.clone()),
             dash_range: gateway::DashboardRange::default(),
-            heat_range: gateway::HeatRange::default(),
+            heat_range: gateway::HeatRange::Month,
             logs_tx,
             trace_rx,
             trace_tx,
+            trace_receipt_gate: TraceReceiptGate::default(),
             logs_rx,
             logs: logs_page::LogsState::default(),
             trace: trace_page::TraceState::default(),
@@ -389,6 +867,7 @@ impl App {
             models_loading: false,
             models_err: None,
             models_refreshed_at: None,
+            auto_catalog_gate: AutoCatalogGate::default(),
             io: io.clone(),
             exclude: Vec::new(),
             exclude_loaded: false,
@@ -403,6 +882,8 @@ impl App {
             config_loading: false,
             strategy: None,
             strategy_loading: false,
+            strategy_err: None,
+            strategy_write_busy: false,
             conn_ok: false,
             conn_err: None,
             connection: ConnectionNotice::default(),
@@ -434,6 +915,7 @@ impl App {
             spui: strategy_page::StrategyUi::default(),
             ana: Fetcher::with_repaint(repaint.clone()),
             circ: Fetcher::with_repaint(repaint.clone()),
+            circuit_action_rx: None,
             depl: Fetcher::with_repaint(repaint.clone()),
             att: Fetcher::with_repaint(repaint.clone()),
             errs: Fetcher::with_repaint(repaint.clone()),
@@ -479,10 +961,10 @@ impl App {
     fn refresh_analytics_tab(&mut self) {
         match self.aui.tab {
             0 => {
-                self.spawn_usage();
                 self.usage_history.force_analytics(&self.base_url);
             }
             1 => self.tasks.force(&self.base_url, gateway::fetch_tasks),
+            4 => {}, // Context Inspector is manually refreshed only.
             _ => self.spawn_analytics(),
         }
     }
@@ -499,15 +981,36 @@ impl App {
         }
     }
 
+    fn reset_auto_catalog(&mut self) {
+        self.auto_catalog_gate.invalidate();
+        (self.models_tx, self.models_rx) = std::sync::mpsc::channel();
+        self.models_loading = false;
+        self.models_refreshed_at = None;
+        self.fetch_attempts.remove("models");
+        self.mui.clear_auto_confirmation();
+    }
+
+    fn sync_auto_catalog_owner(&mut self) {
+        if self.auto_catalog_gate.sync_owner(self.svc.auto_file_owner_generation()) {
+            self.kui.leave_local_editor();
+            self.rtu.leave_local_editor();
+            self.reset_auto_catalog();
+        }
+    }
+
     fn spawn_models(&mut self) {
+        self.sync_auto_catalog_owner();
         if self.models_loading { return; }
         self.fetch_attempts.insert("models", Instant::now());
         self.models_loading = true;
         self.models_err = None;
         self.models_refreshed_at = Some(Instant::now());
+        self.auto_catalog_gate.invalidate();
+        self.mui.clear_auto_confirmation();
+        let stamp = self.auto_catalog_gate.stamp();
         let tx = self.models_tx.clone();
         let base = self.base_url.clone();
-        self.spawn_read(tx, move || gateway::fetch_models(&base));
+        self.spawn_read(tx, move || gateway::fetch_models_with_auto_proof(&base).map(|(rows, complete)| (rows, complete, stamp)));
     }
 
     /// 自动路由排除名单的文件真值（按 mtime 缓存，一次点击只读一次）。
@@ -515,23 +1018,27 @@ impl App {
     /// 【不要改回 `self.config.exclude_models`】写下去的是 `config.yaml`，
     /// 而 `/admin/config` 给的是网关内存态，最多滞后 10s（watcher 重载周期）。
     /// 用内存态绑开关 → 点完弹回旧值 → 用户报「开关点不动」。
-    fn exclude_file(&mut self) -> Vec<String> {
+    fn exclude_file(&mut self) -> Option<Vec<String>> {
+        let port = config_io::auto_file_target_port(&self.base_url);
+        if port.is_none() || !self.svc.owned_core_target().is_some_and(|target| Some(target.port) == port)
+            || self.svc.dir.as_path() != self.io.dir()
+        {
+            self.exclude_loaded = false;
+            self.exclude_err = Some("Auto editing requires the selected Console-owned local Core".into());
+            return None;
+        }
         let mtime = std::fs::metadata(self.io.config_path())
-            .ok()
-            .and_then(|m| m.modified().ok());
+            .ok().and_then(|m| m.modified().ok());
         if !self.exclude_loaded || mtime != self.exclude_mtime {
-            match self.io.read_exclude_models() {
-                Ok(v) => self.exclude = v,
-                Err(e) => {
-                    // 读失败不清空已有名单：宁可显示上一次的文件真值，
-                    // 也不要让开关一夜之间全变成「开」。
-                    self.exclude_err = Some(e);
-                }
+            match self.io.read_exclude_models_for_target(&self.base_url) {
+                Ok(v) if mtime.is_some() => { self.exclude = v; self.exclude_err = None; }
+                Ok(_) => { self.exclude_err = Some("Unable to inspect local config.yaml".into()); }
+                Err(e) => { self.exclude_err = Some(e); }
             }
             self.exclude_mtime = mtime;
             self.exclude_loaded = true;
         }
-        self.exclude.clone()
+        self.exclude_err.is_none().then(|| self.exclude.clone())
     }
 
     fn spawn_analytics(&mut self) {
@@ -563,7 +1070,7 @@ impl App {
     }
 
     fn spawn_strategy(&mut self) {
-        if self.strategy_loading { return; }
+        if self.strategy_loading || self.strategy_write_busy { return; }
         self.fetch_attempts.insert("strategy", Instant::now());
         self.strategy_loading = true;
         let tx = self.strategy_tx.clone();
@@ -608,11 +1115,9 @@ impl App {
     }
 
     fn spawn_traces(&mut self) {
-        if self.trace.loading {
+        if !self.trace_receipt_gate.begin(&mut self.trace) {
             return;
         }
-        self.trace.loading = true;
-        self.trace.last_poll = Some(std::time::Instant::now());
         let tx = self.trace_tx.clone();
         let base = self.base_url.clone();
         self.spawn_read(tx, move || gateway::fetch_traces(&base, trace_page::TRACE_LIMIT));
@@ -620,11 +1125,13 @@ impl App {
 
     /// 应用策略调整（PUT /admin/routing/strategy）
     fn spawn_strategy_put(&mut self, body: serde_json::Value) {
+        if !self.conn_ok || self.strategy_loading || self.strategy_write_busy || self.strategy_err.is_some() || self.strategy.is_none() {
+            return;
+        }
+        self.strategy_write_busy = true;
         let tx = self.strategy_put_tx.clone();
         let base = self.base_url.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(gateway::put_strategy(&base, body));
-        });
+        self.spawn_read(tx, move || gateway::put_strategy(&base, body));
     }
 
     /// 诊断链路(㉖):只读重放路由判定
@@ -674,12 +1181,16 @@ impl App {
     /// Revalidate visible data after an interruption, without losing cached
     /// values, pending mutations, or the user's paused log/trace selections.
     fn refresh_after_reconnect(&mut self) {
+        self.kui.leave_local_editor();
+        self.rtu.leave_local_editor();
+        self.aui.reset_context_inspector();
         self.fetch_attempts.clear();
+        self.usage_receipt_gate.on_reconnect(self.usage_loading);
         self.usage_history.retry_now();
-        self.models_refreshed_at = None;
+        self.reset_auto_catalog();
         self.fb.last_attempt = None;
         self.logs.last_attempt = None;
-        self.trace.last_poll = None;
+        self.trace_receipt_gate.on_reconnect(&mut self.trace);
         self.en.retry_now();
         self.tasks.retry_now();
         self.rtk.retry_now();
@@ -699,6 +1210,7 @@ impl App {
 
     /// 换地址后清空所有缓存
     fn invalidate(&mut self) {
+        self.aui.reset_context_inspector();
         // A response already in flight for the previous gateway must never
         // populate the current gateway's state or clipboard.
         (self.act_tx, self.act_rx) = std::sync::mpsc::channel();
@@ -709,6 +1221,8 @@ impl App {
         (self.models_tx, self.models_rx) = std::sync::mpsc::channel();
         (self.model_op_tx, self.model_op_rx) = std::sync::mpsc::channel();
         self.model_op_busy = false;
+        (self.manual_save_tx, self.manual_save_rx) = std::sync::mpsc::channel();
+        self.pending_model_save = PendingModelSave::default();
         (self.analytics_tx, self.analytics_rx) = std::sync::mpsc::channel();
         (self.config_tx, self.config_rx) = std::sync::mpsc::channel();
         (self.strategy_tx, self.strategy_rx) = std::sync::mpsc::channel();
@@ -727,6 +1241,7 @@ impl App {
         self.last_ok_at = None;
         self.rtk.clear();
         self.trace = trace_page::TraceState::default();
+        self.trace_receipt_gate = TraceReceiptGate::default();
         self.live_flow = ui::live_flow_page::LiveUi::default();
         self.fb = strategy_page::FallbacksState::default();
         self.en.clear();
@@ -735,6 +1250,7 @@ impl App {
         self.sui.rules = None;
         self.sui.rules_draft.clear();
         self.sui.rules_loading = false;
+        self.sui.rules_failed = false;
         self.kui = {
             let mut keys = KeysUi::default();
             keys.io = self.io.clone();
@@ -747,25 +1263,30 @@ impl App {
         self.exclude_mtime = None;
         self.exclude.clear();
         self.exclude_err = None;
-        self.sui.fallback_editing = false;
-        self.sui.agent_editing = false;
-        self.sui.agent_models_draft.clear();
+        self.sui.leave_agent_editor();
         self.radar = ui::radar_page::RadarUi::default();
         self.models = None;
         self.models_loading = false;
         self.models_err = None;
         self.models_refreshed_at = None;
+        self.auto_catalog_gate.invalidate();
         self.analytics = None;
         self.analytics_loading = false;
+        self.aui.reset_metadata();
         self.config = None;
         self.config_loading = false;
         self.strategy = None;
         self.strategy_loading = false;
+        self.strategy_err = None;
+        self.strategy_write_busy = false;
+        self.spui.draft = None;
+        self.spui.active_preset = None;
         self.usage = None;
         self.usage_err = None;
         self.usage_loaded_at = None;
         self.usage_loading = false;
         self.usage_pending = false;
+        self.usage_receipt_gate = UsageReceiptGate::default();
         self.usage_history.clear();
         self.fetch_attempts.clear();
         self.logs.reset();
@@ -779,6 +1300,7 @@ impl App {
         self.pui.reset();
         self.ana.clear();
         self.circ.clear();
+        self.circuit_action_rx = None;
         self.depl.clear();
         self.att.clear();
         self.errs.clear();
@@ -798,14 +1320,24 @@ impl eframe::App for App {
     }
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.svc.core_install_busy() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         playground_page::tick(&ctx, &mut self.pui);
         self.sui.updater.tick(&ctx);
 
         // 后端服务存活：本地端口探测很便宜，但内部按 1.5s 节流，别每帧连一次
         let service_was_busy = self.svc.busy();
         self.svc.scan(false);
+        let auto_core_version = kernel::updater::fresh_core_version(
+            self.snapshot.as_deref().map(|s| s.version.as_str()),
+            self.conn_ok,
+            self.last_ok_at.map(|t| t.elapsed()),
+            Duration::from_secs(self.poll_secs.saturating_add(6)),
+        );
+        self.sui.updater.tick_core_auto(&ctx, auto_core_version, &mut self.svc);
         if self.svc.local {
-            ctx.request_repaint_after(Duration::from_millis(if self.svc.busy() || self.svc.starting.is_some() { 200 } else { 1500 }));
+            ctx.request_repaint_after(Duration::from_millis(if self.svc.busy() || self.svc.core_recovery_pending() || self.svc.starting.is_some() { 200 } else { 1500 }));
         }
         if let Some(result) = self.svc.msg.take() {
             // An outstanding status request may belong to the process before restart.
@@ -830,6 +1362,7 @@ impl eframe::App for App {
             self.connection.observe(&s);
             self.svc.observe_api(s.ok);
             if s.ok {
+                self.kui.observe_key_snapshot(&s);
                 let recovered = !self.conn_ok;
                 self.snapshot = Some(std::sync::Arc::new(s));
                 self.conn_ok = true;
@@ -859,18 +1392,28 @@ impl eframe::App for App {
         while let Ok(r) = self.strategy_rx.try_recv() {
             self.strategy_loading = false;
             match r {
-                Ok(v) => self.strategy = Some(v),
-                Err(e) => self.toast = Some((e, theme::RED, Instant::now())),
+                Ok(v) => {
+                    self.spui.accept_refresh(self.strategy.as_ref(), &v);
+                    self.strategy = Some(v);
+                    self.strategy_err = None;
+                }
+                Err(e) => {
+                    self.spui.draft = None;
+                    self.strategy_err = Some(e.clone());
+                    self.toast = Some((e, theme::RED, Instant::now()));
+                }
             }
         }
         while let Ok(r) = self.strategy_put_rx.try_recv() {
+            self.strategy_write_busy = false;
             match r {
-                Ok(_) => {
-                    self.toast = Some((i18n::t("策略已应用").into(), theme::GREEN, Instant::now()));
-                    self.spawn_strategy();
+                Ok(_) => self.toast = Some((i18n::t("策略已应用").into(), theme::GREEN, Instant::now())),
+                Err(e) => {
+                    self.strategy_err = Some(e.clone());
+                    self.toast = Some((e, theme::RED, Instant::now()));
                 }
-                Err(e) => self.toast = Some((e, theme::RED, Instant::now())),
             }
+            self.spawn_strategy();
         }
         while let Ok(r) = self.fb_rx.try_recv() {
             self.fb.loading = false;
@@ -924,11 +1467,28 @@ impl eframe::App for App {
                 }
             }
         }
+        if let Some(result) = self.kui.poll_key_switch() {
+            if let Some(snapshot) = self.snapshot.as_deref() {
+                self.kui.observe_key_snapshot(snapshot);
+            }
+            self.toast = Some(match result {
+                Ok((msg, color)) => (msg, color, Instant::now()),
+                Err(msg) => (msg, theme::RED, Instant::now()),
+            });
+            // Refresh even on rejection; the server may have acted before a transport or disk error.
+            let _ = self.cmd_tx.send(Cmd::Refresh);
+            (self.models_tx, self.models_rx) = std::sync::mpsc::channel();
+            self.models_loading = false;
+            self.spawn_models();
+        }
         while let Ok(r) = self.act_rx.try_recv() {
-            match r {
-                Ok(msg) => {
-                    self.toast = Some((msg, theme::GREEN, Instant::now()));
-                    // 写操作已落地：重拉模型清单与启用集，开关与网关真实状态一致
+            apply_operation_notice(&mut self.toast,&mut self.en_dirty,NoticeScope::Runtime,r);
+        }
+        while let Ok(receipt) = self.manual_save_rx.try_recv() {
+            self.pending_model_save.apply(&receipt);
+            match receipt.result {
+                Ok(()) => {
+                    self.toast = Some((i18n::t("网关已确认状态落盘").into(), theme::GREEN, Instant::now()));
                     self.en_dirty = true;
                 }
                 Err(e) => self.toast = Some((e, theme::RED, Instant::now())),
@@ -936,15 +1496,9 @@ impl eframe::App for App {
         }
         // R49 规则库拉取结果落地
         while let Ok(r) = self.rules_rx.try_recv() {
-            match r {
-                Ok(v) => {
-                    self.sui.rules = Some(v);
-                    // 数据刷新后草稿作废（避免编辑残留指向旧值）
-                    self.sui.rules_draft.clear();
-                }
-                Err(e) => self.toast = Some((e, theme::RED, Instant::now())),
+            if let Err(e) = self.sui.finish_rules(r) {
+                self.toast = Some((e, theme::RED, Instant::now()));
             }
-            self.sui.rules_loading = false;
         }
         // 写操作落地后重拉启用集，保证开关与网关真实状态一致
         if self.en_dirty {
@@ -1035,7 +1589,11 @@ impl eframe::App for App {
         while let Ok(r) = self.model_op_rx.try_recv() {
             self.model_op_busy = false;
             self.toast = Some(match r {
-                Ok(msg) => (msg, theme::GREEN, Instant::now()),
+                Ok((msg, gateway::GatePersistence::AppliedNotSaved)) => {
+                    self.pending_model_save.mark_unsaved();
+                    (format!("{} · {}", msg, i18n::t(UNSAVED_MODEL_GATE)), theme::AMBER, Instant::now())
+                }
+                Ok((msg, _)) => (msg, theme::GREEN, Instant::now()),
                 Err(e) => (e, theme::RED, Instant::now()),
             });
             // A pre-mutation request cannot be used to confirm the new state.
@@ -1044,18 +1602,23 @@ impl eframe::App for App {
             self.spawn_models();
             self.en.force(&self.base_url, gateway::fetch_enabled_models);
         }
+        self.sync_auto_catalog_owner();
         while let Ok(r) = self.models_rx.try_recv() {
             self.models_loading = false;
             match r {
-                Ok(v) => { self.models = Some(std::sync::Arc::new(v)); self.models_err = None; }
+                Ok((v, complete, stamp)) => {
+                    if self.auto_catalog_gate.accept(stamp, complete) {
+                        self.models = Some(std::sync::Arc::new(v)); self.models_err = None;
+                    }
+                }
                 Err(e) => self.models_err = Some(e),
             }
         }
         while let Ok(r) = self.analytics_rx.try_recv() {
             self.analytics_loading = false;
             match r {
-                Ok(v) => self.analytics = Some(v),
-                Err(e) => self.toast = Some((e, theme::RED, Instant::now())),
+                Ok(v) => { self.analytics = Some(v); self.aui.metadata_loaded(); }
+                Err(e) => { self.aui.metadata_failed(e.clone()); self.toast = Some((e, theme::RED, Instant::now())); }
             }
         }
         while let Ok(r) = self.config_rx.try_recv() {
@@ -1067,9 +1630,18 @@ impl eframe::App for App {
         }
         while let Ok(r) = self.usage_rx.try_recv() {
             self.usage_loading = false;
-            if self.usage_pending {
-                self.spawn_usage();
-                continue;
+            match self.usage_receipt_gate.finish(self.usage_pending) {
+                UsageReceiptAction::RefreshQueued => {
+                    self.spawn_usage();
+                    continue;
+                }
+                UsageReceiptAction::Discard => {
+                    // Recovery already made the read due. Leave the last
+                    // confirmed data/error/age unchanged; visible Dashboard
+                    // polling will start the next read, not a hidden page.
+                    continue;
+                }
+                UsageReceiptAction::Apply => {}
             }
             match r {
                 Ok(v) => {
@@ -1101,13 +1673,7 @@ impl eframe::App for App {
             }
         }
         while let Ok(r) = self.trace_rx.try_recv() {
-            self.trace.loading = false;
-            match r {
-                Ok((traces, total)) => {
-                    self.trace.apply_traces(traces, total);
-                }
-                Err(e) => self.trace.err = Some(e),
-            }
+            self.trace_receipt_gate.finish(&mut self.trace, r);
         }
 
         // ── Fetcher 数据落地 ──
@@ -1123,6 +1689,22 @@ impl eframe::App for App {
         }
         self.ana.poll();
         self.circ.poll();
+        if let Some(rx) = &self.circuit_action_rx {
+            let result = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("Circuit operation result unknown; refresh before retrying".into())),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                self.circuit_action_rx = None;
+                self.toast = Some(match result {
+                    Ok(()) => (i18n::t("熔断器已更新").into(), theme::GREEN, Instant::now()),
+                    Err(e) => (e, theme::RED, Instant::now()),
+                });
+                // This read is requested only after the mutation result.
+                self.circ.force(&self.base_url, gateway::fetch_circuits);
+            }
+        }
         self.en.poll();
         self.tasks.poll();
         self.depl.poll();
@@ -1151,10 +1733,10 @@ impl eframe::App for App {
                 Page::Analytics => {
                     match self.aui.tab {
                         0 => {
-                            if !self.usage_loading && self.fetch_due("usage", 30) { self.spawn_usage(); }
                             self.usage_history.ensure_analytics(&self.base_url);
                         }
                         1 => { self.tasks.ensure(&self.base_url, gateway::fetch_tasks); }
+                        4 => {} // No automatic context diagnostic request.
                         _ => {
                             if !self.analytics_loading && self.fetch_due("analytics", 30) { self.spawn_analytics(); }
                         }
@@ -1170,6 +1752,9 @@ impl eframe::App for App {
                     self.circ.ensure(&self.base_url, gateway::fetch_circuits);
                     if !self.usage_loading && self.fetch_due("usage", 30) { self.spawn_usage(); }
                     self.usage_history.ensure_dashboard(&self.base_url, self.heat_range);
+                    if self.dash_range == gateway::DashboardRange::Day && self.heat_range != gateway::HeatRange::Day {
+                        self.usage_history.hours.ensure(&self.base_url,gateway::fetch_usage_hours);
+                    }
                 }
                 Page::Reliability => {
                     let base = self.base_url.clone();
@@ -1183,7 +1768,7 @@ impl eframe::App for App {
                         }
                     }
                 }
-                Page::Routes => {
+                Page::Routes if !self.rtu.local_editor_active() => {
                     let base = self.base_url.clone();
                     self.rt.ensure(&base, gateway::fetch_routes);
                     self.rtg.ensure(&base, gateway::fetch_groups);
@@ -1225,230 +1810,88 @@ impl eframe::App for App {
             }
         }
 
-        // ── 窗口标题随页面 ──
+        // The navigation indicator describes authenticated /admin/status data,
+        // not inference success, a public heartbeat, or a fresh page cache.
+        let status_age = self.last_ok_at.map(|t| t.elapsed());
+        let fresh_for = Duration::from_secs(self.poll_secs.saturating_add(6));
+        if let Some(age) = status_age.filter(|age| self.conn_ok && *age < fresh_for) {
+            // One wake when the display becomes stale, even if the remote poller stalls.
+            ctx.request_repaint_after(fresh_for - age + Duration::from_millis(1));
+        }
+        let status = ToolbarStatus::current(self.conn_ok, status_age, fresh_for, &self.connection);
+        let alerts = provider_alerts(self.snapshot.as_deref(), self.conn_ok && status_age.is_some_and(|age| age < fresh_for));
+        let nav = show_navigation(ui, self.page, &status, alerts);
+        if let Some(page) = nav.page {
+            self.page = page;
+            if page == Page::Analytics {
+                self.aui.tab = 0;
+            }
+        }
+        if nav.change_language {
+            let next = i18n::lang().next();
+            i18n::set_lang(next);
+            let _ = kernel::store::settings::save_lang(next);
+            ctx.request_repaint();
+        }
+        if nav.inspect_connection {
+            self.connection.open = true;
+        }
+        if nav.refresh {
+            let _ = self.cmd_tx.send(Cmd::Refresh);
+            match self.page {
+                Page::Dashboard => {
+                    self.spawn_usage();
+                    self.usage_history.force_dashboard(&self.base_url, self.heat_range);
+                    if self.dash_range == gateway::DashboardRange::Day && self.heat_range != gateway::HeatRange::Day {
+                        self.usage_history.hours.force(&self.base_url,gateway::fetch_usage_hours);
+                    }
+                    self.spawn_rtk();
+                    self.circ.force(&self.base_url, gateway::fetch_circuits);
+                }
+                Page::Radar => self.radar.refresh(&self.base_url),
+                Page::Models => {
+                    self.spawn_models();
+                    let base = self.base_url.clone();
+                    self.en.force(&base, gateway::fetch_enabled_models);
+                }
+                Page::Analytics => self.refresh_analytics_tab(),
+                Page::Logs => self.spawn_logs(true),
+                Page::Trace if self.trace.tab != 2 => self.spawn_traces(),
+                Page::Settings => self.spawn_config(),
+                Page::Strategy => self.spawn_strategy(),
+                Page::Reliability => self.refresh_reliability_tab(),
+                Page::Routes if !self.rtu.local_editor_active() => {
+                    let base = self.base_url.clone();
+                    self.rt.force(&base, gateway::fetch_routes);
+                    self.rtg.force(&base, gateway::fetch_groups);
+                    self.hot.force(&base, gateway::fetch_hot_reload);
+                    self.circ.force(&base, gateway::fetch_circuits);
+                }
+                Page::Metadata => {
+                    let base = self.base_url.clone();
+                    self.mdm.force(&base, gateway::fetch_meta_models);
+                    self.mds.force(&base, gateway::fetch_sync);
+                    self.mdf.force(&base, gateway::fetch_families);
+                }
+                _ => {}
+            }
+        }
         if self.titled != Some(self.page) {
             self.titled = Some(self.page);
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
                 "Agent Harbor Console — {}",
-                self.page.label()
+                nav_label(self.page)
             )));
         }
 
-        // ── 顶栏 ──
-        let narrow = ui.available_width() < 1080.0;
-        let show_sidebar = !narrow && !self.nav_collapsed;
-        egui::Panel::top("navbar")
-            .exact_size(46.0)
-            .frame(
-                Frame::new()
-                    .fill(theme::CARD)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                    .inner_margin(Margin::symmetric(16, 4)),
-            )
-            .show_inside(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if !narrow {
-                        if ui.button(if self.nav_collapsed { "»" } else { "«" })
-                            .on_hover_text(i18n::t("切换侧栏")).clicked() {
-                            self.nav_collapsed = !self.nav_collapsed;
-                        }
-                    }
-                    ui.label(RichText::new("Agent Harbor").size(15.0).strong());
-                    ui.add_space(8.0);
-                    if !show_sidebar {
-                        egui::ComboBox::from_id_salt("compact_navigation")
-                            .selected_text(self.page.label())
-                            .width(140.0)
-                            .show_ui(ui, |ui| {
-                                for (group, pages) in navigation_groups() {
-                                    ui.label(RichText::new(i18n::t(group)).small().color(theme::TEXT_MUTED));
-                                    for &p in *pages {
-                                        ui.selectable_value(&mut self.page, p, p.label());
-                                    }
-                                    ui.separator();
-                                }
-                            });
-                    } else {
-                        ui.label(RichText::new(self.page.label()).color(theme::TEXT_MUTED));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // 语言切换：按钮上写的是「另一种语言」，点一下立即切换并落盘。
-                        // 只有这一个控制点 —— 不另设「语言设置」页。
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new(i18n::lang().label()).small())
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::new(1.0_f32, theme::BORDER)),
-                            )
-                            .on_hover_text(i18n::t("切换语言 / Switch language"))
-                            .clicked()
-                        {
-                            let next = i18n::lang().next();
-                            i18n::set_lang(next);
-                            let _ = kernel::store::settings::save_lang(next);
-                            ui.ctx().request_repaint();
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new(i18n::t("刷新")).small())
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE),
-                            )
-                            .clicked()
-                        {
-                            let _ = self.cmd_tx.send(Cmd::Refresh);
-                            match self.page {
-                                Page::Dashboard => {
-                                    self.spawn_usage();
-                                    self.usage_history.force_dashboard(&self.base_url, self.heat_range);
-                                    self.spawn_rtk();
-                                    self.circ.force(&self.base_url, gateway::fetch_circuits);
-                                }
-                                Page::Radar => self.radar.refresh(&self.base_url),
-                                Page::Models => {
-                                    self.spawn_models();
-                                    let base = self.base_url.clone();
-                                    self.en.force(&base, gateway::fetch_enabled_models);
-                                }
-                                Page::Analytics => self.refresh_analytics_tab(),
-                                Page::Logs => self.spawn_logs(true),
-                                Page::Trace if self.trace.tab != 2 => self.spawn_traces(),
-                                Page::Settings => self.spawn_config(),
-                                Page::Strategy => self.spawn_strategy(),
-                                Page::Reliability => self.refresh_reliability_tab(),
-                                Page::Routes => {
-                                    let base = self.base_url.clone();
-                                    self.rt.force(&base, gateway::fetch_routes);
-                                    self.rtg.force(&base, gateway::fetch_groups);
-                                    self.hot.force(&base, gateway::fetch_hot_reload);
-                                    self.circ.force(&base, gateway::fetch_circuits);
-                                }
-                                Page::Metadata => {
-                                    let base = self.base_url.clone();
-                                    self.mdm.force(&base, gateway::fetch_meta_models);
-                                    self.mds.force(&base, gateway::fetch_sync);
-                                    self.mdf.force(&base, gateway::fetch_families);
-                                }
-                                _ => {}
-                            }
-                        }
-                        if self.conn_ok {
-                            theme::dot(ui, theme::GREEN, 4.0);
-                            let ver = self
-                                .snapshot
-                                .as_ref()
-                                .map(|s| s.version.as_str())
-                                .unwrap_or("?");
-                            ui.label(
-                                RichText::new(i18n::tf(
-                                    i18n::t("已连接 v{} · 每 {}s"),
-                                    &[&ver, &self.poll_secs],
-                                ))
-                                .small()
-                                .color(theme::TEXT_MUTED),
-                            );
-                        } else {
-                            let (label, color) = self.connection.label();
-                            theme::dot(ui, color, 4.0);
-                            if ui.link(RichText::new(label).small().color(color)).clicked() {
-                                self.connection.open = true;
-                            }
-                        }
-                    });
-                });
-            });
-
-        // ── 状态栏（底部）──
-        // 类似 Windows 窗口状态栏：左侧连接状态，中间操作提示，右侧页面 / 版本 / 轮询间隔。
-        egui::Panel::bottom("statusbar")
-            .exact_size(26.0)
-            .frame(
-                Frame::new()
-                    .fill(theme::CARD)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                    .inner_margin(Margin::symmetric(16, 4)),
-            )
-            .show_inside(ui, |ui| {
-                ui.horizontal(|ui| {
-                    // 左：连接状态 + 网关地址
-                    if self.conn_ok {
-                        theme::dot(ui, theme::GREEN, 3.5);
-                        ui.label(
-                            RichText::new(i18n::t("已连接"))
-                                .size(11.0)
-                                .color(theme::TEXT_MUTED),
-                        );
-                    } else {
-                        let (label, color) = self.connection.label();
-                        theme::dot(ui, color, 3.5);
-                        ui.label(RichText::new(label).size(11.0).color(color));
-                    }
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(&self.base_url)
-                            .size(11.0)
-                            .monospace()
-                            .color(theme::TEXT_MUTED),
-                    );
-                    ui.add_space(10.0);
-                    ui.label(RichText::new("│").size(11.0).color(theme::BORDER));
-
-                    // 右：页面 · 版本 · 轮询间隔
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(i18n::tf("{} · v{} · 每 {}s", &[&self.page.label(), &self.snapshot
-                                    .as_ref()
-                                    .map(|s| s.version.as_str())
-                                    .unwrap_or("?"), &self.poll_secs]))
-                            .size(11.0)
-                            .color(theme::TEXT_MUTED),
-                        );
-                        ui.add_space(10.0);
-                        // 中：操作状态 / 提示（上一次操作的结果，常驻）
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            match &self.toast {
-                                Some((msg, color, _)) => {
-                                    theme::dot(ui, *color, 3.5);
-                                    ui.add(
-                                        egui::Label::new(RichText::new(msg).size(11.0).color(*color))
-                                            .truncate(),
-                                    );
-                                }
-                                None => {
-                                    ui.label(
-                                        RichText::new(i18n::t("就绪"))
-                                            .size(11.0)
-                                            .color(theme::TEXT_MUTED),
-                                    );
-                                }
-                            }
-                        });
-                    });
-                });
-            });
-
-        // ── 分组导航：宽屏固定侧栏，窄屏仅保留顶部下拉，不挤压数据表 ──
-        if show_sidebar {
-            egui::Panel::left("workspace_navigation")
-                .exact_size(188.0)
-                .frame(Frame::new()
-                    .fill(theme::SIDEBAR)
-                    .stroke(Stroke::new(1.0, theme::BORDER))
-                    .inner_margin(Margin::symmetric(10, 10)))
-                .show_inside(ui, |ui| {
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        for (group, pages) in navigation_groups() {
-                            ui.add_space(6.0);
-                            ui.label(RichText::new(i18n::t(group)).size(11.0).color(theme::TEXT_MUTED));
-                            ui.add_space(3.0);
-                            for &p in *pages {
-                                if nav_item(ui, p, self.page == p) { self.page = p; }
-                            }
-                            ui.add_space(5.0);
-                        }
-                    });
-                });
-        }
+        show_pending_model_save(ui, &self.pending_model_save);
+        show_footer(
+            ui,
+            &self.base_url,
+            self.snapshot.as_ref().map(|s| s.version.as_str()),
+            self.poll_secs,
+            self.toast.as_ref().map(|(msg, color, _)| (msg.as_str(), *color)),
+        );
 
         // A dismissible connection window is independent of page navigation.
         if !self.conn_ok {
@@ -1459,6 +1902,10 @@ impl eframe::App for App {
             let (label, _) = self.connection.label();
             keys_page::offline_banner(ui, label, self.conn_err.as_deref().unwrap_or(i18n::t("等待首次响应")), age);
         }
+        // File-only drafts never survive leaving the explicit Keys editor.
+        if self.page != Page::Keys { self.kui.leave_local_editor(); }
+        if self.page != Page::Routes { self.rtu.leave_local_editor(); }
+        if self.page != Page::Settings { self.sui.leave_agent_editor(); }
         // Without any validated snapshot, do not render invented zero counts
         // or enable runtime operations. Offline configuration remains accessible.
         if self.snapshot.is_none() && !self.page.file_backed() && self.page != Page::Radar {
@@ -1480,34 +1927,32 @@ impl eframe::App for App {
                 match ui::radar_page::show(ui, &mut self.radar, self.conn_ok, busy) {
                     R::None => {}
                     R::Refresh => self.radar.refresh(&self.base_url),
-                    R::Draft { id, adapter } => {
-                        self.kui.reload();
-                        self.kui.add_provider = Some(keys_page::AddProvider::radar_draft(&id, &adapter));
-                    }
-                    R::AddKey(name) => {
-                        self.kui.reload();
-                        if self.kui.prov_enabled.contains_key(&name) {
-                            self.kui.focus_provider(&name);
-                            self.kui.adding = Some(keys_page::AddKey { provider: name, key: String::new(), tier_paid: false });
-                            self.page = Page::Keys;
+                    R::OpenKeysForLocalConfig => {
+                        // A selected gateway Radar row cannot select a local
+                        // provider or credential file by coincidence of name.
+                        self.kui.leave_local_editor();
+                        self.kui.search.clear();
+                        self.kui.filter = 0;
+                        self.page = Page::Keys;
+                        self.toast = Some((if i18n::is_zh() {
+                            "请点击“编辑本地配置文件”，核对目录后重新选择渠道。".into()
                         } else {
-                            self.toast = Some((i18n::t("渠道尚未出现在本地配置，请核对部署目录").into(), theme::RED, Instant::now()));
-                        }
+                            "Open Edit local configuration files, verify the directory and reselect the provider.".into()
+                        }, theme::AMBER, Instant::now()));
                     }
                     R::ManageKeys(name) => {
+                        self.kui.leave_local_editor();
                         self.kui.focus_provider(&name);
                         self.page = Page::Keys;
                     }
-                    R::DiscoverModels(name) => {
-                        keys_page::open_picker(&mut self.kui, &self.base_url, &name, &self.picker_tx);
-                    }
-                    R::ManageModels(name) => {
+                    R::ManageModels(name) if self.conn_ok && self.radar.data.err.is_none() && !self.radar.data.loading => {
                         self.mui.provider = Some(name.clone());
                         self.mui.search = name;
                         self.mui.filter = 0;
                         self.page = Page::Models;
                         self.spawn_models();
                     }
+                    R::ManageModels(_) => {}
                 }
             }
             Page::Dashboard => {
@@ -1515,7 +1960,10 @@ impl eframe::App for App {
                 if self.conn_ok {
                     self.rtk.ensure(&self.base_url, gateway::fetch_rtk);
                 }
-                let (refresh, range_changed, heat_changed) = dashboard_page::show(
+                let live_preview = if self.conn_ok {
+                    self.live_flow.dashboard_preview(ui.ctx(), &self.base_url)
+                } else { None };
+                let (refresh, range_changed, heat_changed) = dashboard_page::show_with_live(
                     ui,
                     &snap,
                     self.usage.as_ref(),
@@ -1528,15 +1976,22 @@ impl eframe::App for App {
                     &mut self.dash_range,
                     &mut self.heat_range,
                     self.rtk.value.as_ref().and_then(|v| v.as_ref()),
+                    live_preview,
                 );
                 if refresh || range_changed { self.spawn_usage(); }
                 if refresh {
                     let _ = self.cmd_tx.send(Cmd::Refresh);
                     self.usage_history.force_dashboard(&self.base_url, self.heat_range);
+                    if self.dash_range == gateway::DashboardRange::Day && self.heat_range != gateway::HeatRange::Day {
+                        self.usage_history.hours.force(&self.base_url,gateway::fetch_usage_hours);
+                    }
                     self.spawn_rtk();
                     self.circ.force(&self.base_url, gateway::fetch_circuits);
-                } else if heat_changed && self.conn_ok {
+                } else if (heat_changed || range_changed) && self.conn_ok {
                     self.usage_history.ensure_dashboard(&self.base_url, self.heat_range);
+                    if self.dash_range == gateway::DashboardRange::Day && self.heat_range != gateway::HeatRange::Day {
+                        self.usage_history.hours.ensure(&self.base_url,gateway::fetch_usage_hours);
+                    }
                 }
             }
             Page::Keys => {
@@ -1544,6 +1999,7 @@ impl eframe::App for App {
                     ui,
                     &snap,
                     &self.base_url.clone(),
+                    self.conn_ok,
                     &self.cmd_tx.clone(),
                     &self.act_tx.clone(),
                     &self.export_tx.clone(),
@@ -1563,7 +2019,10 @@ impl eframe::App for App {
                     ui,
                     &models,
                     self.en.value.as_deref(),
-                    &exclude,
+                    exclude.as_deref(),
+                    self.exclude_err.as_deref(),
+                    self.conn_ok && self.auto_catalog_gate.ready(self.svc.auto_file_owner_generation()) && self.models_refreshed_at.is_some_and(|t| t.elapsed() < Duration::from_secs(30)),
+                    self.conn_ok && self.models_refreshed_at.is_some_and(|t| t.elapsed() < Duration::from_secs(30)),
                     self.strategy.as_ref(),
                     self.models_loading,
                     self.model_op_busy || self.kui.picker_applying,
@@ -1574,33 +2033,50 @@ impl eframe::App for App {
                 match act {
                     models_page::ModelsAction::None => {}
                     models_page::ModelsAction::Refresh => {
+                        self.exclude_loaded = false;
+                        self.reset_auto_catalog();
                         self.spawn_models();
                         let base = self.base_url.clone();
                         self.en.force(&base, gateway::fetch_enabled_models);
                     }
                     models_page::ModelsAction::Toggle(p, m, desired) => {
-                        if !self.model_op_busy && !self.kui.picker_applying && !self.models_loading {
+                        if self.conn_ok && !self.model_op_busy && !self.kui.picker_applying && !self.models_loading
+                            && self.models_err.is_none() && self.models_refreshed_at.is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+                            && models_page::runtime_toggle_state(&models, &p, &m) == Some(!desired)
+                        {
                             self.model_op_busy = true;
+                            self.pending_model_save.mutation_started();
                             let tx = self.model_op_tx.clone();
                             let base = self.base_url.clone();
                             let repaint = ctx.clone();
                             std::thread::spawn(move || {
                                 let r = gateway::set_model_enabled(&base, &p, &m, desired)
-                                    .map(|_| i18n::tf("已确认模型放行状态：{} / {} · {}", &[&p, &m, &if desired { i18n::t("已启用") } else { i18n::t("已停用") }]));
+                                    .map(|persistence| (i18n::tf("已确认模型放行状态：{} / {} · {}", &[&p, &m, &if desired { i18n::t("已启用") } else { i18n::t("已停用") }]), persistence));
                                 let _ = tx.send(r);
                                 repaint.request_repaint();
                             });
                         }
                     }
-                    models_page::ModelsAction::ToggleAuto(p, m) => {
-                        // 本地文件写，毫秒级，不占网络线程。写的是 config.yaml 的
-                        // adaptive_routing.exclude_models —— 网关热加载后立即生效，
-                        // 只影响 /auto 的候选池，/v1 显式调用不受影响。
-                        // 必须用 self.io（启动目录），**不能**用 ConfigIo::default()：
-                        // 后者固定指向线上网关目录，裸目录启动（拿副本试点击）时
-                        // 会把点击写进线上配置，等于把安全阀关掉。
+                    models_page::ModelsAction::ToggleAuto(p, m, expected_excluded) => {
+                        // The row must still refer to the selected gateway.
+                        // Re-read and verify the same local file endpoint and
+                        // exclusion scope immediately before the existing write.
+                        if !self.conn_ok || self.model_op_busy || self.kui.picker_applying || self.models_loading
+                            || self.models_err.is_some() || !self.auto_catalog_gate.ready(self.svc.auto_file_owner_generation())
+                            || !self.models_refreshed_at.is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+                            || !self.models.as_ref().is_some_and(|rows| models_page::auto_entry_unambiguous(rows, &p, &m)
+                                && rows.iter().any(|row| row.provider == p && row.model == m && row.reported_enabled == Some(true)))
+                        {
+                            let _ = self.act_tx.send(Err(i18n::t("模型状态未确认，请刷新后重试").into()));
+                            return;
+                        }
                         let io = self.io.clone();
-                        match io.toggle_auto_exclude(&p, &m) {
+                        let proof = config_io::auto_file_target_port(&self.base_url)
+                            .ok_or_else(|| "Auto editing requires the direct local endpoint".to_owned())
+                            .and_then(|port| self.auto_catalog_gate.stamp().generation
+                                .ok_or_else(|| "Owned Core generation unavailable".to_owned())
+                                .and_then(|generation| self.svc.verify_auto_file_owner(io.dir(), port, generation)));
+                        match proof.and_then(|()| io.toggle_auto_exclude(&self.base_url, &p, &m, expected_excluded)) {
                             Ok(true) => {
                                 let _ = self
                                     .act_tx
@@ -1631,6 +2107,24 @@ impl eframe::App for App {
                 playground_page::show(ui, &models, &mut self.pui, &base);
             }
             Page::Reliability => {
+                self.rui.circuit_writable = self.conn_ok && self.circuit_action_rx.is_none()
+                    && !self.circ.loading && self.circ.err.is_none()
+                    && self.circ.loaded_at.is_some_and(|at| at.elapsed() < Duration::from_secs(30));
+                self.rui.circuit_notice = if self.circuit_action_rx.is_some() {
+                    Some(nav_copy("熔断器操作进行中", "Circuit breaker operation pending").into())
+                } else if let Some(e) = self.circ.err.as_ref() {
+                    Some(format!("{}: {}", nav_copy("熔断器读取失败；旧数据仅供查看", "Circuit read failed; cached data is read-only"), e))
+                } else if !self.rui.circuit_writable {
+                    Some(nav_copy("熔断器状态待确认；操作暂不可用", "Circuit state unconfirmed; actions disabled").into())
+                } else { None };
+                self.rui.read_notices = [
+                    Some(reliability_read_notice(nav_copy("尝试分析", "Attempt analysis"), &self.ana, self.conn_ok)),
+                    Some(reliability_read_notice(nav_copy("部署状态", "Deployments"), &self.depl, self.conn_ok)),
+                    Some(reliability_read_notice(nav_copy("最近200条尝试", "Recent 200 attempts"), &self.att, self.conn_ok)),
+                    Some(reliability_read_notice(nav_copy("近30天错误聚合", "30-day error aggregate"), &self.errs, self.conn_ok)),
+                ];
+                self.rui.deployment_stale = !self.conn_ok || self.depl.loading || self.depl.err.is_some()
+                    || self.depl.loaded_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(60));
                 let act = reliability_page::show(
                     ui,
                     &snap,
@@ -1648,29 +2142,28 @@ impl eframe::App for App {
                         self.refresh_reliability_tab();
                     }
                     reliability_page::ReliabilityAction::Cb(a) => {
-                        use reliability_page::CbAction;
-                        let path = match &a {
-                            CbAction::ResetAll => "/admin/circuit-breakers/reset-all".to_string(),
-                            CbAction::Reset(k) => {
-                                format!("/admin/circuit-breakers/{}/reset", gateway::enc_segment(k))
-                            }
-                            CbAction::ForceOpen(k) => format!(
-                                "/admin/circuit-breakers/{}/force-open",
-                                gateway::enc_segment(k)
-                            ),
-                        };
-                        let tx = self.act_tx.clone();
-                        let base = self.base_url.clone();
-                        std::thread::spawn(move || {
-                            let r = gateway::post_url(&base, &path);
-                            let _ = tx.send(r.map(|_| i18n::t("熔断器已更新").to_string()));
-                        });
-                        let base = self.base_url.clone();
-                        self.circ.force(&base, gateway::fetch_circuits);
+                        if self.rui.circuit_writable {
+                            use reliability_page::CbAction;
+                            let (key, force_open) = match a {
+                                CbAction::ResetAll => (None, false),
+                                CbAction::Reset(k) => (Some(k), false),
+                                CbAction::ForceOpen(k) => (Some(k), true),
+                            };
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            let base = self.base_url.clone();
+                            let repaint = ctx.clone();
+                            self.circuit_action_rx = Some(rx);
+                            std::thread::spawn(move || {
+                                let r = gateway::verified_circuit_action(&base, key.as_deref(), force_open);
+                                let _ = tx.send(r);
+                                repaint.request_repaint();
+                            });
+                        }
                     }
                 }
             }
             Page::Routes => {
+                self.rtu.runtime_connected = self.conn_ok;
                 let act = routes_page::show(
                     ui,
                     &snap,
@@ -1689,51 +2182,43 @@ impl eframe::App for App {
                         self.hot.force(&base, gateway::fetch_hot_reload);
                         self.circ.force(&base, gateway::fetch_circuits);
                     }
-                    routes_page::RoutesAction::Post(path) => {
-                        let tx = self.act_tx.clone();
-                        let base = self.base_url.clone();
-                        std::thread::spawn(move || {
-                            let _ = tx.send(gateway::post_url(&base, &path));
-                        });
+                    routes_page::RoutesAction::ManageKeys(name) => {
+                        self.kui.leave_local_editor();
+                        self.kui.focus_provider(&name);
+                        self.page = Page::Keys;
                     }
-                    routes_page::RoutesAction::SaveCfg(d) => {
-                        // 用 self.io（启动目录），不是 ConfigIo::default() —— 见上。
-                        let io = self.io.clone();
-                        match d.save(&io) {
-                            Ok(n) => {
-                                self.toast = Some((
-                                    i18n::tf("路由配置已写入（{} 项），待网关热加载", &[&n]),
-                                    theme::AMBER,
-                                    Instant::now(),
-                                ));
-                                let base = self.base_url.clone();
-                                self.hot.force(&base, gateway::fetch_hot_reload);
-                                self.rtg.force(&base, gateway::fetch_groups);
-                            }
-                            Err(e) => self.toast = Some((e, theme::RED, Instant::now())),
+                    routes_page::RoutesAction::Post(path) => {
+                        if path.starts_with("/admin/providers/") && !self.conn_ok {
+                            self.toast = Some((i18n::t("网关未连接").to_owned(),theme::AMBER,Instant::now()));
+                        } else {
+                            let tx = self.act_tx.clone();
+                            let base = self.base_url.clone();
+                            std::thread::spawn(move || {
+                                let _ = tx.send(gateway::post_url(&base, &path));
+                            });
                         }
                     }
                     routes_page::RoutesAction::Note(Err(e)) => {
                         self.toast = Some((e, theme::RED, Instant::now()));
                     }
                     routes_page::RoutesAction::Note(Ok(msg)) => {
-                        self.toast = Some((i18n::tf("本地配置已写入，待网关热加载：{}", &[&msg]), theme::AMBER, Instant::now()));
-                        let base = self.base_url.clone();
-                        // 启停是写 config.yaml 的，写complete后三张表都要跟新：
-                        // 路由卡（rtt）、分组（rtg）、热重载视图（hot）
-                        self.rt.force(&base, gateway::fetch_routes);
-                        self.hot.force(&base, gateway::fetch_hot_reload);
-                        self.rtg.force(&base, gateway::fetch_groups);
+                        // File receipt never implies that the selected (possibly remote)
+                        // runtime accepted it and never schedules a remote refresh.
+                        self.toast = Some((i18n::tf("本地配置写入结果：{}", &[&msg]), theme::AMBER, Instant::now()));
                     }
                 }
             }
             Page::Metadata => {
-                let refresh = metadata_page::show(
+                let refresh = metadata_page::show_with_status(
                     ui,
                     self.mdm.value.as_ref(),
                     self.mds.value.as_ref(),
                     self.mdf.value.as_ref(),
-                    self.mdm.loading,
+                    [
+                        metadata_page::MetaLoad { loading: self.mdm.loading, error: self.mdm.err.as_deref(), loaded_at: self.mdm.loaded_at },
+                        metadata_page::MetaLoad { loading: self.mds.loading, error: self.mds.err.as_deref(), loaded_at: self.mds.loaded_at },
+                        metadata_page::MetaLoad { loading: self.mdf.loading, error: self.mdf.err.as_deref(), loaded_at: self.mdf.loaded_at },
+                    ],
                     &mut self.mdu,
                 );
                 if refresh {
@@ -1744,29 +2229,34 @@ impl eframe::App for App {
                 }
             }
             Page::Analytics => {
-                let refresh = analytics_page::show(
+                let refresh = theme::graphite::page(ui, |ui| analytics_page::show(
                     ui,
                     &snap,
                     self.analytics.as_ref(),
                     self.tasks.value.as_ref(),
-                    self.usage.as_ref(),
                     &self.usage_history,
                     match self.aui.tab {
-                        0 => self.usage_loading,
+                        0 => self.usage_history.analytics_lifetime.loading,
                         1 => self.tasks.loading,
+                        4 => false,
                         _ => self.analytics_loading,
                     },
-                    self.usage_err.as_deref(),
-                    self.usage_loaded_at,
                     &mut self.aui,
-                );
+                    &self.base_url,
+                ));
                 if refresh {
                     self.refresh_analytics_tab();
                 }
             }
-            Page::LiveFlow => self.live_flow.show(ui, &self.base_url),
+            Page::LiveFlow => {
+                theme::graphite::page(ui, |ui| {
+                    Frame::new().inner_margin(Margin::symmetric(20, 12)).show(ui, |ui| {
+                        self.live_flow.show(ui, &self.base_url);
+                    });
+                });
+            }
             Page::Trace => {
-                match trace_page::show(ui, &mut self.trace) {
+                match theme::graphite::page(ui, |ui| trace_page::show(ui, &mut self.trace)) {
                     trace_page::TraceAction::None => {}
                     trace_page::TraceAction::Poll => self.spawn_traces(),
                     trace_page::TraceAction::Diagnose(m) => self.spawn_diagnostics(m),
@@ -1796,11 +2286,16 @@ impl eframe::App for App {
                     self.spawn_models();
                 }
                 let catalog = self.models.clone().unwrap_or_default();
+                let strategy_notice = if self.strategy_write_busy {
+                    Some(nav_copy("策略正在应用，等待网关确认", "Applying strategy; awaiting gateway confirmation").to_string())
+                } else if !self.conn_ok || self.strategy_loading {
+                    Some(nav_copy("策略状态待确认，暂不可调整", "Strategy state unconfirmed; editing disabled").to_string())
+                } else { self.strategy_err.clone() };
                 let (act, fb_act) = strategy_page::show(
                     ui,
                     self.strategy.as_ref(),
                     self.strategy_loading,
-                    None,
+                    strategy_notice.as_ref(),
                     &mut self.spui,
                     &mut self.fb,
                     &catalog,
@@ -1847,7 +2342,18 @@ impl eframe::App for App {
                             Err(e) => (e, theme::RED, Instant::now()),
                         });
                     }
+                    settings_page::Action::SetGraphite(dark) => {
+                        match kernel::store::settings::save_graphite(dark) {
+                            Ok(()) => theme::set_graphite(&ctx, dark),
+                            Err(e) => self.toast = Some((e.to_string(), theme::RED, Instant::now())),
+                        }
+                    }
                     settings_page::Action::None => {}
+                    settings_page::Action::OpenRoutes => {
+                        self.rtu.leave_local_editor();
+                        self.rtu.tab = 0;
+                        self.page = Page::Routes;
+                    }
                     settings_page::Action::ApplyUrl(u) => {
                         if self.svc.busy() || self.svc.starting.is_some() {
                             self.toast = Some((i18n::t("服务操作进行中，请稍后修改地址").into(), theme::AMBER, Instant::now()));
@@ -1906,17 +2412,19 @@ impl eframe::App for App {
                         });
                     }
                     settings_page::Action::Save => {
-                        let tx = self.act_tx.clone();
+                        let tx = self.manual_save_tx.clone();
                         let base = self.base_url.clone();
+                        let ticket = self.pending_model_save.ticket(self.model_op_busy);
+                        let repaint = ctx.clone();
                         std::thread::spawn(move || {
-                            let r = crate::gateway::save_state(&base)
-                                .map(|_| i18n::t("配置已保存到磁盘").to_string());
-                            let _ = tx.send(r);
+                            let result = crate::gateway::save_state(&base).map(|_| ());
+                            let _ = tx.send(ManualSaveReceipt { ticket, result });
+                            repaint.request_repaint();
                         });
                     }
                     settings_page::Action::FetchRules => self.spawn_rules(),
                     settings_page::Action::PutRule { provider, rule_key, rule_value } => {
-                        if !self.sui.rules_loading {
+                        if self.sui.rules_writable() {
                             self.sui.rules_loading = true;
                             let tx = self.act_tx.clone();
                             let rules_tx = self.rules_tx.clone();
@@ -1935,6 +2443,11 @@ impl eframe::App for App {
                                         let _ = tx.send(if confirmed {
                                             Ok(i18n::tf("规则库已回读确认，待同步：{} / {}", &[&provider, &rule_key]))
                                         } else { Err(i18n::t("规则写入已应答，但回读未确认").into()) });
+                                        // A valid but different read-back is still an unconfirmed write.
+                                        // Keep the existing drafts locked until an explicit successful reload.
+                                        let r = if confirmed || r.is_err() { r } else {
+                                            Err(i18n::t("规则写入已应答，但回读未确认").into())
+                                        };
                                         let _ = rules_tx.send(r);
                                     }
                                     Err(e) => { let _ = rules_tx.send(Err(e)); }
@@ -1948,6 +2461,11 @@ impl eframe::App for App {
         }
 
         // ── 弹窗（密钥页） ──
+        if !self.conn_ok {
+            if let Some(pk) = &mut self.kui.picker {
+                pk.err = Some(nav_copy("连接未确认；请关闭并在重新连接后刷新模型", "Connection unconfirmed; close and refresh models after reconnecting").into());
+            }
+        }
         dialogs::show(
             &ctx,
             &snap,
@@ -1958,6 +2476,10 @@ impl eframe::App for App {
             &self.picker_tx.clone(),
             &mut self.kui,
         );
+
+        if let Some(notice)=self.kui.take_local_notice() {
+            apply_operation_notice(&mut self.toast,&mut self.en_dirty,NoticeScope::LocalFile,notice);
+        }
 
         if let Some(name) = self.kui.navigate_to_provider.take() {
             self.kui.focus_provider(&name);
@@ -1977,62 +2499,423 @@ impl eframe::App for App {
     }
 }
 
-/// 顶部导航项：激活项黑字 + 2px 下划线；返回是否被点击
-fn navigation_groups() -> &'static [(&'static str, &'static [Page])] {
-    &[
-        ("工作台", &[Page::Dashboard, Page::Playground]),
-        ("资源管理", &[Page::Keys, Page::Models, Page::Radar]),
-        ("路由调度", &[Page::Routes, Page::Strategy]),
-        ("运行诊断", &[Page::LiveFlow, Page::Reliability, Page::Logs, Page::Trace]),
-        ("数据分析", &[Page::Analytics, Page::Metadata]),
-        ("系统", &[Page::Settings]),
-    ]
+// Seven primary destinations. Related tools keep their own state and renderer.
+const OBSERVATION_PAGES: &[Page] = &[Page::Dashboard, Page::LiveFlow, Page::Trace, Page::Analytics];
+const CONTROL_PAGES: &[Page] = &[Page::Keys, Page::Models, Page::Routes];
+const UTILITY_GROUPS: &[(&str, &[Page])] = &[
+    ("运行诊断", &[Page::Reliability, Page::Logs]),
+    ("资源管理", &[Page::Radar]),
+    ("工作台", &[Page::Metadata, Page::Playground]),
+    ("路由调度", &[Page::Strategy]),
+    ("系统", &[Page::Settings]),
+];
+
+fn nav_copy(zh: &'static str, en: &'static str) -> &'static str {
+    if i18n::is_zh() { zh } else { en }
 }
 
-fn nav_item(ui: &mut egui::Ui, page: Page, active: bool) -> bool {
-    use egui_phosphor::regular as ph;
-    let icon = match page {
-        Page::Dashboard => ph::HOUSE,
-        Page::Playground => ph::FLASK,
-        Page::Keys => ph::KEY,
-        Page::Models => ph::STACK,
-        Page::Radar => ph::GRAPH,
-        Page::Routes => ph::GIT_BRANCH,
-        Page::Strategy => ph::SLIDERS_HORIZONTAL,
-        Page::Reliability => ph::SHIELD_CHECK,
-        Page::Logs => ph::LIST,
-        Page::Trace => ph::GRAPH,
-        Page::LiveFlow => ph::CHART_BAR,
-        Page::Analytics => ph::CHART_BAR,
-        Page::Metadata => ph::DATABASE,
-        Page::Settings => ph::GEAR,
+fn reliability_read_notice<T>(label: &str, fetch: &Fetcher<T>, connected: bool) -> String {
+    let has_cache = fetch.value.is_some();
+    let state = if fetch.err.is_some() {
+        if has_cache { nav_copy("读取失败，显示上次成功数据", "Read failed; showing last successful data") }
+        else { nav_copy("读取失败，数据未知", "Read failed; data unknown") }
+    } else if !connected {
+        if has_cache { nav_copy("连接未确认，显示缓存", "Connection unconfirmed; showing cache") }
+        else { nav_copy("连接未确认，数据未知", "Connection unconfirmed; data unknown") }
+    } else if fetch.loading {
+        if has_cache { nav_copy("刷新中，显示缓存", "Refreshing; showing cache") }
+        else { nav_copy("读取中，数据未知", "Loading; data unknown") }
+    } else if has_cache && fetch.loaded_at.is_some() {
+        nav_copy("最近成功读取", "Last successful read")
+    } else {
+        nav_copy("尚未确认读取，数据未知", "Read not confirmed; data unknown")
     };
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
-    let fill = if active { theme::PRIMARY } else if response.hovered() || response.has_focus() {
-        Color32::from_rgb(0xD6, 0xE3, 0xF3)
-    } else { Color32::TRANSPARENT };
-    let text = if active { Color32::WHITE } else { theme::TEXT };
-    let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-    p.rect_filled(rect, 6.0, fill);
-    p.text(rect.left_center() + egui::vec2(13.0, 0.0), egui::Align2::LEFT_CENTER,
-        icon, egui::FontId::proportional(16.0), text);
-    p.text(rect.left_center() + egui::vec2(39.0, 0.0), egui::Align2::LEFT_CENTER,
-        page.label(), egui::FontId::proportional(13.5), text);
+    let age = fetch.loaded_at.map(|at| format!(" · {}s", at.elapsed().as_secs())).unwrap_or_default();
+    let error = fetch.err.as_ref().map(|e| format!(" · {e}")).unwrap_or_default();
+    format!("{label}: {state}{age}{error}")
+}
+
+fn nav_label(page: Page) -> &'static str {
+    match page {
+        Page::Dashboard => nav_copy("总览", "Overview"),
+        Page::LiveFlow => nav_copy("实时流", "Live"),
+        Page::Keys => nav_copy("Key管理", "Keys"),
+        Page::Models => nav_copy("模型", "Models"),
+        page => page.label(),
+    }
+}
+
+fn nav_primary(page: Page) -> Page {
+    match page {
+        Page::Reliability | Page::Logs => Page::Trace,
+        Page::Radar => Page::Keys,
+        Page::Metadata | Page::Playground => Page::Models,
+        Page::Strategy => Page::Routes,
+        _ => page,
+    }
+}
+
+fn primary_label(page: Page) -> &'static str {
+    if page == Page::Trace { nav_copy("排障", "Triage") } else { nav_label(page) }
+}
+
+fn related_pages(page: Page) -> &'static [Page] {
+    match nav_primary(page) {
+        Page::Trace => &[Page::Trace, Page::Reliability, Page::Logs],
+        Page::Keys => &[Page::Keys, Page::Radar],
+        Page::Models => &[Page::Models, Page::Metadata, Page::Playground],
+        Page::Routes => &[Page::Routes, Page::Strategy],
+        _ => &[],
+    }
+}
+
+// Count only provider states explicitly reported as needing attention. A stale or
+// unauthenticated snapshot must not be presented as a current zero.
+fn provider_alerts(snapshot: Option<&Snapshot>, current: bool) -> Option<usize> {
+    let snap = snapshot.filter(|s| current && s.ok)?;
+    Some(snap.providers.iter().filter(|p| matches!(
+        p.computed_status.as_str(), "unhealthy" | "degraded" | "exhausted"
+    )).count())
+}
+
+struct ToolbarStatus {
+    label: &'static str,
+    detail: &'static str,
+    color: Color32,
+    age: Option<Duration>,
+    inspectable: bool,
+}
+
+impl ToolbarStatus {
+    fn current(connected: bool, age: Option<Duration>, fresh_for: Duration, notice: &ConnectionNotice) -> Self {
+        use theme::graphite as g;
+        if let Some(age) = age.filter(|_| connected) {
+            let fresh = age < fresh_for;
+            let label = if fresh {
+                nav_copy("网关已连接", "Gateway connected")
+            } else {
+                nav_copy("状态数据延迟", "Status data delayed")
+            };
+            return Self { label, detail: label, color: if fresh { g::GREEN } else { g::AMBER }, age: Some(age), inspectable: false };
+        }
+        let (detail, legacy_color) = notice.label();
+        let label = if matches!(notice.status_http, Some(401 | 403)) {
+            nav_copy("管理鉴权失败", "Authentication error")
+        } else if notice.live == Some(true) {
+            nav_copy("管理状态未确认", "Management unconfirmed")
+        } else if notice.heartbeat_failures >= 2 {
+            nav_copy("网关心跳未响应", "No gateway heartbeat")
+        } else if notice.failures == 0 {
+            nav_copy("连接中", "Connecting")
+        } else {
+            nav_copy("连接未确认", "Connection unconfirmed")
+        };
+        // A public heartbeat must never turn a failed authenticated status green.
+        let color = if legacy_color == theme::RED {
+            g::RED
+        } else if notice.failures == 0 && notice.live.is_none() && notice.heartbeat_failures < 2 {
+            g::BLUE
+        } else {
+            g::AMBER
+        };
+        Self { label, detail, color, age, inspectable: !connected }
+    }
+}
+
+#[derive(Default)]
+struct NavIntent {
+    page: Option<Page>,
+    refresh: bool,
+    change_language: bool,
+    inspect_connection: bool,
+}
+
+fn text_width(ui: &egui::Ui, text: &str, size: f32) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), egui::FontId::proportional(size), Color32::WHITE)
+        .size()
+        .x
+}
+
+fn nav_lane(ui: &mut egui::Ui, id: &'static str, rect: egui::Rect, layout: egui::Layout) -> egui::Ui {
+    let clip = ui.clip_rect().intersect(rect);
+    let mut lane = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(rect).layout(layout));
+    lane.set_clip_rect(clip);
+    lane
+}
+
+fn nav_tab(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
+    let palette = theme::graphite::palette(ui.ctx());
+    let response = ui.add(
+        egui::Button::new(RichText::new(label).size(13.0).color(if active { palette.text } else { palette.text_muted }))
+            .fill(if active { palette.selected } else { Color32::TRANSPARENT })
+            .stroke(Stroke::NONE)
+            .min_size(egui::vec2(0.0, 28.0))
+            .corner_radius(egui::CornerRadius::same(7)),
+    );
+    if active {
+        let y = response.rect.bottom() - 2.0;
+        ui.painter().line_segment(
+            [egui::pos2(response.rect.left() + 7.0, y), egui::pos2(response.rect.right() - 7.0, y)],
+            Stroke::new(2.0, palette.primary),
+        );
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(response.rect, 7.0, Stroke::new(1.0, palette.primary), egui::StrokeKind::Inside);
+    }
     response.clicked()
+}
+
+fn menu_pages(ui: &mut egui::Ui, group: &str, pages: &[Page], active: Page, intent: &mut NavIntent) {
+    ui.label(RichText::new(group).small().color(theme::graphite::palette(ui.ctx()).text_muted));
+    for &p in pages {
+        if ui.selectable_label(active == p, nav_label(p)).clicked() {
+            intent.page = Some(p);
+            ui.close();
+        }
+    }
+    ui.separator();
+}
+
+fn nav_menu(ui: &mut egui::Ui, active: Page, compact: bool, intent: &mut NavIntent) {
+    let label = if compact { primary_label(nav_primary(active)) } else { "⋯" };
+    ui.menu_button(RichText::new(label).size(13.0), |ui| {
+        if compact {
+            for &page in OBSERVATION_PAGES.iter().chain(CONTROL_PAGES) {
+                if ui.selectable_label(nav_primary(active) == page, primary_label(page)).clicked() {
+                    intent.page = Some(page);
+                    ui.close();
+                }
+            }
+            ui.separator();
+        }
+        for &(group, pages) in UTILITY_GROUPS {
+            if group != "系统" { menu_pages(ui, i18n::t(group), pages, active, intent); }
+        }
+        if ui.button(i18n::t("刷新")).clicked() {
+            intent.refresh = true;
+            ui.close();
+        }
+        if ui.button(i18n::tf("切换语言 / Switch language · {}", &[&i18n::lang().label()])).clicked() {
+            intent.change_language = true;
+            ui.close();
+        }
+    });
+}
+
+fn show_navigation(ui: &mut egui::Ui, active: Page, status: &ToolbarStatus, alerts: Option<usize>) -> NavIntent {
+    use theme::graphite as g;
+    let palette = g::palette(ui.ctx());
+    let mut intent = egui::Panel::top("navbar")
+        .exact_size(44.0)
+        .frame(Frame::new().fill(palette.card).stroke(Stroke::new(1.0, palette.border))
+            .inner_margin(Margin::symmetric(10, 5)))
+        .show_inside(ui, |ui| g::scope(ui, |ui| {
+            let mut intent = NavIntent::default();
+            let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::hover());
+            let age_label = status.age.map(|age| i18n::tf("上次成功读取：{} 秒前", &[&age.as_secs()]));
+            let mut headline = status.label.to_owned();
+            if let Some(age) = status.age.filter(|_| row.width() >= 760.0) {
+                headline.push_str(&format!(" · {}s", age.as_secs()));
+            }
+            let detail = if let Some(age_label) = age_label { format!("{}\n{age_label}", status.detail) }
+                else { status.detail.to_owned() };
+            let alert_label = format!("{} {}", nav_copy("异常", "Alerts"),
+                alerts.map(|n| n.to_string()).unwrap_or_else(|| "—".into()));
+            let settings_label = i18n::t("设置");
+            let action_width = text_width(ui, &alert_label, 12.0)
+                + text_width(ui, settings_label, 12.0) + 58.0;
+            let status_width = text_width(ui, &headline, 12.0) + 18.0;
+            let direct_width: f32 = OBSERVATION_PAGES.iter().chain(CONTROL_PAGES)
+                .map(|&p| text_width(ui, primary_label(p), 13.0) + 18.0).sum::<f32>() + 32.0;
+            // Prefer seven short direct tabs over branding. Keep status and
+            // alerts visible; only very small windows use the compact picker.
+            let right_width = (action_width + status_width).min(row.width() * 0.68);
+            let split = row.right() - right_width;
+            let left_rect = egui::Rect::from_min_max(row.min, egui::pos2(split, row.bottom()));
+            let right_rect = egui::Rect::from_min_max(egui::pos2(split, row.top()), row.max);
+            let mut left = nav_lane(ui, "primary", left_rect, egui::Layout::left_to_right(egui::Align::Center));
+            left.spacing_mut().item_spacing.x = 3.0;
+            left.spacing_mut().button_padding.x = 5.0;
+            let compact = left_rect.width() < direct_width;
+            let brand = "Harbor Console";
+            let brand_full_width = text_width(ui, brand, 13.0) + 14.0;
+            if !compact && left_rect.width() >= direct_width + brand_full_width {
+                left.label(RichText::new(brand).size(13.0).strong().color(palette.text));
+                left.separator();
+            }
+            if !compact {
+                for &p in OBSERVATION_PAGES {
+                    if nav_tab(&mut left, primary_label(p), p == nav_primary(active)) { intent.page = Some(p); }
+                }
+                left.separator();
+                for &p in CONTROL_PAGES {
+                    if nav_tab(&mut left, primary_label(p), p == nav_primary(active)) { intent.page = Some(p); }
+                }
+            }
+            nav_menu(&mut left, active, compact, &mut intent);
+
+            let mut right = nav_lane(ui, "status", right_rect, egui::Layout::right_to_left(egui::Align::Center));
+            right.spacing_mut().item_spacing.x = 4.0;
+            right.spacing_mut().button_padding.x = 5.0;
+            if right.add(egui::Button::new(RichText::new(settings_label).size(12.0)).selected(active == Page::Settings)).clicked() {
+                intent.page = Some(Page::Settings);
+            }
+            let alert_color = if alerts.is_some_and(|n| n > 0) { g::AMBER } else { palette.text_muted };
+            let alert_response = right.add(egui::Button::new(RichText::new(alert_label).size(12.0)
+                .color(g::semantic_color(ui.ctx(), alert_color))))
+                .on_hover_text(nav_copy("当前异常渠道：降级、耗尽或不可用；未知数据以 — 表示", "Current degraded, exhausted or unhealthy channels; — means unknown"));
+            if alert_response.clicked() { intent.page = Some(Page::Reliability); }
+            let status_color = g::semantic_color(ui.ctx(), status.color);
+            let label = RichText::new(headline).size(12.0).color(status_color);
+            if status.inspectable {
+                intent.inspect_connection = right.link(label).on_hover_text(detail).clicked();
+            } else {
+                right.add(egui::Label::new(label).truncate()).on_hover_text(detail);
+            }
+            intent
+        })).inner;
+    // All secondary tools remain independently navigable without a popup or
+    // changing their refresh/selection state. Show this strip only on related pages.
+    let related = related_pages(active);
+    if !related.is_empty() {
+        egui::Panel::top("navbar_related")
+            .exact_size(32.0)
+            .frame(Frame::new().fill(palette.card).stroke(Stroke::new(1.0, palette.border))
+                .inner_margin(Margin::symmetric(10, 2)))
+            .show_inside(ui, |ui| g::scope(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for &page in related {
+                        if nav_tab(ui, nav_label(page), active == page) { intent.page = Some(page); }
+                    }
+                });
+            }));
+    }
+    intent
+}
+
+fn show_footer(ui: &mut egui::Ui, endpoint: &str, version: Option<&str>, poll_secs: u64, toast: Option<(&str, Color32)>) {
+    use theme::graphite as g;
+    let palette = g::palette(ui.ctx());
+    egui::Panel::bottom("statusbar")
+        .exact_size(28.0)
+        .frame(Frame::new().fill(palette.card).stroke(Stroke::new(1.0, palette.border))
+            .inner_margin(Margin::symmetric(14, 3)))
+        .show_inside(ui, |ui| g::scope(ui, |ui| {
+            let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), egui::Sense::hover());
+            let left_end = row.left() + row.width() * 0.32;
+            let right_start = row.right() - row.width() * 0.25;
+            for (id, min_x, max_x, content, color, rtl, mono) in [
+                ("endpoint", row.left(), left_end - 4.0, endpoint.to_owned(), palette.text_muted, false, true),
+                ("receipt", left_end + 4.0, right_start - 4.0, toast.map_or_else(
+                    || i18n::t("就绪").to_owned(), |(msg, _)| msg.to_owned()),
+                    toast.map_or(palette.text_muted, |(_, c)| g::semantic_color(ui.ctx(), c)), false, false),
+                ("version", right_start + 4.0, row.right(), format!("Core {} · {}s",
+                    version.filter(|v| !v.is_empty()).unwrap_or("—"), poll_secs), palette.text_muted, true, true),
+            ] {
+                if min_x >= max_x { continue; }
+                let rect = egui::Rect::from_min_max(egui::pos2(min_x, row.top()), egui::pos2(max_x, row.bottom()));
+                let layout = if rtl { egui::Layout::right_to_left(egui::Align::Center) }
+                    else { egui::Layout::left_to_right(egui::Align::Center) };
+                let mut lane = nav_lane(ui, id, rect, layout);
+                let ink = RichText::new(&content).size(11.0).color(color);
+                let ink = if mono { ink.monospace() } else { ink };
+                lane.add(egui::Label::new(ink).truncate()).on_hover_text(content);
+            }
+        }));
 }
 
 #[cfg(test)]
 mod navigation_tests {
     use super::*;
+
     #[test]
     fn all_pages_are_reachable_exactly_once() {
         let all = [Page::Dashboard, Page::Models, Page::Routes, Page::Keys,
             Page::Radar, Page::Reliability, Page::Metadata, Page::Analytics,
             Page::Logs, Page::Playground, Page::Strategy, Page::Trace, Page::LiveFlow, Page::Settings];
         for p in all {
-            assert_eq!(navigation_groups().iter().flat_map(|(_, pages)| pages.iter())
+            assert_eq!(OBSERVATION_PAGES.iter().chain(CONTROL_PAGES)
+                .chain(UTILITY_GROUPS.iter().flat_map(|(_, pages)| pages.iter()))
                 .filter(|&&candidate| candidate == p).count(), 1);
+        }
+    }
+
+    #[test]
+    fn grouped_navigation_keeps_seven_primary_and_every_related_destination() {
+        assert_eq!(OBSERVATION_PAGES.len() + CONTROL_PAGES.len(), 7);
+        for page in [Page::Reliability, Page::Logs, Page::Radar, Page::Metadata, Page::Playground, Page::Strategy] {
+            assert!(related_pages(page).contains(&page));
+            assert!(OBSERVATION_PAGES.contains(&nav_primary(page)) || CONTROL_PAGES.contains(&nav_primary(page)));
+        }
+        assert!(related_pages(Page::Dashboard).is_empty());
+        assert!(related_pages(Page::LiveFlow).is_empty());
+    }
+
+    #[test]
+    fn nav_alerts_never_treat_stale_or_unknown_as_a_current_healthy_value() {
+        let snap = Snapshot { ok: true, providers: ["healthy", "degraded", "exhausted", "unhealthy", "disabled", "unknown"]
+            .iter().map(|s| gateway::ProviderView { computed_status: (*s).to_owned(), ..Default::default() }).collect(),
+            ..Default::default() };
+        assert_eq!(provider_alerts(Some(&snap), true), Some(3));
+        assert_eq!(provider_alerts(Some(&snap), false), None);
+        assert_eq!(provider_alerts(None, true), None);
+        assert_eq!(provider_alerts(Some(&Snapshot::default()), true), None);
+    }
+
+    #[test]
+    fn status_requires_authenticated_fresh_snapshot() {
+        use theme::graphite as g;
+        let mut notice = ConnectionNotice::default();
+        let max = Duration::from_secs(9);
+        assert_eq!(ToolbarStatus::current(false, None, max, &notice).color, g::BLUE);
+        assert_eq!(ToolbarStatus::current(true, Some(Duration::from_secs(8)), max, &notice).color, g::GREEN);
+        assert_eq!(ToolbarStatus::current(true, Some(max), max, &notice).color, g::AMBER);
+        notice.live = Some(true);
+        notice.status_http = Some(401);
+        let disconnected = ToolbarStatus::current(false, Some(Duration::ZERO), max, &notice);
+        assert_eq!(disconnected.color, g::AMBER);
+        assert!(disconnected.inspectable);
+    }
+
+    fn fully_visible_text(shape: &egui::Shape, clip: egui::Rect, exact: &str) -> usize {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == exact => {
+                let bounds = text.galley.rect.translate(text.pos.to_vec2());
+                assert!(!text.galley.elided, "truncated toolbar: {exact}");
+                assert!(clip.expand(1.0).contains_rect(bounds), "clipped toolbar: {exact}");
+                1
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().map(|shape| fully_visible_text(shape, clip, exact)).sum(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn actual_toolbar_keeps_active_tab_and_status_visible_in_wide_and_compact_windows() {
+        let ctx = egui::Context::default();
+        let status = ToolbarStatus {
+            label: "Gateway connected",
+            detail: "Gateway connected",
+            color: theme::graphite::GREEN,
+            age: Some(Duration::from_secs(3)),
+            inspectable: false,
+        };
+        for width in [500.0, 900.0, 1280.0, 1600.0] {
+            let frame = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 560.0))),
+                ..Default::default()
+            }, |ui| { show_navigation(ui, Page::Dashboard, &status, Some(2)); });
+            let count = |s| frame.shapes.iter().map(|x| fully_visible_text(&x.shape, x.clip_rect, s)).sum::<usize>();
+            // Both wide tabs and compact picker show the current page exactly once.
+            assert_eq!(count(primary_label(Page::Dashboard)), 1, "at {width} points");
+            let label = if width >= 860.0 { "Gateway connected · 3s" } else { "Gateway connected" };
+            assert_eq!(count(label), 1, "at {width} points");
+            if width >= 900.0 {
+                for &page in OBSERVATION_PAGES.iter().skip(1).chain(CONTROL_PAGES) {
+                    assert_eq!(count(primary_label(page)), 1, "at {width} points");
+                }
+            }
         }
     }
 }
@@ -2042,7 +2925,7 @@ impl App {
     fn apply_svc(&mut self, a: gwsrv::SvcAction, ctx: &egui::Context) {
         use gwsrv::SvcAction as A;
         let out = match a {
-            A::None => None,
+            A::None | A::InstallCore => None,
             A::Rescan => {
                 self.svc.rescan();
                 let _ = self.cmd_tx.send(Cmd::Refresh);
@@ -2079,6 +2962,8 @@ impl App {
                 }
             }
             A::Start | A::Stop | A::Restart => {
+                self.kui.leave_local_editor();
+                self.rtu.leave_local_editor();
                 match self.svc.begin(a) {
                     Ok(()) => Some((i18n::t("正在执行本机服务操作…").into(), theme::AMBER)),
                     Err(e) => Some((e, theme::RED)),
@@ -2289,6 +3174,10 @@ mod connection_notice_tests {
     }
 }
 
+#[cfg(all(windows, feature = "fixture-frame-export"))]
+fn main() -> Result<(), eframe::Error> { fixture_capture::run() }
+
+#[cfg(not(all(windows, feature = "fixture-frame-export")))]
 fn main() -> Result<(), eframe::Error> {
     // 诊断开关：打印控制台实际会读写的那份配置目录，然后退出。
     // 用来核对「写的是哪份 config.yaml」—— 部署目录和仓库目录不是一回事，

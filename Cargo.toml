@@ -1,9 +1,13 @@
 [package]
 name = "fag-console"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Agent Harbor desktop management console (Rust / egui)"
 license = "MIT"
+
+[features]
+# Separate synthetic-only visual regression executable. Never enabled for portable releases.
+fixture-frame-export = ["dep:image"]
 
 [dependencies]
 # glow backend: lighter + faster to compile than wgpu on Windows; no accessibility stack needed for a local console
@@ -18,6 +22,8 @@ serde_yaml = "0.9"
 chrono = "0.4"
 egui_extras = "0.34"
 egui-phosphor = "0.12"
+# Existing locked eframe transitive package, direct only in the opt-in diagnostic feature.
+image = { version = "=0.25.10", default-features = false, features = ["png"], optional = true }
 
 [profile.release]
 opt-level = 3

@@ -8,6 +8,11 @@ use serde_json::Value;
 pub struct KeyView {
     pub key_id: String,
     pub masked: String,
+    /// Operator intent, distinct from temporary auth/quota disablement.
+    pub operator_disabled: Option<bool>,
+    pub disabled_by_config: Option<bool>,
+    /// Runtime settled lease count. Missing on older Gateways.
+    pub in_flight: Option<u64>,
     pub status: String, // available | probing | cooldown | rate_limited | disabled
     pub success_count: u64,
     pub fail_count: u64,
@@ -60,15 +65,40 @@ pub struct ProviderView {
     pub priority: i64,
     pub models_count: u64,
     pub available_keys: u64,
+    /// Explicit runtime count; missing or invalid is not zero.
+    pub available_keys_reported: Option<u64>,
     pub total_keys: u64,
+    /// Runtime-reported total_keys only. None = field missing/invalid in the
+    /// gateway payload; total_keys then defaults to 0 and must not be read
+    /// as a known-empty key pool.
+    pub total_keys_reported: Option<u64>,
+    /// True only when the gateway payload carried a keys array. False =
+    /// list not reported; an empty `keys` vec is unknown, not known-empty.
+    pub keys_reported: bool,
     pub last_error: Option<String>,
     pub base_url: String,
     pub type_name: String,
     pub keys: Vec<KeyView>,
 }
 
+/// Only explicitly reported counts; unknown and zero are distinct.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReportedKeyCounts {
+    pub available: Option<u64>,
+    pub total: Option<u64>,
+}
+
+impl ReportedKeyCounts {
+    pub fn ratio(self) -> Option<f32> {
+        let (available, total) = (self.available?, self.total?);
+        (total > 0 && available <= total).then(|| available as f32 / total as f32)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
+    /// Local request start; a pre-mutation snapshot must not override read-back.
+    pub sample_started: Option<std::time::Instant>,
     pub ok: bool,
     pub error: Option<String>,
     /// Independent lightweight liveness check on a failed management snapshot.
@@ -102,7 +132,22 @@ impl Snapshot {
             .filter(|p| p.computed_status == "healthy")
             .count()
     }
-    /// 可用密钥总数
+    /// Never derive runtime counts from partial key details or default zeros.
+    pub fn reported_key_counts(&self) -> ReportedKeyCounts {
+        if !self.ok { return ReportedKeyCounts::default(); }
+        let total = self.providers.iter().try_fold(0u64, |sum, p| {
+            sum.checked_add(p.total_keys_reported?)
+        });
+        let available = self.providers.iter().try_fold(0u64, |sum, p| {
+            let available = p.available_keys_reported?;
+            // Health and key snapshots may race; a bad row must not be hidden by a plausible sum.
+            if p.total_keys_reported.is_some_and(|total| available > total) { return None; }
+            sum.checked_add(available)
+        });
+        ReportedKeyCounts { available, total }
+    }
+
+    /// 可用密钥总数（旧接口，不用于已报告计量展示）
     pub fn key_available(&self) -> u64 {
         self.providers.iter().map(|p| p.available_keys).sum()
     }
@@ -130,7 +175,10 @@ pub struct ModelView {
     pub provider: String,
     pub overall_status: String, // available | degraded | unavailable | ...
     pub provider_status: String,
+    /// Legacy convenience bit; only an explicit true is enabled.
     pub enabled: bool,
+    /// Exact runtime allowlist evidence. Missing/null/invalid is unknown.
+    pub reported_enabled: Option<bool>,
     pub available_keys: u64,
     pub supported_keys: u64,
     pub context_window: Option<u64>,
@@ -253,6 +301,9 @@ pub struct HourView {
     pub hour: String,
     pub requests: u64,
     pub errors: u64,
+    // Older gateways may omit the hourly token fields.
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -292,13 +343,14 @@ pub enum DashboardRange {
     Year,
     Month,
     Week,
+    Day,
 }
 
 impl DashboardRange {
-    pub const ALL: [DashboardRange; 3] = [Self::Year, Self::Month, Self::Week];
+    pub const ALL: [DashboardRange; 4] = [Self::Year, Self::Month, Self::Week, Self::Day];
     // 注意：这里是 `fn` 而不是 `const` —— `i18n::t()` 运行时查表，不能进 const。
-    pub fn labels() -> [&'static str; 3] {
-        [i18n::t("每年"), i18n::t("每月"), i18n::t("7天")]
+    pub fn labels() -> [&'static str; 4] {
+        [i18n::t("近365天"), i18n::t("近30天"), i18n::t("近7天"), i18n::t("今日")]
     }
 
     pub fn label(self) -> &'static str {
@@ -310,6 +362,7 @@ impl DashboardRange {
             Self::Year => 365,
             Self::Month => 30,
             Self::Week => 7,
+            Self::Day => 1,
         }
     }
 
@@ -318,6 +371,7 @@ impl DashboardRange {
             Self::Year => 0,
             Self::Month => 1,
             Self::Week => 2,
+            Self::Day => 3,
         }
     }
 
@@ -325,6 +379,7 @@ impl DashboardRange {
         match i {
             1 => Self::Month,
             2 => Self::Week,
+            3 => Self::Day,
             _ => Self::Year,
         }
     }
@@ -508,9 +563,9 @@ pub struct MetaModelView {
     pub max_completion_tokens: Option<u64>,
     pub pricing_prompt: Option<f64>,
     pub pricing_completion: Option<f64>,
-    pub supports_tools: bool,
-    pub supports_vision: bool,
-    pub supports_reasoning: bool,
+    pub supports_tools: Option<bool>,
+    pub supports_vision: Option<bool>,
+    pub supports_reasoning: Option<bool>,
     pub modality: String,
     pub last_updated_at: Option<i64>,
 }
@@ -572,6 +627,9 @@ pub struct RouteView {
     pub providers: Vec<String>,
     pub agents: Vec<String>,
     pub enabled: bool,
+    /// Selected-gateway reported value only. Local-file derived rows use None.
+    /// The legacy bool remains for existing file/intention callers.
+    pub reported_enabled: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -583,6 +641,11 @@ pub struct GroupProvView {
     pub available_keys: u64,
     pub total_keys: u64,
     pub models_count: u64,
+    pub configured_reported: Option<bool>,
+    pub enabled_reported: Option<bool>,
+    pub available_keys_reported: Option<u64>,
+    pub total_keys_reported: Option<u64>,
+    pub models_count_reported: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]

@@ -2117,6 +2117,14 @@ impl eframe::App for App {
                 } else if !self.rui.circuit_writable {
                     Some(nav_copy("熔断器状态待确认；操作暂不可用", "Circuit state unconfirmed; actions disabled").into())
                 } else { None };
+                self.rui.read_notices = [
+                    Some(reliability_read_notice(nav_copy("尝试分析", "Attempt analysis"), &self.ana, self.conn_ok)),
+                    Some(reliability_read_notice(nav_copy("部署状态", "Deployments"), &self.depl, self.conn_ok)),
+                    Some(reliability_read_notice(nav_copy("最近200条尝试", "Recent 200 attempts"), &self.att, self.conn_ok)),
+                    Some(reliability_read_notice(nav_copy("近30天错误聚合", "30-day error aggregate"), &self.errs, self.conn_ok)),
+                ];
+                self.rui.deployment_stale = !self.conn_ok || self.depl.loading || self.depl.err.is_some()
+                    || self.depl.loaded_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(60));
                 let act = reliability_page::show(
                     ui,
                     &snap,
@@ -2504,6 +2512,27 @@ const UTILITY_GROUPS: &[(&str, &[Page])] = &[
 
 fn nav_copy(zh: &'static str, en: &'static str) -> &'static str {
     if i18n::is_zh() { zh } else { en }
+}
+
+fn reliability_read_notice<T>(label: &str, fetch: &Fetcher<T>, connected: bool) -> String {
+    let has_cache = fetch.value.is_some();
+    let state = if fetch.err.is_some() {
+        if has_cache { nav_copy("读取失败，显示上次成功数据", "Read failed; showing last successful data") }
+        else { nav_copy("读取失败，数据未知", "Read failed; data unknown") }
+    } else if !connected {
+        if has_cache { nav_copy("连接未确认，显示缓存", "Connection unconfirmed; showing cache") }
+        else { nav_copy("连接未确认，数据未知", "Connection unconfirmed; data unknown") }
+    } else if fetch.loading {
+        if has_cache { nav_copy("刷新中，显示缓存", "Refreshing; showing cache") }
+        else { nav_copy("读取中，数据未知", "Loading; data unknown") }
+    } else if has_cache && fetch.loaded_at.is_some() {
+        nav_copy("最近成功读取", "Last successful read")
+    } else {
+        nav_copy("尚未确认读取，数据未知", "Read not confirmed; data unknown")
+    };
+    let age = fetch.loaded_at.map(|at| format!(" · {}s", at.elapsed().as_secs())).unwrap_or_default();
+    let error = fetch.err.as_ref().map(|e| format!(" · {e}")).unwrap_or_default();
+    format!("{label}: {state}{age}{error}")
 }
 
 fn nav_label(page: Page) -> &'static str {

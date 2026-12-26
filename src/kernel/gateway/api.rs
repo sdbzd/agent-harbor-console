@@ -1084,113 +1084,154 @@ mod hourly_token_tests {
 
 // ── 可靠性 ───────────────────────────────────────────────────────────
 
+// The Core emits explicit collections and counts; malformed HTTP 200
+// must not become a successful empty read or fabricated failed attempt.
+fn reliability_rows<'a>(v: &'a Value, field: &str) -> Result<&'a Vec<Value>, String> {
+    let rows = v[field].as_array().ok_or_else(|| format!("Missing reliability collection: {field}"))?;
+    if v["total"].as_u64() != Some(rows.len() as u64) {
+        return Err(format!("Invalid reliability collection total: {field}"));
+    }
+    Ok(rows)
+}
+
+fn rel_count(v: &Value, field: &str) -> Result<u64, String> {
+    v[field].as_u64().ok_or_else(|| format!("Invalid reliability count: {field}"))
+}
+fn rel_text(v: &Value, field: &str) -> Result<String, String> {
+    v[field].as_str().map(str::to_owned).ok_or_else(|| format!("Invalid reliability text: {field}"))
+}
+fn rel_optional_text(v: &Value, field: &str) -> Result<String, String> {
+    if v[field].is_null() { Ok(String::new()) } else { rel_text(v, field) }
+}
+fn rel_optional_count(v: &Value, field: &str) -> Result<Option<u64>, String> {
+    if v[field].is_null() { Ok(None) } else { rel_count(v, field).map(Some) }
+}
+fn rel_optional_time(v: &Value, field: &str) -> Result<Option<i64>, String> {
+    if v[field].is_null() { Ok(None) } else {
+        v[field].as_i64().map(Some).ok_or_else(|| format!("Invalid reliability timestamp: {field}"))
+    }
+}
+
 pub fn fetch_analysis(base: &str) -> Result<AnalysisView, String> {
-    let v = get_json(base, "/admin/metadata/attempts/analyze?limit=200")?;
+    parse_reliability_analysis(&get_json(base, "/admin/metadata/attempts/analyze?limit=200")?)
+}
+fn parse_reliability_analysis(v: &Value) -> Result<AnalysisView, String> {
     let a = &v["analysis"];
+    let total_attempts = rel_count(a, "total_attempts")?;
+    let successful_attempts = rel_count(a, "successful_attempts")?;
+    let failed_attempts = rel_count(a, "failed_attempts")?;
+    let fallback_attempts = rel_count(a, "fallback_attempts")?;
+    let rows = parse_reliability_attempts(v)?;
+    if successful_attempts.checked_add(failed_attempts) != Some(total_attempts)
+        || fallback_attempts > total_attempts || rows.len() as u64 != total_attempts
+        || rows.iter().filter(|row| row.success).count() as u64 != successful_attempts
+        || rows.iter().filter(|row| row.fallback).count() as u64 != fallback_attempts {
+        return Err("Inconsistent attempt analysis counts".into());
+    }
     let mut top_error_categories: Vec<(String, u64)> = a["top_error_categories"]
-        .as_array()
-        .map(|x| {
-            x.iter()
-                .map(|e| (s(&e["category"]), u(&e["count"])))
-                .collect()
-        })
-        .unwrap_or_default();
+        .as_array().ok_or("Missing analysis error categories")?.iter().map(|e| {
+            Ok((rel_text(e, "category")?, rel_count(e, "count")?))
+        }).collect::<Result<_, String>>()?;
+    if top_error_categories.iter().try_fold(0u64, |n, (_, count)| n.checked_add(*count)).is_none_or(|n| n > failed_attempts) {
+        return Err("Inconsistent error category counts".into());
+    }
     top_error_categories.sort_by(|a, b| b.1.cmp(&a.1));
-    let recommendations = strs(&a["recommendations"]);
-    let hot_deployments = a["hot_deployments"]
-        .as_array()
-        .map(|x| {
-            x.iter()
-                .map(|h| HotDep {
-                    deployment: s(&h["deployment"]),
-                    provider: s(&h["provider"]),
-                    model_id: s(&h["model_id"]),
-                    key_id: s(&h["key_id"]),
-                    attempts: u(&h["attempts"]),
-                    failures: u(&h["failures"]),
-                    last_error_category: s(&h["last_error_category"]),
-                    last_http_status: h["last_http_status"].as_u64(),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(AnalysisView {
-        total_attempts: u(&a["total_attempts"]),
-        successful_attempts: u(&a["successful_attempts"]),
-        failed_attempts: u(&a["failed_attempts"]),
-        fallback_attempts: u(&a["fallback_attempts"]),
-        top_error_categories,
-        recommendations,
-        hot_deployments,
-    })
+    let recommendations = a["recommendations"].as_array().ok_or("Missing analysis recommendations")?
+        .iter().map(|e| e.as_str().map(str::to_owned).ok_or_else(|| "Invalid analysis recommendation".to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let hot_deployments = a["hot_deployments"].as_array().ok_or("Missing analysis deployments")?
+        .iter().map(|h| {
+            let attempts = rel_count(h, "attempts")?;
+            let failures = rel_count(h, "failures")?;
+            if failures > attempts || attempts > total_attempts {
+                return Err("Inconsistent hot deployment counts".into());
+            }
+            Ok(HotDep {
+                deployment: rel_text(h, "deployment")?, provider: rel_text(h, "provider")?,
+                model_id: rel_text(h, "model_id")?, key_id: rel_text(h, "key_id")?,
+                attempts, failures, last_error_category: rel_optional_text(h, "last_error_category")?,
+                last_http_status: rel_optional_count(h, "last_http_status")?,
+            })
+        }).collect::<Result<Vec<_>, String>>()?;
+    Ok(AnalysisView { total_attempts, successful_attempts, failed_attempts, fallback_attempts,
+        top_error_categories, recommendations, hot_deployments })
 }
 
 pub fn fetch_attempts(base: &str) -> Result<Vec<AttemptView>, String> {
-    let v = get_json(base, "/admin/metadata/attempts?limit=200")?;
-    Ok(v["attempts"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|x| AttemptView {
-                    id: u(&x["id"]),
-                    provider: s(&x["provider"]),
-                    model_id: s(&x["model_id"]),
-                    key_id: s(&x["key_id"]),
-                    attempt_index: u(&x["attempt_index"]),
-                    success: x["success"].as_bool().unwrap_or(false),
-                    fallback: x["fallback"].as_bool().unwrap_or(false),
-                    http_status: x["http_status"].as_u64(),
-                    error_category: s(&x["error_category"]),
-                    error_message: s(&x["error_message"]),
-                    cooldown_seconds: u(&x["cooldown_seconds"]),
-                    created_at: i(&x["created_at"]).unwrap_or(0),
-                })
-                .collect()
+    parse_reliability_attempts(&get_json(base, "/admin/metadata/attempts?limit=200")?)
+}
+fn parse_reliability_attempts(v: &Value) -> Result<Vec<AttemptView>, String> {
+    reliability_rows(v, "attempts")?.iter().map(|x| {
+        Ok(AttemptView {
+            id: rel_count(x, "id")?, provider: rel_text(x, "provider")?,
+            model_id: rel_text(x, "model_id")?, key_id: rel_text(x, "key_id")?,
+            attempt_index: rel_count(x, "attempt_index")?,
+            success: x["success"].as_bool().ok_or("Invalid attempt success")?,
+            fallback: x["fallback"].as_bool().ok_or("Invalid attempt fallback")?,
+            http_status: rel_optional_count(x, "http_status")?,
+            error_category: rel_optional_text(x, "error_category")?,
+            error_message: rel_optional_text(x, "error_message")?,
+            cooldown_seconds: rel_optional_count(x, "cooldown_seconds")?.unwrap_or(0),
+            created_at: x["created_at"].as_i64().ok_or("Invalid attempt timestamp")?,
         })
-        .unwrap_or_default())
+    }).collect()
 }
 
 pub fn fetch_deployments(base: &str) -> Result<Vec<DeploymentView>, String> {
-    let v = get_json(base, "/admin/metadata/deployments")?;
-    Ok(v["deployments"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|x| DeploymentView {
-                    provider: s(&x["provider"]),
-                    model_id: s(&x["model_id"]),
-                    key_id: s(&x["key_id"]),
-                    success_count: u(&x["success_count"]),
-                    error_count: u(&x["error_count"]),
-                    consecutive_failures: u(&x["consecutive_failures"]),
-                    last_error_category: s(&x["last_error_category"]),
-                    last_http_status: x["last_http_status"].as_u64(),
-                    last_error_at: i(&x["last_error_at"]),
-                    last_success_at: i(&x["last_success_at"]),
-                    cooldown_until: i(&x["cooldown_until"]),
-                })
-                .collect()
+    parse_reliability_deployments(&get_json(base, "/admin/metadata/deployments")?)
+}
+fn parse_reliability_deployments(v: &Value) -> Result<Vec<DeploymentView>, String> {
+    reliability_rows(v, "deployments")?.iter().map(|x| {
+        Ok(DeploymentView {
+            provider: rel_text(x, "provider")?, model_id: rel_text(x, "model_id")?,
+            key_id: rel_text(x, "key_id")?, success_count: rel_count(x, "success_count")?,
+            error_count: rel_count(x, "error_count")?, consecutive_failures: rel_count(x, "consecutive_failures")?,
+            last_error_category: rel_optional_text(x, "last_error_category")?,
+            last_http_status: rel_optional_count(x, "last_http_status")?,
+            last_error_at: rel_optional_time(x, "last_error_at")?,
+            last_success_at: rel_optional_time(x, "last_success_at")?,
+            cooldown_until: rel_optional_time(x, "cooldown_until")?,
         })
-        .unwrap_or_default())
+    }).collect()
 }
 
 pub fn fetch_errors(base: &str) -> Result<Vec<ErrRow>, String> {
-    let v = get_json(base, "/admin/metadata/errors")?;
-    Ok(v["errors"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|x| ErrRow {
-                    category: s(&x["category"]),
-                    provider: s(&x["provider"]),
-                    model_id: s(&x["model_id"]),
-                    total: u(&x["total"]),
-                })
-                .collect()
-        })
-        .unwrap_or_default())
+    parse_reliability_errors(&get_json(base, "/admin/metadata/errors")?)
+}
+fn parse_reliability_errors(v: &Value) -> Result<Vec<ErrRow>, String> {
+    reliability_rows(v, "errors")?.iter().map(|x| {
+        Ok(ErrRow { category: rel_text(x, "category")?, provider: rel_text(x, "provider")?,
+            model_id: rel_text(x, "model_id")?, total: rel_count(x, "total")? })
+    }).collect()
 }
 
+#[test]
+fn reliability_parser_distinguishes_empty_missing_invalid_and_false() {
+    use serde_json::json;
+    assert!(parse_reliability_attempts(&json!({"attempts":[],"total":0})).unwrap().is_empty());
+    assert!(parse_reliability_attempts(&json!({"total":0})).is_err());
+    assert!(parse_reliability_deployments(&json!({"deployments":[],"total":1})).is_err());
+    assert!(parse_reliability_errors(&json!({"errors":[{"category":"x","provider":"p","model_id":"m","total":-1}],"total":1})).is_err());
+    let mut row = json!({"id":1,"provider":"p","model_id":"m","key_id":"k","attempt_index":0,
+        "success":false,"fallback":false,"http_status":null,"created_at":1});
+    let rows = |r: &Value| json!({"attempts":[r],"total":1});
+    let parsed = parse_reliability_attempts(&rows(&row)).unwrap();
+    assert!(!parsed[0].success && !parsed[0].fallback);
+    row.as_object_mut().unwrap().remove("success");
+    assert!(parse_reliability_attempts(&rows(&row)).is_err());
+    row["success"] = json!(true);
+    row["http_status"] = json!("200");
+    assert!(parse_reliability_attempts(&rows(&row)).is_err());
+    let mut a = json!({"attempts":[],"total":0,"analysis":{"total_attempts":0,"successful_attempts":0,
+        "failed_attempts":0,"fallback_attempts":0,"top_error_categories":[],"recommendations":[],"hot_deployments":[]}});
+    assert_eq!(parse_reliability_analysis(&a).unwrap().total_attempts, 0);
+    a["analysis"]["fallback_attempts"] = json!(1);
+    assert!(parse_reliability_analysis(&a).is_err());
+    a["analysis"]["fallback_attempts"] = json!(0);
+    a["analysis"].as_object_mut().unwrap().remove("recommendations");
+    assert!(parse_reliability_analysis(&a).is_err());
+}
+ 
 // ── 元数据 / 知识库 ──────────────────────────────────────────────────
 
 pub fn fetch_meta_models(base: &str) -> Result<Vec<MetaModelView>, String> {
@@ -2014,6 +2055,20 @@ mod connection_http_tests {
         (base, worker)
     }
 
+
+    #[test]
+    fn reliability_http_failure_and_malformed_success_do_not_create_empty_read() {
+        let get = Some("GET /admin/metadata/attempts?limit=200 HTTP/1.1");
+        let (base, worker) = serve_sequence(vec![
+            (get,"503 Service Unavailable",r#"{"error":"metadata unavailable"}"#,Duration::ZERO),
+            (get,"200 OK",r#"{"total":0}"#,Duration::ZERO),
+            (get,"200 OK",r#"{"attempts":[],"total":0}"#,Duration::ZERO),
+        ]);
+        assert!(fetch_attempts(&base).is_err());
+        assert!(fetch_attempts(&base).is_err());
+        assert!(fetch_attempts(&base).unwrap().is_empty());
+        worker.join().unwrap();
+    }
 
     #[test]
     fn circuit_action_checks_fresh_identity_and_affirmative_receipt_over_http() {

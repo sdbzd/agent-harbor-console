@@ -18,6 +18,9 @@ pub struct ReliabilityUi {
     pub search: String,
     pub circuit_writable: bool,
     pub circuit_notice: Option<String>,
+    // Independent fetch evidence for analysis, deployments, attempts, errors.
+    pub read_notices: [Option<String>; 4],
+    pub deployment_stale: bool,
 }
 
 /// 熔断器动作
@@ -36,6 +39,12 @@ pub enum ReliabilityAction {
 }
 
 /// 描边小按钮（行内操作）
+fn rel_copy(zh: &'static str, en: &'static str) -> &'static str {
+    if i18n::is_zh() { zh } else { en }
+}
+
+fn unknown_read() -> &'static str { rel_copy("数据未知，尚未确认读取", "Data unknown; read not confirmed") }
+
 fn small_btn(ui: &mut Ui, text: &str) -> egui::Response {
     compact(ui, |ui| surface::small_button(ui, text))
 }
@@ -100,11 +109,19 @@ fn show_surface(
                 .scroll_bar_visibility(
                     egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
                 )
-                .show(ui, |ui| match rui.tab {
-                    0 => tab_analysis(ui, snap, analysis),
-                    1 => tab_circuits(ui, circuits, rui.circuit_writable, rui.circuit_notice.as_deref(), &mut cb),
-                    2 => tab_deployments(ui, deployments),
-                    _ => tab_attempts(ui, attempts, errors, rui),
+                .show(ui, |ui| {
+                    let sources: &[usize] = match rui.tab { 0 => &[0], 1 => &[], 2 => &[1], _ => &[2, 3] };
+                    for &source in sources {
+                        if let Some(notice) = &rui.read_notices[source] {
+                            ui.add(Label::new(RichText::new(notice).small().color(p.text_muted)).wrap());
+                        }
+                    }
+                    match rui.tab {
+                        0 => tab_analysis(ui, snap, analysis),
+                        1 => tab_circuits(ui, circuits, rui.circuit_writable, rui.circuit_notice.as_deref(), &mut cb),
+                        2 => tab_deployments(ui, deployments, rui.deployment_stale),
+                        _ => tab_attempts(ui, attempts, errors, rui),
+                    }
                 });
         });
     match cb {
@@ -211,7 +228,8 @@ fn tab_analysis(ui: &mut Ui, snap: &Snapshot, a: Option<&AnalysisView>) {
                         }
                     });
                 }
-                _ => skin::muted(ui, i18n::t("暂无错误记录")),
+                Some(_) => skin::muted(ui, i18n::t("暂无错误记录")),
+                None => skin::muted(ui, unknown_read()),
             }
         });
     };
@@ -230,15 +248,17 @@ fn tab_analysis(ui: &mut Ui, snap: &Snapshot, a: Option<&AnalysisView>) {
                             ui.add_space(3.0);
                         }
                     }
-                    _ => skin::muted(ui, i18n::t("暂无建议")),
+                    Some(_) => skin::muted(ui, i18n::t("暂无建议")),
+                    None => skin::muted(ui, unknown_read()),
                 }
             });
             skin::divider(ui);
             ui.add_space(5.0);
             skin::section_title(ui, i18n::t("网关累计"), i18n::t("来自 /admin/status"));
             ui.horizontal_wrapped(|ui| {
-                skin::kv(ui, i18n::t("总请求"), &fmt_num(snap.total_requests));
-                skin::kv(ui, i18n::t("总错误"), &fmt_num(snap.total_errors));
+                let count = |n| if snap.ok { fmt_num(n) } else { "—".into() };
+                skin::kv(ui, i18n::t("总请求"), &count(snap.total_requests));
+                skin::kv(ui, i18n::t("总错误"), &count(snap.total_errors));
             });
         });
     };
@@ -256,7 +276,8 @@ fn tab_analysis(ui: &mut Ui, snap: &Snapshot, a: Option<&AnalysisView>) {
         ui.set_width(ui.available_width());
         skin::section_title(ui, i18n::t("热点部署"), i18n::t("失败次数最多的 部署 / 模型 / 密钥"));
         ui.add_space(8.0);
-        let hot = a.map(|x| x.hot_deployments.clone()).unwrap_or_default();
+        let Some(a) = a else { skin::muted(ui, unknown_read()); return; };
+        let hot = &a.hot_deployments;
         if hot.is_empty() {
             skin::muted(ui, i18n::t("暂无热点部署"));
             return;
@@ -442,17 +463,18 @@ fn tab_circuits(ui: &mut Ui, circuits: Option<&Vec<CircuitView>>, writable: bool
 
 // ── 部署 ─────────────────────────────────────────────────────────────
 
-fn tab_deployments(ui: &mut Ui, deployments: Option<&Vec<DeploymentView>>) {
+fn tab_deployments(ui: &mut Ui, deployments: Option<&Vec<DeploymentView>>, stale: bool) {
     let p = palette_for_ui(ui);
     let list = deployments.map(|v| v.as_slice()).unwrap_or(&[]);
     let cooling = list.iter().filter(|d| d.in_cooldown()).count();
-    let total_err: u64 = list.iter().map(|d| d.error_count).sum();
+    let total_err = deployments.and_then(|rows| rows.iter().try_fold(0u64, |n, d| n.checked_add(d.error_count)));
+    let count = |n| if deployments.is_some() { fmt_num(n) } else { "—".into() };
     reliability_stats(ui, &[
-        (i18n::t("部署总数"), fmt_num(list.len() as u64), i18n::t("个").into(), p.text),
-        (i18n::t("冷却中"), fmt_num(cooling as u64), i18n::t("个").into(),
-            if cooling > 0 { p.amber } else { p.text_muted }),
-        (i18n::t("累计错误"), fmt_num(total_err), i18n::t("次").into(),
-            if total_err > 0 { p.red } else { p.text_muted }),
+        (i18n::t("部署总数"), count(list.len() as u64), i18n::t("个").into(), p.text),
+        (i18n::t("冷却中"), if stale { "—".into() } else { count(cooling as u64) }, i18n::t("个").into(),
+            if !stale && cooling > 0 { p.amber } else { p.text_muted }),
+        (i18n::t("累计错误"), total_err.map(fmt_num).unwrap_or_else(|| "—".into()), i18n::t("次").into(),
+            if total_err.is_some_and(|n| n > 0) { p.red } else { p.text_muted }),
         (i18n::t("数据源"), "deployments".into(), String::new(), p.text_muted),
     ]);
     ui.add_space(14.0);
@@ -462,7 +484,7 @@ fn tab_deployments(ui: &mut Ui, deployments: Option<&Vec<DeploymentView>>) {
         skin::section_title(ui, i18n::t("部署状态"), i18n::t("成功 / 失败计数与连续失败"));
         ui.add_space(8.0);
         if list.is_empty() {
-            skin::muted(ui, i18n::t("暂无部署记录"));
+            skin::muted(ui, if deployments.is_some() { i18n::t("暂无部署记录") } else { unknown_read() });
             return;
         }
         compact_data_table(
@@ -490,7 +512,9 @@ fn tab_deployments(ui: &mut Ui, deployments: Option<&Vec<DeploymentView>>) {
         .body(|body| {
             body.rows(30.0, list.len(), |mut row| {
                 let d = &list[row.index()];
-                let (t, c) = if d.in_cooldown() {
+                let (t, c) = if stale {
+                    (rel_copy("状态未确认", "State unconfirmed"), Tone::Neutral)
+                } else if d.in_cooldown() {
                     (i18n::t("冷却中"), Tone::Warning)
                 } else if d.consecutive_failures > 0 {
                     (i18n::t("降级"), Tone::Error)
@@ -563,7 +587,8 @@ fn tab_attempts(
             rui.only_fail = false;
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            skin::muted(ui, &i18n::tf("{} / {} 条", &[&list.len(), &all.len()]));
+            let counts = if attempts.is_some() { i18n::tf("{} / {} 条", &[&list.len(), &all.len()]) } else { "— / —".into() };
+            skin::muted(ui, &counts);
         });
     });
     ui.add_space(8.0);
@@ -573,7 +598,7 @@ fn tab_attempts(
         if !errs.is_empty() {
             skin::card(ui, |ui| {
                 ui.set_width(ui.available_width());
-                skin::section_title(ui, i18n::t("错误聚合"), i18n::t("按 分类 / 供应商 / 模型 分组"));
+                skin::section_title(ui, i18n::t("错误聚合"), rel_copy("近30天 · 按分类 / 供应商 / 模型分组", "Last 30 days · by category / provider / model"));
                 ui.add_space(8.0);
                 compact_data_table(ui, "rel_err", &[Column::auto(), Column::auto(), Column::auto(), Column::remainder()], 28.0, errs.len().min(20), 300.0)
                     .header(28.0, |mut h| {
@@ -605,7 +630,11 @@ fn tab_attempts(
                     });
             });
             ui.add_space(14.0);
+        } else {
+            skin::muted(ui, rel_copy("近30天错误聚合：已知无记录", "30-day error aggregate: no records"));
         }
+    } else {
+        skin::muted(ui, rel_copy("近30天错误聚合：读取未知", "30-day error aggregate: read unconfirmed"));
     }
 
     // 尝试记录
@@ -614,7 +643,9 @@ fn tab_attempts(
         skin::section_title(ui, i18n::t("尝试记录"), i18n::t("最近 200 条（/admin/metadata/attempts）"));
         ui.add_space(8.0);
         if list.is_empty() {
-            skin::muted(ui, i18n::t("暂无尝试记录"));
+            skin::muted(ui, if attempts.is_none() { unknown_read() }
+                else if all.is_empty() { i18n::t("暂无尝试记录") }
+                else { rel_copy("筛选无匹配，清空筛选查看已返回记录", "No matches; clear filters to see returned records") });
             return;
         }
         compact_data_table(
@@ -733,6 +764,34 @@ mod compact_reliability_tests {
                 deployment:"fixture-dep".into(),provider:"fixture-p".into(),
                 model_id:"fixture-m".into(), attempts:9,failures:2,..Default::default()
             }],
+        }
+    }
+
+    #[test]
+    fn reliability_unknown_and_confirmed_empty_are_distinct_in_native_widgets() {
+        use crate::widgets::surface_paint_test_support as paint;
+        for dark in [false, true] {
+            for width in [1600.0, 900.0] {
+                let ctx = paint::context(dark);
+                let snap = Snapshot::default();
+                let empty_deployments = Vec::new();
+                let empty_attempts = Vec::new();
+                for tab in [2usize, 3usize] {
+                    let mut rui = ReliabilityUi { tab, ..Default::default() };
+                    let mut render = |known: bool| ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1000.0))),
+                        ..Default::default()
+                    }, |ui| {
+                        let _ = show(ui, &snap, None, None, known.then_some(&empty_deployments),
+                            known.then_some(&empty_attempts), None, false, &mut rui);
+                    });
+                    let _ = render(false);
+                    layout::text(&render(false).shapes, unknown_read());
+                    let _ = render(true);
+                    let known = render(true);
+                    layout::text(&known.shapes, if tab == 2 { i18n::t("暂无部署记录") } else { i18n::t("暂无尝试记录") });
+                }
+            }
         }
     }
 

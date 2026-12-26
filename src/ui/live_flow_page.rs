@@ -499,7 +499,8 @@ impl LiveUi {
 
     pub fn show(&mut self, ui: &mut Ui, base: &str) {
         self.sync_base(base);
-        ui.add_space(8.0);
+        let short = ui.ctx().viewport_rect().height() <= 640.0;
+        ui.add_space(if short {2.0} else {8.0});
         ui.heading("实时双向流");
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.paused, "暂停");
@@ -554,15 +555,15 @@ impl LiveUi {
                         if *label=="首包P95*" {
                             label_resp.on_hover_text("采样首包P95（实时样本观测，非历史 P50）");
                         }
-                        col.label(egui::RichText::new(value).monospace().size(18.0).strong());
+                        col.label(egui::RichText::new(value).monospace().size(if short {16.0} else {18.0}).strong());
                     }
                 }
             });
             ui.small("首包为实时样本观测，非历史 P50；成功事件无源，不列。");
         }
         { let ui=&mut *ui;
-            ui.add_space(8.0);
-            egui::Frame::group(ui.style()).inner_margin(12.0).show(ui, |ui| {
+            ui.add_space(if short {3.0} else {8.0});
+            egui::Frame::group(ui.style()).inner_margin(if short {6.0} else {12.0}).show(ui, |ui| {
                 ui.strong("流向总览");
                 ui.horizontal_wrapped(|ui| {
                     ui.small(if fresh { "实时采样" } else { "最后快照" });
@@ -582,7 +583,13 @@ impl LiveUi {
                         ui.label(format!("全局上游 SSE 接收 · {}", rate_label(up_rate, fresh)));
                         ui.label(format!("全局下游 SSE 入队 · {}", rate_label(down_rate, fresh)));
                     });
-                    let budget = topology_budget(visible_height(ui), self.graph_only);
+                    let remaining = visible_height(ui);
+                    let budget = if short && !self.graph_only {
+                        // Leave real space for measurement, both detail headers
+                        // and at least one visible request row after the canvas.
+                        // One full rail is 102 points; more are reachable inside.
+                        (remaining - 156.0).clamp(102.0, 130.0)
+                    } else { topology_budget(remaining, self.graph_only) };
                     let mut picked = None;
                     egui::ScrollArea::vertical().id_salt("live_topology")
                         .max_height(budget).auto_shrink([false, true])
@@ -628,6 +635,8 @@ impl LiveUi {
                 }
             });
             ui.collapsing("测量细节", |ui| {
+                egui::ScrollArea::vertical().id_salt("live_measurement")
+                    .max_height(if short {48.0} else {160.0}).auto_shrink([false,true]).show(ui,|ui| {
                 let first_data = p95_ms(s.requests.iter().filter_map(|r| r.first_data_ms).collect());
                 let first_output = p95_ms(s.requests.iter().filter_map(Request::useful_first_ms).collect());
                 let max_gap = s.requests.iter().filter_map(Request::useful_gap_ms).max();
@@ -648,9 +657,10 @@ impl LiveUi {
                 }
                 ui.small("全局字节速率是内核归一化的上游 SSE 数据帧和下游 SSE 入队计数差值，不随渠道筛选。渠道速率仅在活跃样本均可归因时显示。");
                 ui.small("SSE 字节和有效输出不是总流量、客户端收包或 Token 计量。未观测不代表未发送。请求速率是短区间折算，成功率不含取消。");
+                });
             });
             if self.graph_only { self.exact = ExactSelection::default(); return; }
-            ui.add_space(8.0);
+            ui.add_space(if short {3.0} else {8.0});
             let rows: Vec<_> = s.requests.iter().rev().filter(|r| {
                 self.provider.as_ref().is_none_or(|name| {
                     r.attempts.iter().any(|a| a.index > 0 && &a.provider == name)
@@ -658,7 +668,10 @@ impl LiveUi {
             }).collect();
             let (red, orange, green) = (palette.failure, palette.amber, palette.response);
             if self.selected.is_none() || !rows.iter().any(|r|self.selected.as_ref()==Some(&r.id)) { self.selected=rows.first().map(|r|r.id.clone()); }
-            let list_h = (visible_height(ui) - 90.0).clamp(90.0, 240.0);
+            let remaining = visible_height(ui);
+            let list_h = if short {(remaining - 47.0).clamp(36.0, 160.0)}
+                else {(remaining - 90.0).clamp(90.0, 240.0)};
+            let detail_h = if short {(remaining - 16.0).clamp(60.0, 200.0)} else {list_h+70.0};
             let list = |ui:&mut Ui, selected:&mut Option<String>| {
                 ui.strong("并发与近期请求");
                 ui.small(self.provider.as_ref().map_or_else(
@@ -757,9 +770,9 @@ impl LiveUi {
             };
             if visible_width(ui)>=670.0 {
                 ui.columns(2,|cols| {
-                    egui::Frame::group(cols[0].style()).inner_margin(10.0).show(&mut cols[0],|ui|list(ui,&mut self.selected));
-                    egui::Frame::group(cols[1].style()).inner_margin(10.0).show(&mut cols[1],|ui|{
-                        egui::ScrollArea::vertical().id_salt("live_detail").max_height(list_h+70.0)
+                    egui::Frame::group(cols[0].style()).inner_margin(if short {5.0} else {10.0}).show(&mut cols[0],|ui|list(ui,&mut self.selected));
+                    egui::Frame::group(cols[1].style()).inner_margin(if short {5.0} else {10.0}).show(&mut cols[1],|ui|{
+                        egui::ScrollArea::vertical().id_salt("live_detail").max_height(detail_h)
                             .auto_shrink([false,true]).show(ui,|ui|detail(ui,&self.selected,&mut self.exact));
                     });
                 });
@@ -767,7 +780,7 @@ impl LiveUi {
                 egui::Frame::group(ui.style()).inner_margin(10.0).show(ui,|ui|list(ui,&mut self.selected));
                 ui.add_space(8.0);
                 egui::Frame::group(ui.style()).inner_margin(10.0).show(ui,|ui|{
-                    egui::ScrollArea::vertical().id_salt("live_detail").max_height(list_h+70.0)
+                    egui::ScrollArea::vertical().id_salt("live_detail").max_height(detail_h)
                         .auto_shrink([false,true]).show(ui,|ui|detail(ui,&self.selected,&mut self.exact));
                 });
             }
@@ -1406,10 +1419,15 @@ mod tests {
 
     #[test]
     fn short_window_detail_reachable_with_0_12_24_channels() {
-        fn texts(shape: &egui::Shape, out: &mut Vec<(String, f32)>) {
+        fn texts(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, f32)>) {
             match shape {
-                egui::Shape::Text(t) => out.push((t.galley.text().to_owned(), t.pos.y)),
-                egui::Shape::Vec(inner) => inner.iter().for_each(|s| texts(s, out)),
+                egui::Shape::Text(t) => {
+                    let bounds=t.galley.rect.translate(t.pos.to_vec2());
+                    if !t.galley.elided && clip.expand(1.0).contains_rect(bounds) {
+                        out.push((t.galley.text().to_owned(), bounds.bottom()));
+                    }
+                },
+                egui::Shape::Vec(inner) => inner.iter().for_each(|s| texts(s, clip, out)),
                 _ => {}
             }
         }
@@ -1436,10 +1454,13 @@ mod tests {
                 let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(
                     Pos2::ZERO, egui::vec2(900.0, 560.0))), ..Default::default() };
                 let output = ctx.run_ui(input, |ui| {
-                    egui::CentralPanel::default().show_inside(ui, |ui| view.show(ui, base));
+                    egui::CentralPanel::default().show_inside(ui, |ui| {
+                        ui.add_space(60.0); // reserve real app navigation / fixture banner
+                        view.show(ui, base);
+                    });
                 });
                 let mut rendered = Vec::new();
-                for clipped in &output.shapes { texts(&clipped.shape, &mut rendered); }
+                for clipped in &output.shapes { texts(&clipped.shape, clipped.clip_rect, &mut rendered); }
                 let reachable = |label: &str| rendered.iter()
                     .any(|(text, y)| text == label && *y < 560.0);
                 assert!(reachable("流向总览"), "{channels} graph_only={graph_only}: {rendered:?}");

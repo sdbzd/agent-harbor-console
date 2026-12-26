@@ -70,6 +70,27 @@ pub struct Draft {
 }
 
 impl Draft {
+    // accept_refresh invalidates the draft if its effective baseline changes.
+    // Emit only explicit changes against that still-current baseline: the Core
+    // merges supplied fields into overrides, so unchanged values must be omitted.
+    fn delta(&self, baseline: &Self) -> Option<serde_json::Value> {
+        let mut body = serde_json::Map::new();
+        let mut scoring = serde_json::Map::new();
+        if self.strategy != baseline.strategy { body.insert("strategy".into(), serde_json::json!(self.strategy)); }
+        if self.enabled != baseline.enabled { scoring.insert("enabled".into(), serde_json::json!(self.enabled)); }
+        for (key, value, old) in [
+            ("weight_reliability", self.w_rel, baseline.w_rel),
+            ("weight_speed", self.w_spd, baseline.w_spd),
+            ("weight_intelligence", self.w_int, baseline.w_int),
+            ("min_reliability", self.min_rel, baseline.min_rel),
+            ("penalty_scale", self.penalty, baseline.penalty),
+        ] {
+            if value != old { scoring.insert(key.into(), serde_json::json!(value)); }
+        }
+        if !scoring.is_empty() { body.insert("scoring".into(), serde_json::Value::Object(scoring)); }
+        if body.is_empty() { None } else { Some(serde_json::Value::Object(body)) }
+    }
+
     fn from_view(v: &StrategyView) -> Self {
         Self {
             strategy: v.strategy_effective.clone(),
@@ -377,21 +398,21 @@ fn show_surface(
                             let mut slider_changed = false;
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(i18n::t("稳定")).size(13.0));
-                                if ui.add(egui::Slider::new(&mut d.w_rel, 0.0..=100.0)).changed() {
+                                if ui.add(egui::Slider::new(&mut d.w_rel, 0.0..=100.0).clamping(egui::SliderClamping::Edits)).changed() {
                                     slider_changed = true;
                                 }
                                 ui.label(RichText::new(pct(d.w_rel, total)).strong());
                             });
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(i18n::t("速度")).size(13.0));
-                                if ui.add(egui::Slider::new(&mut d.w_spd, 0.0..=100.0)).changed() {
+                                if ui.add(egui::Slider::new(&mut d.w_spd, 0.0..=100.0).clamping(egui::SliderClamping::Edits)).changed() {
                                     slider_changed = true;
                                 }
                                 ui.label(RichText::new(pct(d.w_spd, total)).strong());
                             });
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(i18n::t("智能")).size(13.0));
-                                if ui.add(egui::Slider::new(&mut d.w_int, 0.0..=100.0)).changed() {
+                                if ui.add(egui::Slider::new(&mut d.w_int, 0.0..=100.0).clamping(egui::SliderClamping::Edits)).changed() {
                                     slider_changed = true;
                                 }
                                 ui.label(RichText::new(pct(d.w_int, total)).strong());
@@ -403,14 +424,14 @@ fn show_surface(
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(i18n::t("可靠性门槛")).size(13.0));
                                 ui.add(
-                                    egui::Slider::new(&mut d.min_rel, 0.0..=0.5)
+                                    egui::Slider::new(&mut d.min_rel, 0.0..=0.5).clamping(egui::SliderClamping::Edits)
                                         .text(i18n::t("低于则该渠道不置顶")),
                                 );
                             });
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(i18n::t("惩罚尺度")).size(13.0));
                                 ui.add(
-                                    egui::Slider::new(&mut d.penalty, 1.0..=100.0)
+                                    egui::Slider::new(&mut d.penalty, 1.0..=100.0).clamping(egui::SliderClamping::Edits)
                                         .text(i18n::t("近24h错误数每达此值, 惩罚×1/e")),
                                 );
                             });
@@ -454,18 +475,9 @@ fn show_surface(
                             ui.add_space(8.0);
 
                             ui.horizontal(|ui| {
-                                if skin::primary_button(ui, i18n::t("应用")).clicked() {
-                                    staged = Some(serde_json::json!({
-                                        "strategy": d.strategy,
-                                        "scoring": {
-                                            "enabled": d.enabled,
-                                            "weight_reliability": d.w_rel,
-                                            "weight_speed": d.w_spd,
-                                            "weight_intelligence": d.w_int,
-                                            "min_reliability": d.min_rel,
-                                            "penalty_scale": d.penalty,
-                                        }
-                                    }));
+                                let delta = d.delta(&Draft::from_view(v));
+                                if ui.add_enabled_ui(!loading && delta.is_some(), |ui| skin::primary_button(ui, i18n::t("应用"))).inner.clicked() {
+                                    staged = delta;
                                 }
                                 if strategy_ghost(ui, i18n::t("取消")).clicked() {
                                     cancel = true;
@@ -1235,6 +1247,32 @@ pub fn fallbacks_section(
 mod scoped_strategy_theme_tests {
     use super::*;
     use crate::widgets::surface_paint_test_support as paint;
+
+    #[test]
+    fn strategy_delta_does_not_pin_inherited_or_unchanged_fields() {
+        let mut v = StrategyView { strategy_effective: "least_rate".into(), strategy_config: "least_rate".into(),
+            enabled: true, weight_reliability: 50.0, weight_speed: 25.0, weight_intelligence: 25.0,
+            min_reliability: 0.1, penalty_scale: 20.0, entries: Vec::new() };
+        let baseline = Draft::from_view(&v);
+        let mut d = Draft::from_view(&v);
+        assert_eq!(d.delta(&baseline), None);
+        d.w_rel = 60.0;
+        assert_eq!(d.delta(&baseline), Some(serde_json::json!({"scoring":{"weight_reliability":60.0}})));
+        d.w_rel = baseline.w_rel;
+        d.strategy = "round_robin".into();
+        assert_eq!(d.delta(&baseline), Some(serde_json::json!({"strategy":"round_robin"})));
+        let mut state = StrategyUi { draft: Some(d), provider: None, sort: SortKey::Score, sort_asc: false,
+            presets: Vec::new(), preset_name: String::new(), active_preset: None, note: None };
+        let old = StrategyView { strategy_effective: v.strategy_effective.clone(), strategy_config: v.strategy_config.clone(),
+            enabled: v.enabled, weight_reliability: v.weight_reliability, weight_speed: v.weight_speed,
+            weight_intelligence: v.weight_intelligence, min_reliability: v.min_reliability,
+            penalty_scale: v.penalty_scale, entries: Vec::new() };
+        state.accept_refresh(Some(&old), &v);
+        assert!(state.draft.is_some());
+        v.weight_speed = 30.0;
+        state.accept_refresh(Some(&old), &v);
+        assert!(state.draft.is_none());
+    }
 
     #[test]
     fn provider_width_preserves_narrow_layout_and_uses_wide_identity_room() {

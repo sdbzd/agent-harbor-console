@@ -829,6 +829,31 @@ mod responsive_route_layout_tests {
     }
 
     #[test]
+    fn local_fallback_editor_preserves_order_and_rejects_stale_draft() {
+        let temp=local_scope::tests::Temp::new();
+        temp.put("fallback:\n  - old-model\n");
+        let io=temp.io();
+        let mut scope=LocalRouteScope::enter(&io).unwrap();
+        let mut stamp=Some(scope.revision);
+        let mut slot=None;
+        let mut draft=CfgDraft::new(RouteCfg::load(&io),&io);
+        assert_eq!(draft.cur.fallback, vec!["old-model".to_string()]);
+        draft.cur.fallback=vec!["first/model".into(),"backup:model".into()];
+        assert!(matches!(save_cfg_draft(&mut scope,&io,&mut stamp,&mut slot,draft),RoutesAction::Note(Ok(_))));
+        assert_eq!(RouteCfg::load(&io).fallback,vec!["first/model".to_string(),"backup:model".to_string()]);
+        assert!(slot.is_none() && stamp.is_none());
+
+        let mut stamp=Some(scope.revision);
+        let mut draft=CfgDraft::new(RouteCfg::load(&io),&io);
+        draft.cur.fallback=vec!["must-not-write".into()];
+        temp.put("fallback:\n  - external-edit\n");
+        let before=std::fs::read(io.config_path()).unwrap();
+        assert!(matches!(save_cfg_draft(&mut scope,&io,&mut stamp,&mut slot,draft),RoutesAction::Note(Err(_))));
+        assert_eq!(std::fs::read(io.config_path()).unwrap(),before);
+        assert!(slot.is_none() && stamp.is_none());
+    }
+
+    #[test]
     fn route_cfg_before_write_error_preserves_draft_but_revision_conflict_discards() {
         let temp=local_scope::tests::Temp::new();
         temp.put("routing: {}\n");

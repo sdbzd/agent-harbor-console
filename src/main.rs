@@ -1250,7 +1250,6 @@ impl App {
         self.exclude_mtime = None;
         self.exclude.clear();
         self.exclude_err = None;
-        self.sui.fallback_editing = false;
         self.sui.agent_editing = false;
         self.sui.agent_models_draft.clear();
         self.radar = ui::radar_page::RadarUi::default();
@@ -2275,6 +2274,11 @@ impl eframe::App for App {
                         }
                     }
                     settings_page::Action::None => {}
+                    settings_page::Action::OpenRoutes => {
+                        self.rtu.leave_local_editor();
+                        self.rtu.tab = 0;
+                        self.page = Page::Routes;
+                    }
                     settings_page::Action::ApplyUrl(u) => {
                         if self.svc.busy() || self.svc.starting.is_some() {
                             self.toast = Some((i18n::t("服务操作进行中，请稍后修改地址").into(), theme::AMBER, Instant::now()));

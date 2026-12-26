@@ -11,6 +11,7 @@ use egui_extras::Column;
 
 
 use super::*;
+use super::tab_providers::{key_counts_text, reported_count};
 
 // ── 路由组 ───────────────────────────────────────────────────────────
 
@@ -133,30 +134,30 @@ pub(super) fn tab_groups(
                         ui.add(Label::new(RichText::new(&p.name).size(12.5)).truncate());
                     });
                     row.col(|ui| {
-                        if p.enabled {
-                            status_text(ui, i18n::t("启用"), palette.green);
-                        } else {
-                            status_text(ui, i18n::t("停用"), palette.text_muted)
+                        match p.enabled_reported {
+                            Some(true) => status_text(ui, i18n::t("启用"), palette.green),
+                            Some(false) => status_text(ui, i18n::t("停用"), palette.text_muted),
+                            None => status_text(ui, i18n::t("未知"), palette.text_muted),
                         }
                     });
                     row.col(|ui| status_text(ui, h, c));
                     row.col(|ui| {
                         ui.label(
-                            RichText::new(format!("{}/{}", p.available_keys, p.total_keys))
+                            RichText::new(key_counts_text(p.available_keys_reported, p.total_keys_reported))
                                 .size(11.5)
-                                .color(if p.available_keys > 0 {
+                                .color(if p.available_keys_reported.is_some_and(|n| n > 0 && p.total_keys_reported.is_none_or(|t| n <= t)) {
                                     palette.text
                                 } else {
                                     palette.text_muted
                                 }),
                         );
                     });
-                    row.col(|ui| skin::muted(ui, &fmt_num(p.models_count)));
+                    row.col(|ui| skin::muted(ui, &reported_count(p.models_count_reported)));
                     row.col(|ui| {
-                        if p.configured {
-                            skin::muted(ui, "✓");
-                        } else {
-                            ui.label(RichText::new(i18n::t("未配置")).size(11.0).color(palette.amber));
+                        match p.configured_reported {
+                            Some(true) => { skin::muted(ui, "✓"); }
+                            Some(false) => { ui.label(RichText::new(i18n::t("未配置")).size(11.0).color(palette.amber)); }
+                            None => { skin::muted(ui, "—"); }
                         }
                     });
                 });

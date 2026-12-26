@@ -1298,6 +1298,35 @@ mod route_reported_enabled_tests {
     }
 }
 
+fn parse_group_provider(g: &Value) -> GroupProvView {
+    GroupProvView {
+        name: s(&g["name"]),
+        configured: g["configured"].as_bool().unwrap_or(false),
+        enabled: g["enabled"].as_bool().unwrap_or(false),
+        health: s(&g["health_status"]),
+        available_keys: u(&g["available_keys"]),
+        total_keys: u(&g["total_keys"]),
+        models_count: u(&g["models_count"]),
+        configured_reported: g["configured"].as_bool(),
+        enabled_reported: g["enabled"].as_bool(),
+        available_keys_reported: g["available_keys"].as_u64(),
+        total_keys_reported: g["total_keys"].as_u64(),
+        models_count_reported: g["models_count"].as_u64(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn route_group_provider_requires_explicit_runtime_evidence() {
+    let missing = parse_group_provider(&serde_json::json!({"name":"a"}));
+    let invalid = parse_group_provider(&serde_json::json!({"enabled":"false","configured":null,"available_keys":-1,"total_keys":"0","models_count":null}));
+    for p in [missing, invalid] {
+        assert_eq!((p.enabled_reported,p.configured_reported,p.available_keys_reported,p.total_keys_reported,p.models_count_reported), (None,None,None,None,None));
+    }
+    let known = parse_group_provider(&serde_json::json!({"enabled":false,"configured":true,"available_keys":0,"total_keys":0,"models_count":0}));
+    assert_eq!((known.enabled_reported,known.configured_reported,known.available_keys_reported,known.total_keys_reported,known.models_count_reported), (Some(false),Some(true),Some(0),Some(0),Some(0)));
+}
+
 pub fn fetch_groups(base: &str) -> Result<Vec<RouteGroupView>, String> {
     let v = get_json(base, "/admin/routing/groups")?;
     require_runtime_rows(&v, "groups")?;
@@ -1314,15 +1343,7 @@ pub fn fetch_groups(base: &str) -> Result<Vec<RouteGroupView>, String> {
                         .as_array()
                         .map(|p| {
                             p.iter()
-                                .map(|g| GroupProvView {
-                                    name: s(&g["name"]),
-                                    configured: g["configured"].as_bool().unwrap_or(false),
-                                    enabled: g["enabled"].as_bool().unwrap_or(false),
-                                    health: s(&g["health_status"]),
-                                    available_keys: u(&g["available_keys"]),
-                                    total_keys: u(&g["total_keys"]),
-                                    models_count: u(&g["models_count"]),
-                                })
+                                .map(parse_group_provider)
                                 .collect()
                         })
                         .unwrap_or_default(),

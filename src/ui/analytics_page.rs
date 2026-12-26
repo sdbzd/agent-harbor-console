@@ -1475,3 +1475,11 @@ fn metadata_and_failure_tabs_keep_unknown_distinct_and_omit_duplicate_gateway_ca
         }
     }
 }
+
+
+#[cfg(all(windows, feature = "fixture-frame-export"))]
+pub(crate) fn fixture_week_request_overview(ui: &mut Ui, history: &crate::gateway::UsageHistory) {
+    // Capture a lower, normally scrolled production block by its exact renderer.
+    // The caller applies the same theme boundary as the Analytics page.
+    week_request_overview(ui, history);
+}

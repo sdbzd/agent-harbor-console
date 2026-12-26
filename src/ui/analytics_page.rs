@@ -4,7 +4,7 @@
 use crate::kernel::i18n;
 use crate::gateway::{AnalyticsView, ModelUsageDay, Snapshot, TaskView};
 use crate::theme::*;
-use crate::widgets::{ago, compact_data_table, data_table, fmt_latency, fmt_num, fmt_uptime};
+use crate::widgets::{ago, compact_data_table, data_table, fmt_latency, fmt_num};
 use super::trace_page::observation_skin::{
     self as skin, badge, bar_chart, card, divider, fetch_freshness, hbar, kv,
     muted, page_header, primary_button, section_title, segmented, stat_grid,
@@ -21,6 +21,8 @@ pub struct AnalyticsUi {
     model_usage_date: Option<String>,
     context: super::context_inspector::ContextInspectorUi,
     heat: crate::gateway::HeatRange,
+    metadata_error: Option<String>,
+    metadata_loaded_at: Option<std::time::Instant>,
 }
 
 fn context_tab_label() -> &'static str {
@@ -32,17 +34,26 @@ impl Default for AnalyticsUi {
         Self { tab: 0, search: String::new(), model_usage_selection: None,
             model_usage_date: None,
             context: super::context_inspector::ContextInspectorUi::default(),
-            heat: crate::gateway::HeatRange::Month }
+            heat: crate::gateway::HeatRange::Month, metadata_error: None, metadata_loaded_at: None }
     }
 }
 
 impl AnalyticsUi {
     pub(crate) fn reset_context_inspector(&mut self) { self.context.reset(); }
+    pub(crate) fn metadata_loaded(&mut self) {
+        self.metadata_error = None;
+        self.metadata_loaded_at = Some(std::time::Instant::now());
+    }
+    pub(crate) fn metadata_failed(&mut self, error: String) { self.metadata_error = Some(error); }
+    pub(crate) fn reset_metadata(&mut self) {
+        self.metadata_error = None;
+        self.metadata_loaded_at = None;
+    }
 }
 
 pub fn show(
     ui: &mut Ui,
-    snap: &Snapshot,
+    _snap: &Snapshot,
     analytics: Option<&AnalyticsView>,
     tasks: Option<&Vec<TaskView>>,
     history: &crate::gateway::UsageHistory,
@@ -91,6 +102,19 @@ pub fn show(
                     ui.add(egui::Label::new(RichText::new(msg).color(skin::color(ui, AMBER))).wrap());
                 }
             }
+            if matches!(aui.tab, 2 | 3) {
+                if let Some(t) = aui.metadata_loaded_at {
+                    muted(ui, &i18n::tf("上次成功读取：{} 秒前", &[&t.elapsed().as_secs()]));
+                }
+                if let Some(e) = aui.metadata_error.as_deref() {
+                    let msg = if analytics.is_some() {
+                        i18n::tf("元数据统计读取失败：{}（保留上次成功数据，可刷新重试）", &[&e])
+                    } else {
+                        i18n::tf("元数据统计读取失败：{}（尚无数据，可刷新重试）", &[&e])
+                    };
+                    ui.add(Label::new(RichText::new(msg).color(skin::color(ui, AMBER))).wrap());
+                }
+            }
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .scroll_bar_visibility(
@@ -100,7 +124,7 @@ pub fn show(
                     0 => tab_usage(ui, history, aui),
                     1 => tab_tasks(ui, tasks, aui),
                     2 => tab_models(ui, analytics),
-                    3 => tab_meta(ui, snap, analytics),
+                    3 => tab_meta(ui, analytics),
                     _ => aui.context.show(ui, base),
                 });
         });
@@ -807,6 +831,8 @@ fn tab_tasks(ui: &mut Ui, tasks: Option<&Vec<TaskView>>, aui: &mut AnalyticsUi) 
 // ── 模型失败 ─────────────────────────────────────────────────────────
 
 fn tab_models(ui: &mut Ui, analytics: Option<&AnalyticsView>) {
+    // The gateway reports a 30-day error summary, not an all-time count.
+    ui.label(RichText::new(i18n::t("近30天")).small().color(skin::color(ui, TEXT_MUTED)));
     let err_total = analytics
         .map(|a| fmt_num(a.error_total))
         .unwrap_or_else(|| "—".to_string());
@@ -821,11 +847,15 @@ fn tab_models(ui: &mut Ui, analytics: Option<&AnalyticsView>) {
         .unwrap_or_else(|| "—".to_string());
     stat_grid(ui, &[
         (i18n::t("错误总数"), err_total, i18n::t("次").into(), RED),
-        (i18n::t("失败模型"), failing, i18n::t("个").into(), AMBER),
+        (i18n::t("排行模型数"), failing, i18n::t("个").into(), AMBER),
         (i18n::t("错误分类"), cats, i18n::t("类").into(), TEXT),
         (i18n::t("学习到限流"), learned, i18n::t("条").into(), TEXT),
     ]);
     ui.add_space(14.0);
+    if analytics.is_none() {
+        muted(ui, i18n::t("尚无元数据统计，无法判断是否存在失败"));
+        return;
+    }
 
     responsive_pair(ui, 760.0, |ui| {
         card(ui, |ui| {
@@ -909,94 +939,40 @@ fn tab_models(ui: &mut Ui, analytics: Option<&AnalyticsView>) {
 
 // ── 元数据统计 ───────────────────────────────────────────────────────
 
-fn tab_meta(ui: &mut Ui, snap: &Snapshot, analytics: Option<&AnalyticsView>) {
-    let models = analytics
-        .map(|a| fmt_num(a.total_models))
-        .unwrap_or_else(|| fmt_num(snap.model_total()));
-    let usage_rec = analytics
-        .map(|a| fmt_num(a.usage_records))
-        .unwrap_or_else(|| "—".to_string());
-    let sources = analytics
-        .map(|a| a.synced_sources.to_string())
-        .unwrap_or_else(|| "—".to_string());
-    let learned = analytics
-        .map(|a| fmt_num(a.learned_rate_limits))
-        .unwrap_or_else(|| "—".to_string());
+fn tab_meta(ui: &mut Ui, analytics: Option<&AnalyticsView>) {
+    // Metadata totals are not the runtime model catalog. The gateway status
+    // belongs to the Settings status card; do not repeat it here.
+    let display = |f: fn(&AnalyticsView) -> u64| analytics.map(|a| fmt_num(f(a)))
+        .unwrap_or_else(|| "—".into());
     stat_grid(ui, &[
-        (i18n::t("模型总数"), models, i18n::t("个").into(), TEXT),
-        (i18n::t("用量记录"), usage_rec, i18n::t("条").into(), TEXT),
-        (i18n::t("同步源"), sources, i18n::t("个").into(), TEXT),
-        (i18n::t("学习到限流"), learned, i18n::t("条").into(), TEXT),
+        (i18n::t("模型总数"), display(|a| a.total_models), i18n::t("个").into(), TEXT),
+        (i18n::t("用量记录"), display(|a| a.usage_records), i18n::t("条").into(), TEXT),
+        (i18n::t("同步源"), display(|a| a.synced_sources), i18n::t("个").into(), TEXT),
+        (i18n::t("学习到限流"), display(|a| a.learned_rate_limits), i18n::t("条").into(), TEXT),
     ]);
     ui.add_space(14.0);
-
-    responsive_pair(ui, 760.0, |ui| {
-        card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            section_title(ui, i18n::t("元数据覆盖"), i18n::t("模型能力与价格已知比例"));
-            ui.add_space(8.0);
-            match analytics {
-                Some(a) => {
-                    let total = a.total_models.max(1);
-                    let pct = |n: u64| n as f64 / total as f64 * 100.0;
-                    hbar(
-                        ui,
-                        i18n::t("上下文窗口"),
-                        pct(a.with_context_window) as f32,
-                        100.0,
-                        BLUE,
-                    );
-                    hbar(ui, i18n::t("有价格"), pct(a.with_pricing) as f32, 100.0, GREEN);
-                    hbar(ui, i18n::t("支持视觉"), pct(a.with_vision) as f32, 100.0, AMBER);
-                    ui.add_space(8.0);
-                    divider(ui);
-                    ui.add_space(6.0);
-                    kv(
-                        ui,
-                        i18n::t("上下文窗口"),
-                        &format!(
-                            "{} / {}",
-                            fmt_num(a.with_context_window),
-                            fmt_num(a.total_models)
-                        ),
-                    );
-                    kv(
-                        ui,
-                        i18n::t("有价格"),
-                        &format!("{} / {}", fmt_num(a.with_pricing), fmt_num(a.total_models)),
-                    );
-                    kv(
-                        ui,
-                        i18n::t("支持视觉"),
-                        &format!("{} / {}", fmt_num(a.with_vision), fmt_num(a.total_models)),
-                    );
-                }
-                None => muted(ui, i18n::t("正在读取…")),
+    card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        section_title(ui, i18n::t("元数据覆盖"), i18n::t("模型能力与价格已知比例"));
+        ui.add_space(8.0);
+        let Some(a) = analytics else {
+            muted(ui, i18n::t("尚无元数据统计，无法判断覆盖率"));
+            return;
+        };
+        for (label, count, color) in [
+            (i18n::t("上下文窗口"), a.with_context_window, BLUE),
+            (i18n::t("有价格"), a.with_pricing, GREEN),
+            (i18n::t("支持视觉"), a.with_vision, AMBER),
+        ] {
+            if a.total_models > 0 && count <= a.total_models {
+                hbar(ui, label, (count as f64 / a.total_models as f64 * 100.0) as f32, 100.0, color);
             }
-        });
-    }, |ui| {
-        card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            section_title(ui, i18n::t("网关状态"), i18n::t("运行期累计"));
-            ui.add_space(8.0);
-            kv(ui, i18n::t("版本"), &snap.version);
-            kv(ui, i18n::t("运行时长"), &fmt_uptime(snap.uptime_seconds));
-            kv(
-                ui,
-                i18n::t("供应商"),
-                &i18n::tf("{} 个（{} 健康）", &[&snap.providers.len(), &snap.healthy_count()]),
-            );
-            let keys = snap.reported_key_counts();
-            let available = keys.available.map(fmt_num).unwrap_or_else(|| "—".into());
-            let total = keys.total.map(fmt_num).unwrap_or_else(|| "—".into());
-            kv(
-                ui,
-                i18n::t("密钥"),
-                &i18n::tf("{} / {} 可用", &[&available, &total]),
-            );
-            kv(ui, i18n::t("总请求"), &fmt_num(snap.total_requests));
-            kv(ui, i18n::t("总错误"), &fmt_num(snap.total_errors));
-        });
+            kv(ui, label, &format!("{} / {}", fmt_num(count), fmt_num(a.total_models)));
+        }
+        if a.total_models == 0 || [a.with_context_window, a.with_pricing, a.with_vision]
+            .iter().any(|n| *n > a.total_models) {
+            muted(ui, i18n::t("覆盖率未知：分母为零或统计不一致"));
+        }
     });
 }
 
@@ -1446,5 +1422,56 @@ mod daily_model_render_tests {
         let old = render(ModelUsageWeek::default(), &mut state);
         assert!(old.iter().any(|word| word == i18n::t("当前网关未提供按模型的每日用量")), "{old:?}");
         assert!(!old.iter().any(|text| text.contains("0 Token")), "{old:?}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn metadata_and_failure_tabs_keep_unknown_distinct_and_omit_duplicate_gateway_card() {
+    fn collect(shape: &egui::Shape, words: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => words.push(t.galley.text().to_owned()),
+            egui::Shape::Vec(shapes) => for s in shapes { collect(s, words); },
+            _ => {}
+        }
+    }
+    let snap = Snapshot { version: "fixture-gateway-only-in-settings".into(), ..Default::default() };
+    let history = crate::gateway::UsageHistory::new(crate::kernel::repaint::repaint_fn(|| {}));
+    let zero = AnalyticsView::default();
+    for dark in [false, true] {
+        for (w, h) in [(1600.0,1000.0),(900.0,560.0)] {
+            let ctx = egui::Context::default();
+            crate::theme::apply_light(&ctx);
+            crate::theme::set_graphite(&ctx,dark);
+            let render = |tab, data: Option<&AnalyticsView>, fail| {
+                let mut state = AnalyticsUi { tab, ..Default::default() };
+                if data.is_some() { state.metadata_loaded(); }
+                if fail { state.metadata_failed("fixture-read-error".into()); }
+                let frame = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w,h))),
+                    ..Default::default()
+                }, |ui| {
+                    crate::theme::graphite::scope(ui, |ui| {
+                        show(ui, &snap, data, None, &history, false, &mut state, "");
+                    });
+                });
+                let mut words = Vec::new();
+                for shape in &frame.shapes { collect(&shape.shape, &mut words); }
+                words.join("\n")
+            };
+            let missing = render(3,None,true);
+            assert!(missing.contains(i18n::t("尚无元数据统计，无法判断覆盖率")), "{missing}");
+            assert!(missing.contains("fixture-read-error"));
+            assert!(!missing.contains("fixture-gateway-only-in-settings"));
+            assert!(!missing.contains(i18n::t("网关状态")));
+            let known = render(3,Some(&zero),true);
+            assert!(known.contains(i18n::t("覆盖率未知：分母为零或统计不一致")), "{known}");
+            assert!(known.contains("0 / 0"));
+            assert!(known.contains("fixture-read-error"));
+            let failures = render(2,None,true);
+            assert!(failures.contains(i18n::t("尚无元数据统计，无法判断是否存在失败")), "{failures}");
+            assert!(!failures.contains(i18n::t("暂无失败记录")));
+            assert!(render(2,Some(&zero),false).contains(i18n::t("暂无失败记录")));
+        }
     }
 }

@@ -124,11 +124,14 @@ fn status_and_appearance(ui: &mut Ui, snap: Option<&Snapshot>, action: &mut Acti
             ui.add_space(8.0);
             match snap {
                 Some(s) => {
+                    let keys = s.reported_key_counts();
+                    let available = keys.available.map(fmt_num).unwrap_or_else(|| "—".into());
+                    let total = keys.total.map(fmt_num).unwrap_or_else(|| "—".into());
                     let metrics = [
                         (i18n::t("版本"), s.version.clone()),
                         (i18n::t("运行时长"), fmt_uptime(s.uptime_seconds)),
-                        (i18n::t("提供方"), s.providers.len().to_string()),
-                        (i18n::t("密钥"), s.reported_key_counts().total.map(fmt_num).unwrap_or_else(|| "—".into())),
+                        (i18n::t("提供方"), i18n::tf("{} 个（{} 健康）", &[&s.providers.len(), &s.healthy_count()])),
+                        (i18n::t("密钥"), i18n::tf("{} / {} 可用", &[&available, &total])),
                         (i18n::t("总请求"), fmt_num(s.total_requests)),
                         (i18n::t("总错误"), fmt_num(s.total_errors)),
                     ];
@@ -688,8 +691,10 @@ fn settings_fallback_navigation_is_available_without_runtime_config() {
 #[test]
 fn settings_status_and_appearance_pair_wide_stack_narrow_without_clipping() {
     use crate::ui::dashboard_page::compact_layout_test_support as layout;
-    let snap = Snapshot { version: "0.3.3-test.123456789".into(), total_requests: 303_456_789,
-        ..Default::default() };
+    let snap = Snapshot { ok: true, version: "0.3.3-test.123456789".into(), total_requests: 303_456_789,
+        providers: vec![crate::gateway::ProviderView { name: "fixture".into(), computed_status: "healthy".into(),
+            total_keys: 7, available_keys: 5, total_keys_reported: Some(7), available_keys_reported: Some(5),
+            ..Default::default() }], ..Default::default() };
     for ((width, paired), dark) in [(1200.0, true), (900.0, true), (500.0, false)]
         .into_iter().flat_map(|pair| [(pair, false), (pair, true)]) {
         let ctx = egui::Context::default();
@@ -709,6 +714,8 @@ fn settings_status_and_appearance_pair_wide_stack_narrow_without_clipping() {
         assert!(viewport.expand(1.0).contains_rect(gateway));
         assert!(viewport.expand(1.0).contains_rect(appearance));
         layout::in_card(gateway, layout::text(&output.shapes, &snap.version));
+        layout::in_card(gateway, layout::text(&output.shapes, &i18n::tf("{} / {} 可用", &[&"5", &"7"])));
+        layout::in_card(gateway, layout::text(&output.shapes, &i18n::tf("{} 个（{} 健康）", &[&1, &1])));
         layout::in_card(appearance, layout::text(&output.shapes, i18n::t("关于")));
         layout::in_card(appearance, layout::text(&output.shapes, env!("HARBOR_CONSOLE_BUILD_VERSION")));
     }

@@ -45,18 +45,31 @@ impl KeyExportRow {
             last_http_error: key.last_error_status,
         }
     }
+    pub fn from_local(provider: &str, key: &KeyView, configured_off: Option<bool>) -> Self {
+        Self { provider:provider.into(), key_masked:key_mask_for_display(&key.masked),
+            status:(match configured_off {
+                Some(true) => "local_config_disabled",
+                Some(false) => "local_config_not_disabled",
+                None => "local_config_unknown",
+            }).into(),
+            last_http_error:None }
+    }
 }
 
 #[derive(Clone)]
 pub struct ExportState {
     pub raw: Option<Vec<KeyExportRow>>,
+    local_config: bool,
     pub loading: bool,
     pub status: Option<(bool, String)>,
 }
 
 impl ExportState {
     pub fn new(items: Vec<KeyExportRow>) -> Self {
-        Self { raw: Some(items), loading: false, status: None }
+        Self { raw: Some(items), local_config:false, loading: false, status: None }
+    }
+    pub fn new_local(items: Vec<KeyExportRow>) -> Self {
+        Self { raw: Some(items), local_config:true, loading:false, status:None }
     }
 }
 
@@ -120,11 +133,12 @@ pub fn show(
         let resp = Modal::new(Id::new("dlg_add"))
             .frame(MODAL_FRAME())
             .show(ctx, |ui| {
-                ui.label(RichText::new(i18n::t("添加密钥")).heading().strong());
+                ui.set_max_width(dialog_width(ctx.content_rect().width(),440.0));
+                ui.label(RichText::new(ctl_text("添加密钥 / 批量导入", "Add keys / batch import")).heading().strong());
                 ui.monospace(&local_path);
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new(i18n::t("选择提供方，粘贴该提供方的 API key。"))
+                    RichText::new(ctl_text("请选择本机渠道。粘贴一把或多把原始 API Key，每行一把；整批检查通过后一次保存。", "Select a local provider. Paste one or more original API keys, one per line; the whole batch is checked before one save."))
                         .small()
                         .color(TEXT_MUTED),
                 );
@@ -141,27 +155,38 @@ pub fn show(
                                 .color(TEXT_MUTED),
                         );
                     }
-                    for p in &names {
-                        let sel = add.provider == *p;
-                        if chip(ui, p, sel).clicked() {
-                            add.provider = p.clone();
-                        }
+                    if !names.is_empty() {
+                        egui::ComboBox::from_id_salt("add-credential-provider").selected_text(add.provider.as_str())
+                            .show_ui(ui,|ui| {
+                                egui::ScrollArea::vertical().max_height(160.0).show(ui,|ui| {
+                                    for p in &names {
+                                        if ui.selectable_label(add.provider==*p,p.as_str()).clicked() {
+                                            add.provider=p.clone();
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            });
                     }
                 });
                 ui.add_space(8.0);
                 ui.label(RichText::new(i18n::t("密钥值")).small().color(TEXT_MUTED));
                 ui.add_sized(
-                    [440.0, 26.0],
-                    egui::TextEdit::singleline(&mut add.key)
+                    [dialog_width(ctx.content_rect().width(), 440.0), 76.0],
+                    egui::TextEdit::multiline(&mut add.key)
+                        .desired_rows(3)
                         .password(true)
-                        .hint_text(i18n::t("粘贴 API key"))
+                        .hint_text(ctl_text("每行一把 API Key（输入隐藏）", "One API key per line (input masked)"))
                         .font(egui::TextStyle::Monospace),
                 );
+                let count=add.key.lines().filter(|line|!line.trim().is_empty()).count();
+                ui.small(if i18n::is_zh(){format!("待检查：{count} 行")}else{format!("{count} lines pending validation")});
                 ui.add_space(8.0);
                 ui.label(RichText::new(i18n::t("新增密钥继承渠道的计费分级；请在添加前核对实际收费政策。")).small().color(TEXT_MUTED));
                 ui.add_space(14.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if primary_button(ui, i18n::t("添加")).clicked() {
+                    let ready=!add.key.trim().is_empty() && kui.prov_enabled.contains_key(&add.provider);
+                    if ui.add_enabled_ui(ready,|ui|primary_button(ui,i18n::t("添加"))).inner.clicked() {
                         do_add = true;
                     }
                     if outline_button(ui, i18n::t("取消")).clicked() {
@@ -172,18 +197,22 @@ pub fn show(
         if resp.should_close() {
             cancel = true;
         }
-        if do_add && !add.key.trim().is_empty() && !add.provider.trim().is_empty() {
-            // 直写 keys.yaml（用户裁定 2026-11-03：不再走 /admin 的增删接口）
+        if do_add && !cancel && !add.key.trim().is_empty() && !add.provider.trim().is_empty() {
+            // One verified local write for the whole batch. No plaintext leaves
+            // the form/writer; selected-gateway runtime is a separate authority.
             let prov = add.provider.clone();
-            let value = add.key.trim().to_string();
-            let result = add_local_key(kui,&prov,&value);
+            let result = add_local_keys(kui,&prov,&add.key);
             match result {
-                Ok(()) => {
+                Ok(count) => {
                     kui.io_error = None;
                     kui.focus_provider(&prov);
                     kui.clear_file_drafts();
                     kui.reload();
-                    kui.note_local(Ok(ctl_text("已写入本地密钥文件，网关生效未确认","Local key file written; gateway application unconfirmed").into()));
+                    kui.note_local(Ok(if i18n::is_zh() {
+                        format!("已保存 {count} 把本机凭据；网关生效未确认")
+                    } else {
+                        format!("Saved {count} local credentials; gateway application unconfirmed")
+                    }));
                 }
                 Err(e) => {
                     kui.reload();
@@ -293,11 +322,13 @@ pub fn show(
         let mut close = false;
         let mut do_copy = false;
         let mut do_save = false;
-        let text = ex.raw.as_deref().map(build_metadata_json);
+        let text = ex.raw.as_deref().map(|items|build_metadata_json(items,ex.local_config));
         let resp = Modal::new(Id::new("dlg_export"))
             .frame(KEY_MODAL_FRAME())
             .show(ctx, |ui| crate::theme::graphite::scope(ui, |ui| {
-                ui.label(RichText::new(ctl_text("导出脱敏信息", "Export redacted metadata")).heading().strong());
+                ui.label(RichText::new(if ex.local_config {
+                    ctl_text("导出本机脱敏信息", "Export local redacted metadata")
+                } else { ctl_text("导出脱敏信息", "Export redacted metadata") }).heading().strong());
                 ui.label(ctl_text("仅供查看；不含密钥，不能用于恢复或导入。",
                     "For inspection only. This contains no credentials and cannot be used to restore or import keys."));
                 ui.add_space(8.0);
@@ -685,9 +716,10 @@ fn dlg_picker(
     }
 }
 
-fn build_metadata_json(items: &[KeyExportRow]) -> String {
+fn build_metadata_json(items: &[KeyExportRow],local_config: bool) -> String {
     serde_json::to_string_pretty(&serde_json::json!({
         "kind": "harbor-console-key-metadata",
+        "source": if local_config {"local_config_only"}else{"runtime_snapshot"},
         "contains_credentials": false,
         "keys": items,
     })).unwrap_or_default()
@@ -705,17 +737,50 @@ fn local_mutation_error() -> String {
     ctl_text("本地文件操作未确认，请核对配置。","Local file operation not confirmed; check configuration.").into()
 }
 
-fn add_local_key(kui: &mut KeysUi, prov: &str, value: &str) -> Result<(),String> {
+/// Raw credential input only; never accept a redacted export as a credential.
+fn batch_key_values(input: &str) -> Result<Vec<&str>, String> {
+    let invalid = || ctl_text("导入内容无效：每行一把原始密钥，最多 500 把，不能包含脱敏值或 JSON。",
+        "Invalid import: one original key per line, at most 500, no redacted values or JSON.").to_string();
+    if input.len() > 256 * 1024 { return Err(invalid()); }
+    let mut values = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    for value in input.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if values.len() >= 500 || value.len() > 8192 || value.chars().any(|c| c.is_control() || c.is_whitespace())
+            || value.starts_with("••••") || value.starts_with('{') || value.starts_with('[') {
+            return Err(invalid());
+        }
+        if !ids.insert(key_fingerprint(value)) {
+            return Err(ctl_text("导入批次含重复密钥；未保存任何条目。", "Duplicate keys in import; no entries saved.").into());
+        }
+        values.push(value);
+    }
+    if values.is_empty() { return Err(invalid()); }
+    Ok(values)
+}
+
+fn add_local_keys(kui: &mut KeysUi, prov: &str, input: &str) -> Result<usize,String> {
+    let values = batch_key_values(input)?;
     let io=kui.prepare_local_draft_write()?;
     if !io.read_enabled().map_err(|_|local_mutation_error())?.contains_key(prov) {
         return Err(i18n::t("渠道尚未出现在本地配置，请核对部署目录").into());
     }
     let keys = io.read_keys().map_err(|_|local_mutation_error())?;
-    let new_id=key_fingerprint(value);
-    if value.is_empty() || keys.get(prov).is_some_and(|ks| ks.iter().any(|k| key_fingerprint(k)==new_id)) {
-        return Err(i18n::t("该渠道已配置这把密钥").into());
+    let existing: std::collections::HashSet<_> = keys.get(prov).into_iter().flatten().map(|k| key_fingerprint(k)).collect();
+    if values.iter().any(|v| existing.contains(&key_fingerprint(v))) {
+        return Err(ctl_text("与已有密钥重复；整批未保存。", "Existing key duplicated; the whole batch was not saved.").into());
     }
-    io.ensure_provider(Target::Keys,prov,|e| e.list_add_allow_empty("api_keys",value)).map_err(|_|local_mutation_error())
+    // Edits accumulate in memory before ensure_provider commits the file
+    // once; a closure error cannot publish a partial batch.
+    io.ensure_provider(Target::Keys,prov,|e| {
+        for value in &values { e.list_add_allow_empty("api_keys",value)?; }
+        Ok(())
+    }).map_err(|_|local_mutation_error())?;
+    Ok(values.len())
+}
+
+#[cfg(test)]
+fn add_local_key(kui: &mut KeysUi, prov: &str, value: &str) -> Result<(),String> {
+    add_local_keys(kui,prov,value).map(|_| ())
 }
 
 fn delete_local_key(kui: &mut KeysUi, prov: &str, kid: &str) -> Result<bool,String> {
@@ -800,7 +865,7 @@ mod key_metadata_export_tests {
             masked: secret.into(), key_id: secret.into(), status: secret.into(),
             rpd_limit: Some(500), display_percent: Some(90.0), ..Default::default()
         });
-        let export = build_metadata_json(&[row]);
+        let export = build_metadata_json(&[row],false);
         let value: serde_json::Value = serde_json::from_str(&export).unwrap();
         assert!(!export.contains(secret));
         assert_eq!(value["contains_credentials"], false);
@@ -808,6 +873,17 @@ mod key_metadata_export_tests {
         assert_eq!(value["keys"][0]["status"], "unknown");
         assert!(value["keys"][0].get("key").is_none());
         assert!(value["keys"][0].get("rpd_limit").is_none());
+        assert_eq!(value["source"],"runtime_snapshot");
+        let local=KeyExportRow::from_local("local-fixture",&KeyView {masked:secret.into(),last_error_status:Some(429),..Default::default()},Some(true));
+        let output=build_metadata_json(&[local],true);
+        let value:serde_json::Value=serde_json::from_str(&output).unwrap();
+        assert!(!output.contains(secret));
+        assert_eq!(value["source"],"local_config_only");
+        assert_eq!(value["contains_credentials"],false);
+        assert_eq!(value["keys"][0]["status"],"local_config_disabled");
+        assert!(value["keys"][0]["last_http_error"].is_null());
+        let local=KeyExportRow::from_local("keys-only",&KeyView::default(),None);
+        assert_eq!(serde_json::to_value(local).unwrap()["status"],"local_config_unknown");
     }
 }
 
@@ -1088,6 +1164,30 @@ mod local_file_revision_tests {
         assert_eq!(std::fs::read(fixture.0.join("config.yaml")).unwrap(),config.as_bytes());
         assert_eq!(std::fs::read(fixture.0.join("keys.yaml")).unwrap(),keys.as_bytes());
         assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(),2);
+    }
+
+    #[test]
+    fn batch_import_writes_one_local_transaction_and_rejects_duplicates_or_stale_revision() {
+        let fixture=Fixture::new();
+        let config=std::fs::read(fixture.0.join("config.yaml")).unwrap();
+        let before=std::fs::read(fixture.0.join("keys.yaml")).unwrap();
+        let mut state=KeysUi::default();
+        state.io=crate::config_io::ConfigIo::new(fixture.0.clone());
+        assert!(state.open_test_local_draft());
+        for invalid in ["SYNTHETIC_A\nSYNTHETIC_A", "SYNTHETIC_A\nSYNTHETIC_OLD0", "••••OLD0", "{\"contains_credentials\":false}", "SYNTHETIC_A\nBAD KEY"] {
+            assert!(add_local_keys(&mut state,"p",invalid).is_err());
+            assert_eq!(std::fs::read(fixture.0.join("keys.yaml")).unwrap(),before);
+            assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(),2);
+        }
+        assert_eq!(add_local_keys(&mut state,"p"," SYNTHETIC_A \r\n\nSYNTHETIC_B "),Ok(2));
+        assert_eq!(state.io.read_keys().unwrap()["p"],["SYNTHETIC_OLD0","SYNTHETIC_A","SYNTHETIC_B"]);
+        assert_eq!(std::fs::read(fixture.0.join("config.yaml")).unwrap(),config);
+        assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(),3,"one keys backup");
+        assert!(state.open_test_local_draft());
+        let changed=b"providers:\n  p:\n    api_keys:\n      - SYNTHETIC_OTHER\n";
+        std::fs::write(fixture.0.join("keys.yaml"),changed).unwrap();
+        assert!(add_local_keys(&mut state,"p","SYNTHETIC_C\nSYNTHETIC_D").is_err());
+        assert_eq!(std::fs::read(fixture.0.join("keys.yaml")).unwrap().as_slice(),changed.as_slice());
     }
 
     #[test]

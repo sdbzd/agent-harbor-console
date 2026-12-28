@@ -280,6 +280,25 @@ impl KeysUi {
         })
     }
 
+    /// A local configuration gate is not an operator/runtime gate. Reuse the
+    /// verified edit scope and require the exact current local fingerprint.
+    fn set_local_key_enabled(&mut self, expected: Option<LocalRevision>, provider: &str, id: &str, on: bool) -> Result<(),String> {
+        if id.is_empty() || !self.prov_enabled.contains_key(provider)
+            || self.configured_keys.get(provider).map_or(0, |keys| keys.iter().filter(|k| k.key_id==id).count())!=1 {
+            return Err(local_scope_error());
+        }
+        let io=self.prepare_local_write(expected)?;
+        io.find_value(provider,id).map_err(|_|local_scope_error())?;
+        io.mutate(Target::Config,provider,|e| {
+            if on { e.list_remove_keep_empty("disabled_keys",id) }
+            else { e.list_add_allow_empty("disabled_keys",id) }
+        }).map_err(|_|local_scope_error())?;
+        let disabled=io.read_disabled_keys().map_err(|_|local_scope_error())?;
+        let ids=disabled.get(provider).ok_or_else(local_scope_error)?;
+        if ids.iter().any(|value|value==id) == !on { Ok(()) }
+        else { Err(local_scope_error()) }
+    }
+
     pub(crate) fn prepare_local_draft_write(&mut self) -> Result<ConfigIo,String> {
         self.prepare_local_write(self.draft_revision)
     }
@@ -330,7 +349,7 @@ impl KeysUi {
             && !invalid_to_enable;
         let tip = if !prov_on { i18n::t("渠道已停用，密钥一并停用") }
             else if invalid_to_enable { ctl_text("凭据失效，请更换凭据", "Invalid credential. Replace it to restore access.") }
-            else if config_disabled == Some(true) { i18n::t("配置文件停用，需显式修改配置才能恢复") }
+            else if config_disabled == Some(true) { ctl_text("本机配置停用；在凭据管理中恢复对应的本机凭据后确认网关生效。", "Disabled by configuration. Re-enable the matching local credential in Credentials and confirm gateway application.") }
             else if !self.key_runtime_accessible { i18n::t("网关未连接或未通过管理认证，不能切换密钥") }
             else if config_disabled.is_none() || runtime_disabled.is_none() { ctl_text("网关未提供完整运行态字段", "Gateway runtime fields incomplete") }
             else if self.key_switch.is_some() { i18n::t("密钥启停状态正在确认…") }
@@ -678,24 +697,40 @@ fn local_editor(ui: &mut egui::Ui, kui: &mut KeysUi) {
     }
     let rendered_revision=kui.local_revision;
     graphite_page(ui, |ui| {
-        control_heading(ui, ctl_text("本地配置文件", "Local configuration files"),
-            ctl_text("仅编辑此目录，不代表所选网关已生效", "Edits this directory only; no selected gateway application implied"), |ui| {
+        control_heading(ui, ctl_text("Key 管理 · 本机凭据", "Key management · local credentials"),
+            ctl_text("在本页添加、更换、删除及启停，无需手改文件。", "Add, replace, delete or change local admission here. No manual file editing."), |ui| {
             if outline_button(ui, ctl_text("返回网关运行态", "Back to gateway runtime")).clicked() { kui.leave_local_editor(); }
         });
         let Some(dir) = kui.local_dir.clone() else { return; };
-        ui.monospace(dir.display().to_string());
-        ui.label(ctl_text("仅显示本地掩码和配置状态；不执行网关测试、刷新模型或启停运行态。",
-                         "Local masked values and file state only; no runtime tests, model refresh or admission changes."));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(ctl_text("本机存储目标", "Local storage target"));
+            ui.monospace(dir.display().to_string());
+        });
+        ui.label(ctl_text("本机保存不代表所选网关生效；验证、刷新模型与运行态启停请返回网关页。",
+                         "Local saves do not confirm selected-gateway application; use the runtime view for validation, model refresh and live admission."));
         if let Some(error) = &kui.io_error { ui.colored_label(theme::RED,error); }
         let ready = kui.io_error.is_none() && rendered_revision.is_some();
         ui.horizontal_wrapped(|ui| {
-            if ui.button(ctl_text("重读文件", "Reload files")).clicked() { kui.reload(); }
-            if ui.add_enabled(ready && !kui.prov_enabled.is_empty(), Button::new(i18n::t("＋ 添加密钥"))).clicked()
+            if ui.button(ctl_text("刷新本机凭据", "Reload local credentials")).clicked() { kui.reload(); }
+            if ui.add_enabled(ready && !kui.prov_enabled.is_empty(), Button::new(ctl_text("＋ 添加 / 批量导入", "+ Add / batch import"))).clicked()
                 && kui.begin_local_draft(rendered_revision) {
                 let provider = kui.prov_enabled.keys().min().cloned().unwrap_or_default();
                 kui.adding = Some(AddKey { provider, key: String::new(),tier_paid:false });
             }
             if ui.add_enabled(ready,Button::new(i18n::t("＋ 添加渠道"))).clicked() && kui.begin_local_draft(rendered_revision) { kui.add_provider=Some(AddProvider::new()); }
+            let has_local_keys=kui.configured_keys.values().any(|keys|!keys.is_empty());
+            if ui.add_enabled(rendered_revision.is_some() && has_local_keys,Button::new(ctl_text("导出本机脱敏信息","Export local redacted metadata"))).clicked() {
+                let mut names=kui.configured_keys.keys().collect::<Vec<_>>();
+                names.sort();
+                let mut items=Vec::new();
+                for name in names {
+                    for key in &kui.configured_keys[name] {
+                        items.push(crate::dialogs::KeyExportRow::from_local(name,key,
+                            kui.key_disabled.get(name).map(|ids|ids.contains(&key.key_id))));
+                    }
+                }
+                kui.exporting=Some(ExportState::new_local(items));
+            }
         });
         let mut names: Vec<_> = kui.prov_enabled.keys().chain(kui.configured_keys.keys()).cloned().collect();
         names.sort(); names.dedup();
@@ -716,7 +751,7 @@ fn local_editor(ui: &mut egui::Ui, kui: &mut KeysUi) {
                         } else {
                             ui.label(ctl_text("仅 keys.yaml 有记录；配置渠道未确认","Only keys.yaml entry; config provider unconfirmed"));
                         }
-                        if ui.add_enabled(ready && enabled.is_some(),Button::new(i18n::t("＋ 添加密钥"))).clicked() && kui.begin_local_draft(rendered_revision) {
+                        if ui.add_enabled(ready && enabled.is_some(),Button::new(ctl_text("＋ 添加 / 导入","＋ Add / import"))).clicked() && kui.begin_local_draft(rendered_revision) {
                             kui.adding=Some(AddKey {provider:name.clone(),key:String::new(),tier_paid:false});
                         }
                     });
@@ -725,8 +760,17 @@ fn local_editor(ui: &mut egui::Ui, kui: &mut KeysUi) {
                             let masked=key_mask_for_display(&k.masked);
                             ui.monospace(&masked);
                             let configured_off=kui.key_disabled.get(&name).is_some_and(|ids| ids.contains(&k.key_id));
-                            ui.label(if configured_off {ctl_text("配置停用","Disabled in file")} else {ctl_text("运行态未知","Runtime unknown")});
-                            if ui.add_enabled(ready && enabled.is_some(),Button::new(ctl_text("更换凭据","Replace credential"))).clicked() && kui.begin_local_draft(rendered_revision) {
+                            let mut local_on=!configured_off;
+                            if switch_sized(ui,&mut local_on,34.0,20.0,ready && enabled.is_some()).changed() {
+                                let result=kui.set_local_key_enabled(rendered_revision,&name,&k.key_id,local_on);
+                                kui.reload();
+                                kui.note_local(result.map(|_|ctl_text("本机密钥启停已保存，网关生效未确认","Local key admission saved; gateway application unconfirmed").into()));
+                            }
+                            ui.label(if enabled.is_none() { ctl_text("本机渠道未确认","Local provider unconfirmed") }
+                                else if configured_off {ctl_text("本机密钥停用","Local key disabled")}
+                                else {ctl_text("本机密钥未停用","Local key not disabled")})
+                                .on_hover_text(ctl_text("本机密钥标记，独立于渠道启停及网关运行态。","Local key flag, independent of provider and runtime admission."));
+                            if ui.add_enabled(ready && enabled.is_some(),Button::new(ctl_text("编辑 / 更换","Edit / replace"))).clicked() && kui.begin_local_draft(rendered_revision) {
                                 // Unknown runtime admission is not permission to activate a replacement.
                                 kui.editing=Some(EditKey {provider:name.clone(),key_id:k.key_id.clone(),masked:masked.clone(),
                                     draft:String::new(),keep_disabled:true});
@@ -772,6 +816,33 @@ mod configured_key_tests {
         }
     }
     impl Drop for FileFixture { fn drop(&mut self) { let _=std::fs::remove_dir_all(&self.0); } }
+
+    #[test]
+    fn local_key_gate_uses_verified_fingerprint_and_never_changes_credential_or_foreign_scope() {
+        let a=FileFixture::new(); let b=FileFixture::new();
+        let mut state=KeysUi {io:ConfigIo::new(a.0.clone()),..Default::default()};
+        let key=crate::config_io::key_fingerprint("SYNTHETIC_1234");
+        let keys=std::fs::read(a.0.join("keys.yaml")).unwrap();
+        let foreign=std::fs::read(b.0.join("config.yaml")).unwrap();
+        state.enter_local_editor().unwrap();
+        let rendered=state.local_revision;
+        assert!(state.set_local_key_enabled(rendered,"unknown-provider",&key,false).is_err());
+        assert!(state.set_local_key_enabled(rendered,"local-file-canary","unknown-key",false).is_err());
+        assert_eq!(std::fs::read_dir(&a.0).unwrap().count(),2);
+        assert_eq!(state.set_local_key_enabled(rendered,"local-file-canary",&key,false),Ok(()));
+        state.reload();
+        assert_eq!(state.key_disabled["local-file-canary"],[key.clone()]);
+        assert_eq!(std::fs::read(a.0.join("keys.yaml")).unwrap(),keys);
+        assert!(state.set_local_key_enabled(rendered,"local-file-canary",&key,true).is_err(),"stale revision");
+        assert_eq!(state.set_local_key_enabled(state.local_revision,"local-file-canary",&key,true),Ok(()));
+        state.reload();
+        assert!(state.key_disabled["local-file-canary"].is_empty());
+        assert!(!state.prov_enabled["local-file-canary"],"key gate cannot enable provider");
+        state.io=ConfigIo::new(b.0.clone());
+        assert!(state.set_local_key_enabled(state.local_revision,"local-file-canary",&key,false).is_err());
+        assert_eq!(std::fs::read(b.0.join("config.yaml")).unwrap(),foreign);
+        assert_eq!(std::fs::read(a.0.join("keys.yaml")).unwrap(),keys);
+    }
 
     #[test]
     fn explicit_file_scope_rejects_changed_dir_and_unsafe_temp_without_writing_other_fixture() {
@@ -847,6 +918,10 @@ mod configured_key_tests {
         state.enter_local_editor().unwrap();
         let after=ctx.run_ui(input(),|ui|show(ui,&snap,"",true,&cmd,&act,&ex,&copy,&detail,&picker,&mut state));
         assert!(after.shapes.iter().any(|s|has(&s.shape,"local-file-canary")));
+        assert!(after.shapes.iter().any(|s|has(&s.shape,ctl_text("＋ 添加 / 批量导入","+ Add / batch import"))));
+        assert!(after.shapes.iter().any(|s|has(&s.shape,ctl_text("编辑 / 更换","Edit / replace"))));
+        assert!(after.shapes.iter().any(|s|has(&s.shape,ctl_text("导出本机脱敏信息","Export local redacted metadata"))));
+        assert!(!after.shapes.iter().any(|s|has(&s.shape,"SYNTHETIC_1234")));
         assert!(!after.shapes.iter().any(|s|has(&s.shape,"remote-runtime-canary")));
         assert!(!state.key_runtime_accessible);
         open_picker(&mut state,"","remote-runtime-canary",&picker);
@@ -930,10 +1005,10 @@ pub fn show(
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(ctl_text("Key 管理","Key management"))
                         .size(if compact {20.0}else{22.0}).strong().color(palette.text));
-                    let scope=ctl_text("所选网关运行态 · 本地配置另行编辑", "Selected gateway runtime · edit local files separately");
-                    ui.label(RichText::new(if compact {ctl_text("网关运行态 · 本地另行编辑","Runtime · separate local editor")}else{scope})
+                    let scope=ctl_text("所选网关运行态 · 凭据在本机管理", "Selected gateway runtime · credentials managed locally");
+                    ui.label(RichText::new(if compact {ctl_text("网关运行态","Gateway runtime")}else{scope})
                         .small().color(palette.text_muted)).on_hover_text(scope);
-                    if outline_button(ui,ctl_text("编辑本地配置文件","Edit local configuration files")).clicked() {
+                    if outline_button(ui,ctl_text("凭据管理 / 添加导入","Credentials / add & import")).clicked() {
                         match kui.enter_local_editor() {
                             Ok(()) => (),
                             Err(e) => { kui.note_local(Err(e)); }
@@ -995,7 +1070,7 @@ pub fn show(
                         kui.exporting = Some(ExportState::new(items));
                     }
                     });
-                    let local_dir=format!("{}: {}",ctl_text("另行编辑本地文件目录","Separate local file directory"),kui.io.dir().display());
+                    let local_dir=format!("{}: {}",ctl_text("本机凭据存储目标","Local credential storage target"),kui.io.dir().display());
                     if compact {
                         ui.label(RichText::new(ctl_text("本地文件目录","Local file directory")).small().color(palette.text_muted))
                             .on_hover_text(&local_dir);
@@ -1308,8 +1383,9 @@ fn keys_empty_text(p: &ProviderView) -> String {
         };
     }
     match (p.total_keys_reported, p.keys_reported) {
-        (Some(0), true) => i18n::t(
-            "该渠道运行态暂无密钥。可在本地配置中用「＋ 添加密钥」添加；写入本地配置不代表运行态已生效，需网关重新加载后确认",
+        (Some(0), true) => ctl_text(
+            "该渠道运行态暂无密钥。可从「凭据管理 / 添加导入」添加本机凭据；本机保存不代表网关已生效，需重新加载后确认。",
+            "No runtime keys for this provider. Open Credentials / add & import to add local credentials; confirm gateway application after reload.",
         )
         .into(),
         // 明确报告总数 >0 但列表未返回：保留明确总数，不假零、不称暂无。
@@ -1370,6 +1446,9 @@ fn workbench_keys(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&str,
                 }
             }
         });
+        if !compact_detail && selected.is_some() {
+            workbench_detail(ui,p,keys,kui);
+        }
         ui.separator();
         if keys.is_empty() {
             ui.label(RichText::new(keys_empty_text(p)).small().color(palette.text_muted));
@@ -1435,42 +1514,35 @@ fn workbench_keys(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&str,
 
 fn workbench_detail(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],kui:&mut KeysUi) {
     let palette=theme::graphite::palette(ui.ctx());
-    let selected=workspace_current_key(kui,keys);
-    control_card(ui,|ui| {
+    let Some(k)=workspace_current_key(kui,keys) else { return; };
+    // Integrate the selected credential inspector across the list width
+    // instead of reserving a mostly empty third desktop column.
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
         ui.strong(i18n::t("密钥详情"));
-        let Some(k)=selected else {
-            ui.label(RichText::new(ctl_text("选择一个可识别的密钥；无标识记录可使用行内详情。",
-                "Select an identifiable key; rows without one retain their details action.")).small().color(palette.text_muted));
-            return;
-        };
-        ui.label(RichText::new(key_mask_for_display(&k.masked)).monospace().size(17.0).strong().color(palette.text));
-        ui.add(egui::Label::new(RichText::new(&p.name).small().color(palette.text_muted)).truncate()).on_hover_text(&p.name);
+        ui.label(RichText::new(key_mask_for_display(&k.masked)).monospace().strong().color(palette.text));
         let state=key_state_meta(kui,p,k);
         draw_key_state(ui,&state);
-        ui.separator();
         let value=|n:Option<u64>|n.map(fmt_num).unwrap_or_else(||"—".into());
-        let render=|ui:&mut egui::Ui,label:&str,v:&str| {
-            ui.horizontal_wrapped(|ui| {
+        for (label,v) in [
+            (i18n::t("分级"),k.tier.as_deref().unwrap_or("—").to_string()),
+            ("RPM",value(k.rpm_used)), ("RPD",value(k.rpd_used)),
+            ("TPM",value(k.tpm_used)), ("TPD",value(k.tpd_used)),
+            (ctl_text("在途","In flight"),value(kui.key_display(&p.name,k).2)),
+            (i18n::t("最近错误"),k.last_error_status.map(|n|format!("HTTP {n}")).unwrap_or_else(||"—".into())),
+            (ctl_text("最近成功","Last success"),crate::widgets::fmt_time(k.last_success_at)),
+            (i18n::t("下次探测"),fmt_time(k.next_probe_at)),
+        ] {
+            ui.horizontal(|ui| {
                 ui.label(RichText::new(label).small().color(palette.text_muted));
                 ui.label(RichText::new(v).monospace().small().color(palette.text));
             });
-        };
-        render(ui,i18n::t("分级"),k.tier.as_deref().unwrap_or("—"));
-        for (label,n) in [("RPM",k.rpm_used),("RPD",k.rpd_used),("TPM",k.tpm_used),("TPD",k.tpd_used)] {
-            render(ui,label,&value(n));
         }
-        render(ui,ctl_text("在途","In flight"),&value(kui.key_display(&p.name,k).2));
-        render(ui,i18n::t("最近错误"),&k.last_error_status.map(|n|format!("HTTP {n}")).unwrap_or_else(||"—".into()));
-        render(ui,ctl_text("最近成功","Last success"),&crate::widgets::fmt_time(k.last_success_at));
-        render(ui,i18n::t("下次探测"),&fmt_time(k.next_probe_at));
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(i18n::t("冷却")).small().color(palette.text_muted)); show_cooldown(ui,kui,p,k);
-        });
-        ui.separator();
-        ui.label(RichText::new(ctl_text("仅显示脱敏运行态元数据；配额范围未知。",
-            "Redacted runtime metadata only; quota scope unknown.")).small().color(palette.text_muted));
+        ui.label(RichText::new(i18n::t("冷却")).small().color(palette.text_muted));
+        show_cooldown(ui,kui,p,k);
     });
 }
+
 
 #[allow(clippy::too_many_arguments)]
 fn runtime_workspace(ui:&mut egui::Ui,visible:&[(&ProviderView,Vec<&KeyView>)],base:&str,
@@ -1483,32 +1555,24 @@ fn runtime_workspace(ui:&mut egui::Ui,visible:&[(&ProviderView,Vec<&KeyView>)],b
     // Short headers/rows reclaim 40 logical points of list viewport. This
     // bound depends on clip height, not scroll position, avoiding resize
     // feedback when the outer page scrolls.
-    let rows_h=(ui.clip_rect().height()-if compact{210.0}else{250.0}).clamp(180.0,if compact{500.0}else{740.0});
-    let hint=rows_h+if compact{110.0}else{160.0};
+    let desktop_inspector=if width>=1160.0 {64.0}else{0.0};
+    let rows_h=(ui.clip_rect().height()-(if compact{210.0}else{250.0})-desktop_inspector).clamp(180.0,if compact{500.0}else{740.0});
+    let hint=rows_h+(if compact{110.0}else{160.0})+desktop_inspector;
     let middle=|ui:&mut egui::Ui,kui:&mut KeysUi| {
         let idx=workspace_provider_index(kui,visible);
         let (p,keys)=&visible[idx];
         workbench_keys(ui,p,keys,base,cmd_tx,act_tx,picker_tx,kui,rows_h,width<1160.0,compact);
     };
-    let detail=|ui:&mut egui::Ui,kui:&mut KeysUi| {
-        let idx=workspace_provider_index(kui,visible);
-        let (p,keys)=&visible[idx];
-        workbench_detail(ui,p,keys,kui);
-    };
     if width>=1160.0 {
-        let content=(width-2.0*gap).max(1.0);
+        let content=(width-gap).max(1.0);
         let left=(content*0.18).clamp(190.0,250.0);
-        let right=(content*0.27).clamp(270.0,350.0);
-        let center=content-left-right;
+        let center=content-left;
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(egui::vec2(left,hint),egui::Layout::top_down(egui::Align::Min),|ui|{
                 ui.set_width(left); workbench_provider_rail(ui,visible,kui,rows_h,false,compact);
             });
             ui.allocate_ui_with_layout(egui::vec2(center,hint),egui::Layout::top_down(egui::Align::Min),|ui|{
                 ui.set_width(center); middle(ui,kui);
-            });
-            ui.allocate_ui_with_layout(egui::vec2(right,hint),egui::Layout::top_down(egui::Align::Min),|ui|{
-                ui.set_width(right); detail(ui,kui);
             });
         });
     } else if width>=740.0 {
@@ -1892,7 +1956,12 @@ fn draw_key_controls(
                     open_picker(kui, base, &p.name, picker_tx);
                 }
                 ui.separator();
-                ui.label(ctl_text("更换/删除请进入本地配置文件编辑器","Replace/delete in the separate local file editor"));
+                if ui.button(ctl_text("编辑 / 删除本机凭据","Edit / delete local credentials")).clicked() {
+                    ui.close();
+                    // Do not select a local provider by a remote name or masked
+                    // suffix. The user explicitly chooses the local row next.
+                    if let Err(e)=kui.enter_local_editor() { kui.note_local(Err(e)); }
+                }
             });
         });
     });
@@ -1953,7 +2022,8 @@ fn keys_table(
     });
 
     // 列定义：(表头, 排序键, 可排序)。「操作」列 sortable=false，点击无响应。
-    let cols: Vec<(&str, Option<KeysSort>, bool)> = vec![
+    let wide_detail=ui.available_width()>=1160.0;
+    let mut cols: Vec<(&str, Option<KeysSort>, bool)> = vec![
         (i18n::t("渠道"), Some(KeysSort::Provider), true),
         (i18n::t("密钥"), Some(KeysSort::Key), true),
         (i18n::t("状态"), Some(KeysSort::Status), true),
@@ -1963,11 +2033,15 @@ fn keys_table(
         (i18n::t("TPD"), Some(KeysSort::Tpd), true),
         (i18n::t("分级"), Some(KeysSort::Tier), true),
         (i18n::t("下次探测"), Some(KeysSort::NextProbe), true),
-        (i18n::t("操作"), None, false),
     ];
-    let cols_w: Vec<Column> = vec![
+    if wide_detail {
+        cols.push((i18n::t("最近错误"),None,false));
+        cols.push((ctl_text("在途","In flight"),None,false));
+    }
+    cols.push((i18n::t("操作"),None,false));
+    let mut cols_w: Vec<Column> = vec![
         Column::auto(),         // 渠道
-        Column::initial(220.0), // 密钥（紧凑：只显示掩码）
+        if wide_detail {Column::remainder().at_least(120.0)} else {Column::initial(220.0)}, // 密钥（只显示掩码）
         Column::auto(),         // 状态
         Column::auto(),         // RPM
         Column::auto(),         // RPD
@@ -1975,8 +2049,9 @@ fn keys_table(
         Column::auto(),         // TPD
         Column::auto(),         // 分级
         Column::auto(),         // 下次探测
-        Column::auto(),         // 操作
     ];
+    if wide_detail { cols_w.extend([Column::auto(),Column::auto()]); }
+    cols_w.push(Column::auto()); // 操作
     let sort_idx = cols.iter().position(|c| c.1 == Some(sort));
     let header_h = ui.spacing().interact_size.y + 8.0;
     let max_h = ui.available_height().max(160.0);
@@ -2048,6 +2123,13 @@ fn keys_table(
                     }
                 }
             });
+            if wide_detail {
+                row.col(|ui| { key_error(ui,k); });
+                row.col(|ui| {
+                    ui.label(RichText::new(kui.key_display(&p.name,k).2.map(fmt_num).unwrap_or_else(||"—".into()))
+                        .monospace().small().color(palette.text));
+                });
+            }
             row.col(|ui| {
                 draw_key_controls(ui, p, k, &state.0, base, cmd_tx, act_tx, picker_tx, kui, true);
             });

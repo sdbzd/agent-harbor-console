@@ -1931,9 +1931,9 @@ impl eframe::App for App {
                         self.kui.filter = 0;
                         self.page = Page::Keys;
                         self.toast = Some((if i18n::is_zh() {
-                            "请点击“编辑本地配置文件”，核对目录后重新选择渠道。".into()
+                            "请点击“凭据管理 / 添加导入”，核对本机存储目标后重新选择渠道。".into()
                         } else {
-                            "Open Edit local configuration files, verify the directory and reselect the provider.".into()
+                            "Open Credentials / add & import, verify the local storage target and reselect the provider.".into()
                         }, theme::AMBER, Instant::now()));
                     }
                     R::ManageKeys(name) => {
@@ -1942,9 +1942,7 @@ impl eframe::App for App {
                         self.page = Page::Keys;
                     }
                     R::ManageModels(name) if self.conn_ok && self.radar.data.err.is_none() && !self.radar.data.loading => {
-                        self.mui.provider = Some(name.clone());
-                        self.mui.search = name;
-                        self.mui.filter = 0;
+                        self.mui.focus_provider_deployments(name);
                         self.page = Page::Models;
                         self.spawn_models();
                     }

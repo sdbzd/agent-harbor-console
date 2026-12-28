@@ -55,10 +55,9 @@ pub enum ModelsAction {
     ToggleAuto(String, String, bool),
 }
 
-#[derive(Default)]
 pub struct ModelsUi {
     pub search: String,
-    pub filter: usize, // 0 全部 1 可用 2 已启用 3 有错误 4 已禁用
+    pub filter: usize, // 0 全部 1 已启用 2 降级 3 异常 4 已停用
     /// 提供方筛选；None = 全部（下拉允许留空）
     pub provider: Option<String>,
     pub sort: SortKey,
@@ -70,8 +69,34 @@ pub struct ModelsUi {
     auto_file_confirmation: Option<(String, String, bool)>,
 }
 
+impl Default for ModelsUi {
+    fn default() -> Self {
+        Self {
+            search: String::new(),
+            filter: 1,
+            provider: None,
+            sort: SortKey::default(),
+            sort_asc: false,
+            detail: None,
+            deployments_view: true,
+            inspected_id: None,
+            auto_file_confirmation: None,
+        }
+    }
+}
+
 impl ModelsUi {
     pub(crate) fn clear_auto_confirmation(&mut self) { self.auto_file_confirmation = None; }
+    /// Explicit Radar navigation always opens the selected provider's operational deployment list.
+    pub(crate) fn focus_provider_deployments(&mut self, name: String) {
+        self.provider = Some(name.clone());
+        self.search = name;
+        self.filter = 0;
+        self.deployments_view = true;
+        self.inspected_id = None;
+        self.detail = None;
+        self.auto_file_confirmation = None;
+    }
     /// 点表头：同列切升降序，异列默认升序（评分列默认降序）
     fn toggle_sort(&mut self, key: SortKey) {
         self.sort_asc = if self.sort == key {
@@ -265,7 +290,19 @@ pub fn show(
     mui: &mut ModelsUi,
 ) -> ModelsAction {
     if mui.deployments_view {
-        if ui.button(ctl_text("← 模型概览", "← Model overview")).clicked() {
+        // The enabled deployment workbench is the first view; the larger
+        // exact-ID catalog is demand-driven, never a second list on startup.
+        // Avoid a synthetic zero count while a missing/failed sample loads.
+        let catalog_button = if !loading && err.is_none() && !models.is_empty() {
+            let count = models.iter()
+                .filter(|m| !m.model.is_empty() && !m.provider.is_empty())
+                .map(|m| m.model.as_str())
+                .collect::<std::collections::BTreeSet<_>>().len();
+            format!("{} · {count}", ctl_text("展开完整目录（模型 ID）", "Open full catalog (model IDs)"))
+        } else {
+            ctl_text("展开完整目录", "Open full catalog").to_owned()
+        };
+        if ui.button(catalog_button).clicked() {
             mui.deployments_view = false;
             mui.detail = None;
             mui.auto_file_confirmation = None;
@@ -386,7 +423,7 @@ fn show_catalog(ui: &mut Ui, models: &[ModelView], loading: bool, err: Option<&s
         let page_top = ui.cursor().top();
         control_heading(ui, ctl_text("模型管理", "Model management"), "", |ui| {
             if ui.add_enabled(!loading, egui::Button::new(i18n::t("刷新"))).clicked() { action = ModelsAction::Refresh; }
-            if ui.button(ctl_text("渠道明细与放行", "Deployments & allowlist")).clicked() { mui.deployments_view = true; }
+            if ui.button(ctl_text("收起目录 · 返回渠道放行", "Close catalog · deployments & allowlist")).clicked() { mui.deployments_view = true; }
             if loading { ui.spinner(); }
         });
         if let Some(e) = err {
@@ -1619,6 +1656,42 @@ mod auto_file_row_tests {
         assert!(!auto_entry_unambiguous(&[match_row.clone(), row("p/vendor","m")], "p", "vendor/m"));
         assert!(!auto_entry_unambiguous(&[match_row.clone(), match_row], "p", "vendor/m"));
         assert!(!auto_entry_unambiguous(&[], "p", "vendor/m"));
+    }
+
+    #[test]
+    fn models_default_to_explicitly_enabled_deployments_catalog_remains_complete() {
+        let row = |id: &str, enabled: Option<bool>| ModelView {
+            model: id.into(), provider: "provider".into(),
+            reported_enabled: enabled, enabled: enabled == Some(true),
+            ..Default::default()
+        };
+        let rows = [
+            row("enabled-model", Some(true)),
+            row("disabled-model", Some(false)),
+            row("unknown-model", None),
+        ];
+        let mut ui = ModelsUi::default();
+        assert!(ui.deployments_view, "default must be deployment workbench");
+        assert_eq!(rows.iter().filter(|m| ui.matches(m)).count(), 1);
+        assert!(ui.matches(&rows[0]));
+        assert!(!ui.matches(&rows[1]) && !ui.matches(&rows[2]));
+        assert_eq!(model_catalog(&rows, "", false).len(), 3, "catalog must not inherit enabled filter");
+        ui.filter = 0;
+        assert_eq!(rows.iter().filter(|m| ui.matches(m)).count(), 3);
+    }
+
+    #[test]
+    fn radar_provider_navigation_reopens_deployments_and_clears_old_catalog_state() {
+        let mut ui = ModelsUi { deployments_view:false, inspected_id:Some("old-model".into()),
+            detail:Some((ModelView::default(),None)), auto_file_confirmation:Some(("old-provider".into(),"old-model".into(),true)), ..Default::default() };
+        ui.focus_provider_deployments("target-provider".into());
+        assert!(ui.deployments_view);
+        assert_eq!(ui.provider.as_deref(),Some("target-provider"));
+        assert_eq!(ui.search,"target-provider");
+        assert_eq!(ui.filter,0);
+        assert!(ui.inspected_id.is_none() && ui.detail.is_none() && ui.auto_file_confirmation.is_none());
+        let row=ModelView { provider:"target-provider".into(), reported_enabled:Some(false), ..Default::default() };
+        assert!(ui.matches(&row),"explicit provider management includes disabled deployments");
     }
 
     #[test]

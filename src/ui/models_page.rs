@@ -271,6 +271,33 @@ fn score_color(s: f64) -> Color32 {
     }
 }
 
+/// Summary scope is all returned deployment rows, independent of the active
+/// filter; the catalog counts exact model IDs separately.
+#[derive(Default)]
+struct DeploymentSummary {
+    total: usize, enabled: usize, disabled: usize, unknown: usize,
+    healthy: usize, untested: usize, flaky: usize, abnormal: usize,
+    error_known: Option<u64>, error_unknown: usize,
+}
+fn deployment_summary(models: &[ModelView]) -> DeploymentSummary {
+    let mut s=DeploymentSummary { total:models.len(), error_known:Some(0), ..Default::default() };
+    for m in models {
+        match m.reported_enabled {
+            Some(true)=>s.enabled+=1, Some(false)=>s.disabled+=1, None=>s.unknown+=1,
+        }
+        match health_of(m) {
+            Health::Normal=>s.healthy+=1,Health::Untested=>s.untested+=1,
+            Health::Flaky=>s.flaky+=1,Health::Abnormal=>s.abnormal+=1,_=>(),
+        }
+        match m.reported_error_total {
+            Some(n)=>s.error_known=s.error_known.and_then(|sum|sum.checked_add(n)),
+            None=>s.error_unknown+=1,
+        }
+    }
+    s
+}
+fn deployment_wide_columns(width:f32)->bool { width>=1160.0 }
+
 /// A catalog group is not a routing alias, and has no global enable switch.
 /// Keep the existing per-provider editor reachable from this read-only summary.
 #[allow(clippy::too_many_arguments)]
@@ -293,12 +320,14 @@ pub fn show(
         // The enabled deployment workbench is the first view; the larger
         // exact-ID catalog is demand-driven, never a second list on startup.
         // Avoid a synthetic zero count while a missing/failed sample loads.
-        let catalog_button = if !loading && err.is_none() && !models.is_empty() {
+        let catalog_button = if runtime_actions_ready && !loading && err.is_none() && !models.is_empty() {
+            let summary=deployment_summary(models);
             let count = models.iter()
                 .filter(|m| !m.model.is_empty() && !m.provider.is_empty())
                 .map(|m| m.model.as_str())
                 .collect::<std::collections::BTreeSet<_>>().len();
-            format!("{} · {count}", ctl_text("展开完整目录（模型 ID）", "Open full catalog (model IDs)"))
+            format!("{} · {count} IDs · {} {}", ctl_text("展开完整目录", "Open full catalog"),
+                ctl_text("已停用部署","Disabled deployments"),summary.disabled)
         } else {
             ctl_text("展开完整目录", "Open full catalog").to_owned()
         };
@@ -744,6 +773,7 @@ fn show_deployments(
             SortKey::TokS => Some((a.0.tok_s.is_none(), b.0.tok_s.is_none())),
             SortKey::Score => Some((a.1.is_none(), b.1.is_none())),
             SortKey::On => Some((a.0.reported_enabled.is_none(), b.0.reported_enabled.is_none())),
+            SortKey::Errors => Some((a.0.reported_error_total.is_none(), b.0.reported_error_total.is_none())),
             _ => None,
         };
         if let Some((a_missing, b_missing)) = missing {
@@ -845,25 +875,17 @@ fn show_deployments(
     //   `partial` = provider 下还有 key 不可用（限流/冷却/401 停用），但至少一个可用；
     //   `unavailable` = 全部 key 不可用。
     // 统计卡必须与 `health_of` 同源，否则卡片数和表格列对不上。
-    let n_healthy = rows
-        .iter()
-        .filter(|r| health_of(&r.0) == Health::Normal)
-        .count();
-    let n_untested = rows
-        .iter()
-        .filter(|r| health_of(&r.0) == Health::Untested)
-        .count();
-    let n_flaky = rows
-        .iter()
-        .filter(|r| health_of(&r.0) == Health::Flaky)
-        .count();
-    let n_abnormal = rows
-        .iter()
-        .filter(|r| health_of(&r.0) == Health::Abnormal)
-        .count();
-    let n_enabled = rows.iter().filter(|r| r.0.reported_enabled == Some(true)).count();
-    let n_unknown = rows.iter().filter(|r| r.0.reported_enabled.is_none()).count();
-    let n_err: u64 = rows.iter().map(|r| r.0.error_total).sum();
+    let summary=deployment_summary(models);
+    // An absent initial/stale-empty sample is not a confirmed zero count.
+    let unavailable_summary=models.is_empty() && (!runtime_actions_ready || loading || err.is_some());
+    let count_text=|n:usize|if unavailable_summary {"—".into()}else{fmt_num(n as u64)};
+    let error_text=match summary.error_known {
+        _ if unavailable_summary || (summary.total>0 && summary.error_unknown==summary.total) => "—".into(),
+        Some(n) if summary.error_unknown>0 => format!("{} + ?",fmt_num(n)),
+        Some(n)=>fmt_num(n),
+        None=>"—".into(),
+    };
+    let compact=ui.ctx().viewport_rect().height()<700.0;
     let n_prov: usize = {
         let mut v: Vec<&str> = rows.iter().map(|r| r.0.provider.as_str()).collect();
         v.sort_unstable();
@@ -876,10 +898,16 @@ fn show_deployments(
         ui,
         egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
         |ui| {
+        if compact {
+            ui.spacing_mut().item_spacing.y=3.0;
+            ui.spacing_mut().interact_size.y=22.0;
+            ui.spacing_mut().button_padding.y=2.0;
+        }
         page_header(
             ui,
             i18n::t("模型"),
-            i18n::t("全部提供方的模型清单：可用性、评分、密钥与错误统计（数据源 /admin/models/available）"),
+            if compact {ctl_text("网关返回的部署 · 启停与 Auto", "Returned deployments · allowlist & Auto")}
+                else {i18n::t("全部提供方的模型清单：可用性、评分、密钥与错误统计（数据源 /admin/models/available）")},
             |ui| {
                 if primary_button(ui, i18n::t("刷新")).clicked() {
                     action = ModelsAction::Refresh;
@@ -902,7 +930,7 @@ fn show_deployments(
             muted(ui, ctl_text("运行态目录未确认或已过期，启停暂不可操作，请刷新。",
                 "Runtime catalog unverified or stale. Refresh before changing allowlist status."));
         }
-        ui.add_space(12.0);
+        ui.add_space(if compact{4.0}else{12.0});
 
         // ── 统计卡：`ui.columns` 等宽分栏，宽度交给 egui 算，不手算像素 ──
         // 【准确显示 · 勿回退】这里**不能**把逐行的 `available_keys` 求和。
@@ -911,27 +939,34 @@ fn show_deployments(
         // 真实密钥数在「密钥」页，按 provider 去重后统计。
         // Keep the management table above the fold: a compact, wrapping summary.
         let stats = [
-            (i18n::t("模型总数"), models.len() as u64, TEXT),
-            (i18n::t("已启用"), n_enabled as u64, BLUE),
-            (ctl_text("启用未知", "Allowlist unknown"), n_unknown as u64, TEXT_MUTED),
-            (i18n::t("健康"), n_healthy as u64, GREEN),
-            (i18n::t("待测"), n_untested as u64, if n_untested > 0 { AMBER } else { TEXT_MUTED }),
-            (i18n::t("降级"), n_flaky as u64, if n_flaky > 0 { AMBER } else { TEXT_MUTED }),
-            (i18n::t("异常"), n_abnormal as u64, if n_abnormal > 0 { RED } else { TEXT_MUTED }),
-            (i18n::t("错误总数"), n_err, if n_err > 0 { RED } else { TEXT_MUTED }),
+            (ctl_text("返回部署","Returned deployments"), count_text(summary.total), TEXT),
+            (i18n::t("已启用"), count_text(summary.enabled), BLUE),
+            (ctl_text("启用未知", "Allowlist unknown"), count_text(summary.unknown), TEXT_MUTED),
+            (i18n::t("健康"), count_text(summary.healthy), GREEN),
+            (i18n::t("待测"), count_text(summary.untested), if summary.untested>0 { AMBER } else { TEXT_MUTED }),
+            (i18n::t("降级"), count_text(summary.flaky), if summary.flaky>0 { AMBER } else { TEXT_MUTED }),
+            (i18n::t("异常"), count_text(summary.abnormal), if summary.abnormal>0 { RED } else { TEXT_MUTED }),
+            (i18n::t("错误总数"), error_text, if summary.error_known.is_some_and(|n|n>0) { RED } else { TEXT_MUTED }),
         ];
         crate::widgets::section_card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 16.0;
+                ui.spacing_mut().item_spacing.x = if compact {8.0}else{16.0};
                 for (label, value, color) in stats {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(label).small().color(TEXT_MUTED));
-                        ui.label(RichText::new(fmt_num(value)).size(19.0).strong().color(color));
+                        let response=ui.label(RichText::new(value).size(if compact{15.0}else{19.0}).strong().color(color));
+                        if label==i18n::t("错误总数") {
+                            response.on_hover_text(ctl_text("已返回部署的错误计数；+ ? 表示部分缺失，— 表示未知或超出范围。",
+                                "Returned deployment errors; + ? means partial evidence, — means unknown or out of range."));
+                        }
                     });
+                }
+                if !runtime_actions_ready && !unavailable_summary {
+                    muted(ui,ctl_text("上次快照，仅供参考","Retained snapshot · reference only"));
                 }
             });
         });
-        ui.add_space(12.0);
+        ui.add_space(if compact{4.0}else{12.0});
 
         // File state is valid only for the explicitly matched local target.
         if let Some(exclude) = exclude {
@@ -948,7 +983,7 @@ fn show_deployments(
                 "Auto configuration unverified: start and manage the matching local Core with Console, then refresh.",
             )).color(AMBER)).on_hover_text(exclude_error.unwrap_or(""));
         }
-        ui.add_space(8.0);
+        ui.add_space(if compact{3.0}else{8.0});
 
         if let Some((provider, model, expected_excluded)) = mui.auto_file_confirmation.clone() {
             let entry = format!("{provider}/{model}");
@@ -998,6 +1033,7 @@ fn show_deployments(
 
         // ── 评分策略摘要（只读；调整入口在「策略」页，单一控制点）──
         if let Some(s) = strategy {
+            let strategy_summary=|ui:&mut Ui| {
             Frame::new()
                     .fill(CARD)
                     .stroke(Stroke::new(1.0_f32, BORDER))
@@ -1052,7 +1088,10 @@ fn show_deployments(
                             ),
                         );
                     });
-            ui.add_space(12.0);
+            };
+            if compact { ui.collapsing(i18n::t("评分策略"),strategy_summary); }
+            else { strategy_summary(ui); }
+            ui.add_space(if compact{4.0}else{12.0});
         }
 
         // ── 筛选 + 搜索 + 提供方下拉 ──
@@ -1069,14 +1108,14 @@ fn show_deployments(
         crate::widgets::section_card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.add_sized(
-                [240.0, 30.0],
+                [if compact{155.0}else{240.0},if compact{24.0}else{30.0}],
                 egui::TextEdit::singleline(&mut mui.search).hint_text(i18n::t("筛选模型名或提供方…")),
             );
             ui.add_space(6.0);
             select_opt(
                 ui,
                 "model_provider_filter",
-                168.0,
+                if compact{125.0}else{168.0},
                 &mut mui.provider,
                 &providers,
                 i18n::t("全部提供方"),
@@ -1091,7 +1130,7 @@ fn show_deployments(
             });
         });
         });
-        ui.add_space(8.0);
+        ui.add_space(if compact{3.0}else{8.0});
 
         if let Some(e) = err {
             Frame::new()
@@ -1106,7 +1145,7 @@ fn show_deployments(
                             .color(RED),
                     );
                 });
-            ui.add_space(8.0);
+            ui.add_space(if compact{3.0}else{8.0});
         }
 
         if rows.is_empty() {
@@ -1120,11 +1159,13 @@ fn show_deployments(
 
         // ── 列：egui_extras::TableBuilder —— 列宽按内容自动量，首列吃剩余宽度 ──
         // 代码里不写死像素：Column::auto() 按内容量，Column::remainder() 吃满剩余。
-        let has_ctx = rows.iter().any(|r| r.0.context_window.unwrap_or(0) > 0);
-        let has_caps = rows
-            .iter()
-            .any(|r| r.0.supports_tools || r.0.supports_vision || r.0.supports_reasoning);
-        let has_score = strategy.is_some();
+        let wide_columns=deployment_wide_columns(ui.available_width());
+        let has_ctx = wide_columns && rows.iter().any(|r| r.0.context_window.unwrap_or(0)>0);
+        let has_caps = wide_columns && rows.iter()
+            .any(|r|r.0.supports_tools||r.0.supports_vision||r.0.supports_reasoning);
+        // Keep the default score column available even with no ranking sample;
+        // missing scores stay a passive dash and sort last.
+        let has_score=true;
 
         // 每项 (标签, 排序键, 是否可排序)
         // 用户 2026-11-26 要求：每一列都可排序（升/降），不再有纯展示列。
@@ -1155,8 +1196,10 @@ fn show_deployments(
         cols.push((i18n::t("成功率"), Some(SortKey::SuccessRate), true));
         // 生成速度列：tok/s，来自 /admin/models/families 的 generation_tokens_per_second。
         // 样本 <5 时淡显，None 显示「—」。
-        cols.push((i18n::t("tok/s"), Some(SortKey::TokS), true));
-        cols.push((i18n::t("错误码"), Some(SortKey::Errors), true));
+        if wide_columns {
+            cols.push((i18n::t("tok/s"), Some(SortKey::TokS), true));
+            cols.push((i18n::t("错误码"), Some(SortKey::Errors), true));
+        }
         cols.push((i18n::t("密钥"), Some(SortKey::Keys), true));
 
         let keys: Vec<Option<SortKey>> = cols.iter().map(|c| c.1).collect();
@@ -1174,8 +1217,8 @@ fn show_deployments(
             // `.resizable(true)`，用户仍可拖。旧实现用 `Column::auto()` 按内容量算，
             // 长模型名（如 `deepseek-ai/DeepSeek-V4.1-Flash-1017`）被末尾的
             // 「密钥」列（`Column::remainder`）挤到只剩一小截，名字被截断。
-            Column::initial(320.0),
-            Column::auto(), // 提供方
+            if wide_columns {Column::initial(320.0)} else {Column::remainder().at_least(120.0)},
+            if wide_columns {Column::auto()} else {Column::initial(100.0)}, // 提供方
             Column::auto(), // 状态
         ];
         if has_ctx {
@@ -1188,14 +1231,17 @@ fn show_deployments(
             cols_w.push(Column::auto());
         }
         cols_w.push(Column::auto()); // 成功率
-        cols_w.push(Column::auto()); // tok/s
-        cols_w.push(Column::auto()); // 错误码
-        cols_w.push(Column::remainder()); // 密钥 —— 吃满剩余宽度
+        if wide_columns {
+            cols_w.push(Column::auto()); // tok/s
+            cols_w.push(Column::auto()); // 错误码
+        }
+        cols_w.push(if wide_columns {Column::remainder()} else {Column::auto()}); // 密钥
 
         // 表格高度吃满页面剩余空间，滚动条由 TableBuilder 自己提供（不放 f32::INFINITY，
         // 否则表格不滚动、页面滚动条又已隐藏 → 整页没有滚动条）。
         // 用户 2026-11-26 要求：模型页隐藏表格滚动条（滚轮滚动仍可用）。
-        let max_h = ui.available_height().max(160.0);
+        let visible_bottom=ui.clip_rect().intersect(ui.ctx().content_rect()).bottom();
+        let max_h=(visible_bottom-ui.cursor().top()-header_h-8.0).max(90.0);
         let table = crate::widgets::data_table_v(
             ui,
             "models_table",
@@ -1238,7 +1284,7 @@ fn show_deployments(
         });
 
         table.body(|body| {
-            body.rows(ROW_H, rows.len(), |mut row| {
+            body.rows(if compact{28.0}else{ROW_H}, rows.len(), |mut row| {
                 let i = row.index();
                 let (m, sc) = rows[i];
                 for k in keys.iter() {
@@ -1309,7 +1355,12 @@ fn show_deployments(
                                     .truncate(),
                             );
                         }
-                        Some(SortKey::Provider) => badge(ui, &m.provider),
+                        Some(SortKey::Provider) => {
+                            if wide_columns {badge(ui,&m.provider);} else {
+                                ui.add(Label::new(RichText::new(&m.provider).small().color(TEXT_MUTED)).truncate())
+                                    .on_hover_text(&m.provider);
+                            }
+                        },
                         Some(SortKey::Status) => {
                             // 健康列读网关 `overall_status`（2026-11-16 起，
                             // 见 `health_of`）。7 天成功率只作为「成功率」列展示。
@@ -1351,8 +1402,10 @@ fn show_deployments(
                             }
                         }
                         Some(SortKey::Errors) => {
-                            if m.error_detail.is_empty() {
+                            if m.reported_error_total.is_none() {
                                 muted(ui, "—");
+                            } else if m.error_detail.is_empty() {
+                                muted(ui,"0");
                             } else {
                                 let txt = m
                                     .error_detail
@@ -1552,6 +1605,9 @@ fn show_detail(ui: &mut Ui, m: &ModelView, sc: Option<&StrategyEntryView>) -> bo
                 });
             });
             ui.add_space(6.0);
+            egui::ScrollArea::vertical().id_salt("model-detail-body")
+                .max_height((ctx.viewport_rect().height()-150.0).max(96.0))
+                .auto_shrink([false,true]).show(ui,|ui| {
             ui.add(Label::new(RichText::new(&m.model).size(13.5).strong()).truncate()).on_hover_text(&m.model);
             ui.add_space(6.0);
 
@@ -1583,7 +1639,10 @@ fn show_detail(ui: &mut Ui, m: &ModelView, sc: Option<&StrategyEntryView>) -> bo
                 i18n::t("可用密钥"),
                 &format!("{}/{}", m.available_keys, m.supported_keys),
             );
-            kv(ui, i18n::t("错误次数"), &m.error_total.to_string());
+            kv(ui, i18n::t("错误次数"), &m.reported_error_total.map(fmt_num).unwrap_or_else(||"—".into()));
+            kv(ui, i18n::t("tok/s"), &m.tok_s.map(|t| {
+                if let Some(samples)=m.perf_samples {format!("{t:.1} ({samples})")}else{format!("{t:.1}")}
+            }).unwrap_or_else(||"—".into()));
             kv(
                 ui,
                 i18n::t("错误码"),
@@ -1633,6 +1692,7 @@ fn show_detail(ui: &mut Ui, m: &ModelView, sc: Option<&StrategyEntryView>) -> bo
                 None => kv(ui, i18n::t("评分"), i18n::t("—（该渠道尚未进入评分快照）")),
             }
 
+                });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if outline_button(ui, i18n::t("复制模型名")).clicked() {
@@ -1678,6 +1738,22 @@ mod auto_file_row_tests {
         assert_eq!(model_catalog(&rows, "", false).len(), 3, "catalog must not inherit enabled filter");
         ui.filter = 0;
         assert_eq!(rows.iter().filter(|m| ui.matches(m)).count(), 3);
+    }
+
+    #[test]
+    fn deployment_summary_keeps_unknown_outside_enabled_filter_and_partial_errors() {
+        let rows=[
+            ModelView{reported_enabled:Some(true),overall_status:"available".into(),reported_error_total:Some(7),..Default::default()},
+            ModelView{reported_enabled:Some(false),reported_error_total:Some(0),..Default::default()},
+            ModelView{reported_enabled:None,reported_error_total:None,..Default::default()},
+        ];
+        let ui=ModelsUi::default();
+        assert_eq!(rows.iter().filter(|r|ui.matches(r)).count(),1);
+        let summary=deployment_summary(&rows);
+        assert_eq!((summary.total,summary.enabled,summary.disabled,summary.unknown),(3,1,1,1));
+        assert_eq!((summary.error_known,summary.error_unknown),(Some(7),1));
+        assert!(deployment_wide_columns(1500.0));
+        assert!(!deployment_wide_columns(860.0));
     }
 
     #[test]
@@ -1784,20 +1860,3 @@ mod auto_file_row_tests {
     }
 }
 
-
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-pub(crate) fn fixture_catalog_inspection(ui: &mut Ui, models: &[ModelView], inspected: Option<&str>) {
-    // A fixed synthetic selection, not a simulated click or live deployment.
-    // The real catalog renderer retains its own production theme boundary.
-    let mut mui=ModelsUi { deployments_view:false, filter:0, inspected_id:inspected.map(str::to_owned), ..Default::default() };
-    let _=show(ui,models,None,None,None,false,false,None,false,false,None,"",&mut mui);
-}
-
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-pub(crate) fn fixture_enabled_default(ui: &mut Ui, models: &[ModelView]) {
-    // Exercise the production default itself, not a simulated click or a
-    // forced filter. No real runtime connection or mutation permission.
-    let mut state=ModelsUi::default();
-    let enabled=models.iter().filter(|m|m.reported_enabled==Some(true)).map(|m|m.model.clone()).collect::<Vec<_>>();
-    let _=show(ui,models,Some(&enabled),None,None,false,false,None,false,false,None,"",&mut state);
-}

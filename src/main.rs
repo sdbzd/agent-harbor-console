@@ -8,10 +8,6 @@ mod ready_marker;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod update_paint;
-#[cfg(all(not(windows), feature = "fixture-frame-export"))]
-compile_error!("fixture-frame-export is a Windows-only synthetic diagnostic");
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-mod fixture_capture;
 
 // 内核层（纯逻辑，零 egui）。用 `pub use` 把旧路径原样保留，
 // 让 UI 文件在 Phase 1 一行都不用改：
@@ -908,7 +904,7 @@ impl App {
             },
             mui: models_page::ModelsUi::default(),
             pui: playground_page::PlaygroundUi::default(),
-            aui: analytics_page::AnalyticsUi::default(),
+            aui: analytics_page::AnalyticsUi::overview_default(),
             sui: settings_page::SettingsUi { poll: poll0, ..Default::default() },
             rules_tx,
             rules_rx,
@@ -965,6 +961,7 @@ impl App {
             }
             1 => self.tasks.force(&self.base_url, gateway::fetch_tasks),
             4 => {}, // Context Inspector is manually refreshed only.
+            5 => { self.aui.force_overview(&self.base_url); self.spawn_analytics(); self.circ.force(&self.base_url, gateway::fetch_circuits); let _ = self.cmd_tx.send(Cmd::Refresh); }
             _ => self.spawn_analytics(),
         }
     }
@@ -1187,6 +1184,7 @@ impl App {
         self.fetch_attempts.clear();
         self.usage_receipt_gate.on_reconnect(self.usage_loading);
         self.usage_history.retry_now();
+        self.aui.retry_overview();
         self.reset_auto_catalog();
         self.fb.last_attempt = None;
         self.logs.last_attempt = None;
@@ -1273,6 +1271,7 @@ impl App {
         self.analytics = None;
         self.analytics_loading = false;
         self.aui.reset_metadata();
+        self.aui.reset_overview();
         self.config = None;
         self.config_loading = false;
         self.strategy = None;
@@ -1654,6 +1653,7 @@ impl eframe::App for App {
         }
         self.rtk.poll();
         self.usage_history.poll();
+        self.aui.poll_overview();
         while let Ok(r) = self.logs_rx.try_recv() {
             self.logs.loading = false;
             if self.logs.pending_reset {
@@ -1737,6 +1737,7 @@ impl eframe::App for App {
                         }
                         1 => { self.tasks.ensure(&self.base_url, gateway::fetch_tasks); }
                         4 => {} // No automatic context diagnostic request.
+                        5 => { self.aui.ensure_overview(&self.base_url); self.circ.ensure(&self.base_url,gateway::fetch_circuits); if !self.analytics_loading && self.fetch_due("analytics",30) { self.spawn_analytics(); } }
                         _ => {
                             if !self.analytics_loading && self.fetch_due("analytics", 30) { self.spawn_analytics(); }
                         }
@@ -1824,7 +1825,7 @@ impl eframe::App for App {
         if let Some(page) = nav.page {
             self.page = page;
             if page == Page::Analytics {
-                self.aui.tab = 0;
+                self.aui.tab = 5;
             }
         }
         if nav.change_language {
@@ -1923,7 +1924,7 @@ impl eframe::App for App {
             Page::Radar => {
                 use ui::radar_page::RadarAction as R;
                 let busy = self.kui.picker.is_some() || self.kui.picker_applying || self.model_op_busy
-                    || self.kui.adding.is_some() || self.kui.add_provider.is_some();
+                    || self.kui.adding.is_some() || self.kui.add_provider.is_some() || self.kui.edit_provider.is_some();
                 match ui::radar_page::show(ui, &mut self.radar, self.conn_ok, busy) {
                     R::None => {}
                     R::Refresh => self.radar.refresh(&self.base_url),
@@ -2227,9 +2228,14 @@ impl eframe::App for App {
                 }
             }
             Page::Analytics => {
-                let refresh = theme::graphite::page(ui, |ui| analytics_page::show(
+                let live = if self.aui.tab == 5 && self.conn_ok { self.live_flow.dashboard_preview(ui.ctx(), &self.base_url) } else { None };
+                // Use the same authenticated/current snapshot gate as toolbar alerts.
+                // A retained successful snapshot is not current runtime cooldown/Key quota evidence.
+                let unknown_snapshot = Snapshot::default();
+                let analytics_snapshot = if self.conn_ok && status_age.is_some_and(|age| age < fresh_for) { &snap } else { &unknown_snapshot };
+                let refresh = theme::graphite::page(ui, |ui| analytics_page::show_with_overview(
                     ui,
-                    &snap,
+                    analytics_snapshot,
                     self.analytics.as_ref(),
                     self.tasks.value.as_ref(),
                     &self.usage_history,
@@ -2241,6 +2247,8 @@ impl eframe::App for App {
                     },
                     &mut self.aui,
                     &self.base_url,
+                    self.circ.value.as_ref().filter(|_| self.conn_ok && self.circ.err.is_none() && self.circ.loaded_at.is_some_and(|at| at.elapsed() < Duration::from_secs(45))),
+                    live,
                 ));
                 if refresh {
                     self.refresh_analytics_tab();
@@ -3172,10 +3180,6 @@ mod connection_notice_tests {
     }
 }
 
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-fn main() -> Result<(), eframe::Error> { fixture_capture::run() }
-
-#[cfg(not(all(windows, feature = "fixture-frame-export")))]
 fn main() -> Result<(), eframe::Error> {
     // 诊断开关：打印控制台实际会读写的那份配置目录，然后退出。
     // 用来核对「写的是哪份 config.yaml」—— 部署目录和仓库目录不是一回事，

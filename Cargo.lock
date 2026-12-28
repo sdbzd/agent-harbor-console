@@ -639,11 +639,11 @@ dependencies = [
  "egui",
  "egui-phosphor",
  "egui_extras",
- "image",
  "serde",
  "serde_json",
  "serde_yaml",
  "ureq",
+ "url",
 ]
 
 [[package]]

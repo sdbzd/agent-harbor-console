@@ -758,6 +758,69 @@ fn runtime_model_toggle(ui: &mut Ui, state: Option<bool>, ready: bool) -> Option
     (ready && response.changed()).then_some(!on)
 }
 
+// The outer scroll area's available width can follow its widest child
+// rather than the actual content viewport. Bind the table to the clipped
+// page lane (and keep a small safety inset for the scroll clip expansion).
+fn deployment_table_lane(ui:&Ui)->f32 {
+    (ui.clip_rect().intersect(ui.ctx().content_rect()).right()-ui.cursor().left()-4.0).max(1.0)
+}
+
+/// Deterministic initial widths, based on real rendered header/provider text
+/// and bounded metric/control columns. The model-name column owns all spare
+/// lane width; the final Key column never swallows the unused viewport.
+/// Columns remain resizable through the existing data_table_v wrapper.
+fn deployment_column_widths(ui:&Ui,cols:&[(&'static str,Option<SortKey>,bool)],
+    rows:&[(&ModelView,Option<&StrategyEntryView>)],lane:f32,wide:bool)->Vec<f32> {
+    let palette=crate::theme::graphite::palette_for_ui(ui);
+    let measured=|text:&str,size:f32|ui.painter().layout_no_wrap(text.to_owned(),
+        egui::FontId::proportional(size),palette.text).size().x;
+    const GAP:f32=8.0; // data_table_v sets native inter-column spacing to 8.
+    let body=(lane-GAP*cols.len().saturating_sub(1) as f32).max(1.0);
+    let mut widths=Vec::with_capacity(cols.len());
+    let mut model_idx=0;
+    for (idx,(label,key,_)) in cols.iter().enumerate() {
+        let header=measured(&format!("{label} ↓"),11.5)+8.0;
+        let target=match key {
+            Some(SortKey::Model)=>{model_idx=idx;0.0}
+            Some(SortKey::Idx)=>header.clamp(36.0,52.0),
+            Some(SortKey::On)=>header.clamp(42.0,64.0),
+            Some(SortKey::Auto)=>{
+                let action=[ctl_text("未排除","Included entry"),ctl_text("已排除","Excluded entry"),
+                    ctl_text("全局排除","Global exclusion"),ctl_text("待核实","Unverified")]
+                    .iter().map(|s|measured(s,11.5)+18.0).fold(header,f32::max);
+                action.clamp(60.0,if wide{116.0}else{110.0})
+            }
+            Some(SortKey::Provider)=>{
+                let names=rows.iter().map(|(m,_)|measured(&m.provider,11.5)+12.0).fold(header,f32::max);
+                names.clamp(70.0,if wide{132.0}else{95.0})
+            }
+            Some(SortKey::Status)=>header.max(if wide{76.0}else{62.0}),
+            Some(SortKey::Ctx)=>header.max(72.0),
+            Some(SortKey::Caps)=>header.max(126.0),
+            Some(SortKey::Score)=>header.max(68.0),
+            Some(SortKey::SuccessRate)=>header.max(if wide{108.0}else{98.0}),
+            Some(SortKey::TokS)=>header.max(76.0),
+            Some(SortKey::Errors)=>header.max(112.0),
+            Some(SortKey::Keys)=>header.max(60.0),
+            None=>header.max(36.0),
+        };
+        widths.push(target);
+    }
+    // Keep the model lane readable on the short window; shrink the metric
+    // targets toward their minimum only when the measured lane is smaller.
+    let model_min=if wide{260.0}else{175.0};
+    let other_sum=widths.iter().sum::<f32>();
+    let other_floor=36.0*cols.len().saturating_sub(1) as f32;
+    if other_sum>body-model_min && other_sum>other_floor {
+        let factor=((body-model_min-other_floor)/(other_sum-other_floor)).clamp(0.0,1.0);
+        for (idx,w) in widths.iter_mut().enumerate() {
+            if idx!=model_idx {*w=36.0+(*w-36.0)*factor;}
+        }
+    }
+    widths[model_idx]=(body-widths.iter().sum::<f32>()).max(36.0);
+    widths
+}
+
 /// Existing per-provider deployment editor; action signatures are unchanged.
 #[allow(clippy::too_many_arguments)]
 fn show_deployments(
@@ -1183,7 +1246,9 @@ fn show_deployments(
 
         // ── 列：egui_extras::TableBuilder —— 列宽按内容自动量，首列吃剩余宽度 ──
         // 代码里不写死像素：Column::auto() 按内容量，Column::remainder() 吃满剩余。
-        let wide_columns=deployment_wide_columns(ui.available_width());
+        let table_lane=deployment_table_lane(ui);
+        ui.set_width(table_lane);
+        let wide_columns=deployment_wide_columns(table_lane);
         let has_ctx = wide_columns && rows.iter().any(|r| r.0.context_window.unwrap_or(0)>0);
         let has_caps = wide_columns && rows.iter()
             .any(|r|r.0.supports_tools||r.0.supports_vision||r.0.supports_reasoning);
@@ -1231,35 +1296,11 @@ fn show_deployments(
         let sort_asc = mui.sort_asc;
         let header_h = ui.spacing().interact_size.y + 8.0;
 
-        // ── 列宽：`egui_extras::Column` 直接描述（Auto / Remainder），不写死像素 ──
-        let mut cols_w: Vec<Column> = vec![
-            Column::auto(), // 序号
-            Column::auto(), // 启用
-            Column::auto(), // 自动
-            // 模型列：用户 2026-11-11 要求「模型名字列放宽」。
-            // `Column::initial` 只是初始宽度，不是锁死 —— data_table 统一
-            // `.resizable(true)`，用户仍可拖。旧实现用 `Column::auto()` 按内容量算，
-            // 长模型名（如 `deepseek-ai/DeepSeek-V4.1-Flash-1017`）被末尾的
-            // 「密钥」列（`Column::remainder`）挤到只剩一小截，名字被截断。
-            if wide_columns {Column::initial(320.0)} else {Column::remainder().at_least(120.0)},
-            if wide_columns {Column::auto()} else {Column::initial(100.0)}, // 提供方
-            Column::auto(), // 状态
-        ];
-        if has_ctx {
-            cols_w.push(Column::auto());
-        }
-        if has_caps {
-            cols_w.push(Column::auto());
-        }
-        if has_score {
-            cols_w.push(Column::auto());
-        }
-        cols_w.push(Column::auto()); // 成功率
-        if wide_columns {
-            cols_w.push(Column::auto()); // tok/s
-            cols_w.push(Column::auto()); // 错误码
-        }
-        cols_w.push(if wide_columns {Column::remainder()} else {Column::auto()}); // 密钥
+        // Claim the real content lane and assign every initial column width.
+        // Measure labels and provider text, preserve user resizing, and put
+        // the model name in the spare space instead of the last Key column.
+        let measured_widths=deployment_column_widths(ui,&cols,&rows,table_lane,wide_columns);
+        let cols_w=measured_widths.iter().map(|&w|Column::initial(w)).collect::<Vec<_>>();
 
         // 表格高度吃满页面剩余空间，滚动条由 TableBuilder 自己提供（不放 f32::INFINITY，
         // 否则表格不滚动、页面滚动条又已隐藏 → 整页没有滚动条）。
@@ -1268,7 +1309,7 @@ fn show_deployments(
         let max_h=(visible_bottom-ui.cursor().top()-header_h-8.0).max(90.0);
         let table = crate::widgets::data_table_v(
             ui,
-            "models_table",
+            "models_table_full_lane_v1",
             &cols_w,
             max_h,
             egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
@@ -1371,7 +1412,7 @@ fn show_deployments(
                             ui.add(
                                 Label::new(RichText::new(&m.model).size(12.5).color(model_ink(ui,TEXT)))
                                     .truncate(),
-                            );
+                            ).on_hover_text(&m.model);
                         }
                         Some(SortKey::Provider) => {
                             if wide_columns {crate::widgets::surface::badge(ui,&m.provider,crate::widgets::surface::Tone::Neutral);} else {
@@ -1734,6 +1775,43 @@ mod auto_file_row_tests {
         assert!(!auto_entry_unambiguous(&[match_row.clone(), row("p/vendor","m")], "p", "vendor/m"));
         assert!(!auto_entry_unambiguous(&[match_row.clone(), match_row], "p", "vendor/m"));
         assert!(!auto_entry_unambiguous(&[], "p", "vendor/m"));
+    }
+
+    #[test]
+    fn deployment_table_paints_readable_model_and_far_right_key_lane() {
+        use crate::ui::dashboard_page::compact_layout_test_support as layout;
+        let models=(0..16).map(|i|ModelView {
+            model:format!("fixture-vendor/model-{i:02}"),provider:"fixture-provider".into(),
+            reported_enabled:Some(i<12),enabled:i<12,
+            overall_status:if i<12{"available"}else{"disabled"}.into(),
+            available_keys:4,supported_keys:7,context_window:Some(32000),supports_tools:true,
+            ..Default::default()
+        }).collect::<Vec<_>>();
+        let enabled=models.iter().take(12).map(|m|m.model.clone()).collect::<Vec<_>>();
+        for dark in [false,true] {
+            for (width,height) in [(900.0,560.0),(1600.0,1000.0)] {
+                let ctx=egui::Context::default();
+                crate::theme::apply_light(&ctx);
+                crate::theme::set_graphite(&ctx,dark);
+                let mut mui=ModelsUi::default();
+                let mut render=||ctx.run_ui(egui::RawInput {
+                    screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,height))),
+                    ..Default::default()
+                },|ui| {
+                    let _=show(ui,&models,Some(&enabled),None,None,false,false,None,false,false,None,"",&mut mui);
+                });
+                let _=render();
+                let frame=render();
+                let name=layout::text(&frame.shapes,"fixture-vendor/model-00");
+                let key=layout::text(&frame.shapes,"4/7");
+                let key_header=layout::text(&frame.shapes,i18n::t("密钥"));
+                assert!(name.width()>100.0,"model truncated to unreadable width");
+                assert!(key_header.left()>width*0.83 && key.left()>width*0.83,
+                    "Key column stops well before viewport: {key_header:?} {key:?} / {width}");
+                assert!(key.right()<width && name.right()<key.left(),"table column geometry exceeds lane");
+                assert!((key.center().y-name.center().y).abs()<16.0,"expected same visible row");
+            }
+        }
     }
 
     #[test]

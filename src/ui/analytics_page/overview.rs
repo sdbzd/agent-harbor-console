@@ -18,6 +18,9 @@ fn compact(n: u64) -> String {
     n.to_string()
 }
 fn small_count(n: Option<u64>) -> String { n.map(compact).unwrap_or_else(|| NA.into()) }
+fn duration_ms(ms:u64)->String {
+    if ms<1000 {format!("{ms} ms")}else{format!("{:.1} s",ms as f64/1000.0)}
+}
 
 #[derive(Clone, Default)]
 struct Day {
@@ -216,6 +219,9 @@ fn line_slot(ui:&mut Ui,r:Rect,name:&str,value:&str){
 fn scroll_body(ui:&mut Ui,rect:Rect,id:&str,render:impl FnOnce(&mut Ui)){
     let mut child=ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(rect).layout(Layout::top_down(Align::Min)));
     child.set_clip_rect(ui.clip_rect().intersect(rect));child.spacing_mut().item_spacing.y=0.0;
+    // Rank and diagnostic numbers are right-aligned. A floating thumb can
+    // cover their last digit; use an allocated scrollbar lane instead.
+    child.style_mut().spacing.scroll=crate::theme::readable_solid_scroll();
     egui::ScrollArea::vertical().id_salt(id).max_height(rect.height()).auto_shrink([false,false]).show(&mut child,render);
 }
 fn kvline(ui:&mut Ui,title:&str,value:String){let (r,_)=ui.allocate_exact_size(Vec2::new(ui.available_width(),15.0),Sense::hover());line_slot(ui,r,title,&value);}
@@ -243,7 +249,8 @@ fn rank_panel(ui:&mut Ui,rect:Rect,id:&str,title:&str,scope:&str,row_height:f32,
     scroll_body(ui,body,id,|ui|match rows{
         None=>{muted(ui,tr("未报告 / 未读取","Unreported / unread"));},Some(rows) if rows.is_empty()=>{muted(ui,tr("已返回空列表","Returned empty list"));},Some(rows)=>{
             let peak=rows.first().map(|r|r.value).unwrap_or(0).max(1);
-            for (i,row) in rows.iter().enumerate(){let (r,_)=ui.allocate_exact_size(Vec2::new(ui.available_width(),row_height),Sense::hover());
+            for (i,row) in rows.iter().enumerate(){let (mut r,_)=ui.allocate_exact_size(Vec2::new(ui.available_width(),row_height),Sense::hover());
+                r.max.x=(r.max.x-4.0).max(r.min.x);
                 // Measured paint slots and a distinct numeric lane; no long model name can consume it.
                 let name=Rect::from_min_size(r.min,Vec2::new(r.width()*0.59,r.height()));let value=Rect::from_min_max(Pos2::new(r.left()+r.width()*0.79,r.top()),r.max);
                 let track=Rect::from_center_size(Pos2::new(r.left()+r.width()*0.69,r.center().y),Vec2::new(r.width()*0.16,4.0));
@@ -300,13 +307,15 @@ pub(super) fn show(ui:&mut Ui,state:&mut AnalyticsUi,snap:&Snapshot,analytics:Op
     let now=chrono::Utc::now().timestamp().max(0) as u64;
     let runtime_keys=state.overview.rtk.value.as_ref().filter(|_|snap.ok&&state.overview.rtk.err.is_none()&&state.overview.rtk.loaded_at.is_some_and(|at|at.elapsed()<std::time::Duration::from_secs(45))).and_then(|r|r.keys.as_deref());
     let cooling=cooldown(runtime_keys,now);
-    let p95=live.and_then(|p|p.sample_useful_first_p95_ms).map(|ms|format!("{}ms",compact(ms))).unwrap_or_else(||NA.into());
+    let p95_ms=live.and_then(|p|p.sample_useful_first_p95_ms);
+    let p95=p95_ms.map(duration_ms).unwrap_or_else(||NA.into());
+    let p95_exact=p95_ms.map(|ms|format!("{ms} ms")).unwrap_or_else(||NA.into());
     let cards=[(tr("总Token","Total Token"),small_count(sum(Day::tokens)),count(sum(Day::tokens))),
         (tr("请求","Requests"),small_count(req),count(req)),(tr("成功率","Success %"),rate.clone(),rate),
-        (tr("错误","Errors"),small_count(sum(|d|Some(d.errors))),count(sum(|d|Some(d.errors)))),
+        (tr("用量错误","Usage errors"),small_count(sum(|d|Some(d.errors))),format!("{} · {}{}: {}",tr("所选周期用量账本","Selected usage ledger"),n,tr("天","d"),count(sum(|d|Some(d.errors))))),
         (tr("活跃天/已报","Active/reported days"),active.clone(),active),
         (tr("累计RTK字符","RTK saved chars · total"),small_count(rtk.and_then(|r|r.saved)),count(rtk.and_then(|r|r.saved))),
-        (tr("采样输出P95","Sample output P95"),p95.clone(),p95),
+        (tr("采样输出P95","Sample output P95"),p95,p95_exact),
         (tr("已知冷却Key","Known cooling keys"),cooling.0.clone(),tr("仅已知未来截止","Reported future deadlines only").into())];
     let narrow=ui.available_width()<1200.0;
     let kpi_h=if narrow{38.0}else{44.0};
@@ -372,9 +381,21 @@ pub(super) fn show(ui:&mut Ui,state:&mut AnalyticsUi,snap:&Snapshot,analytics:Op
     rank_panel(ui,rank_panels[1],"rank-provider",tr("渠道榜","Providers"),&scope,row_height,ranks(period,requests,true));
     rank_panel(ui,rank_panels[2],"rank-key",tr("Key 榜","Keys"),&runtime_scope,row_height,key_ranks(runtime_keys,requests));
     let lower=split(bottom_rect,&[1.0/3.0;3]);
-    let body=panel(ui,lower[0],tr("错误 · 近30天","Errors · 30d"),None);scroll_body(ui,body,"overview-errors",|ui|{
+    let body=panel(ui,lower[0],tr("分类错误 · 近30天","Classified errors · 30d"),None);
+    let title_area=Rect::from_min_max(lower[0].min,Pos2::new(lower[0].right(),body.top()));
+    ui.interact(title_area,ui.id().with("classified-error-scope"),Sense::hover()).on_hover_text(tr(
+        "分类错误按网关本地日期从今天减30天起，取提供方/模型/类别错误计数前50组小计；不同于上方所选周期用量账本。",
+        "Classified errors: gateway local date from today minus 30 days, subtotal of the top 50 provider/model/category groups; distinct from the selected-period usage ledger above."));
+    scroll_body(ui,body,"overview-errors",|ui|{
         if state.metadata_error.is_some(){muted(ui,if analytics.is_some(){tr("保留上次数据","Retained data")}else{tr("读取失败","Read failed")});}
-        if let Some(a)=analytics{kvline(ui,tr("错误总数","Errors"),fmt_num(a.error_total));for (category,n) in &a.error_categories{kvline(ui,category,fmt_num(*n));}}else{muted(ui,tr("未知","Unknown"));}
+        if let Some(a)=analytics{
+            // Core /admin/metadata sums get_error_summary(30), which limits
+            // to the top 50 provider/model/category groups in model_errors;
+            // the period KPI sums model_usage.error_count from daily buckets.
+            // These are not the same population or guaranteed calendar window.
+            kvline(ui,tr("前50组小计","Top 50 groups subtotal"),fmt_num(a.error_total));
+            for (category,n) in &a.error_categories{kvline(ui,category,fmt_num(*n));}
+        }else{muted(ui,tr("未知","Unknown"));}
     });
     let body=panel(ui,lower[1],tr("延迟 · 实时样本","Latency · live samples"),None);scroll_body(ui,body,"overview-latency",|ui|{
         kvline(ui,tr("首包P95","First data P95"),live.and_then(|p|p.sample_first_data_p95_ms).map(|ms|format!("{ms}ms")).unwrap_or_else(||NA.into()));
@@ -459,7 +480,7 @@ mod tests {
             let viewport=Rect::from_min_max(Pos2::new(0.0,44.0),Pos2::new(w,h-28.0));let mut text=Vec::new();let mut rects=Vec::new();
             for s in &frame.shapes{collect(&s.shape,s.clip_rect.intersect(viewport),&mut text,&mut rects);}
             let visible=|name:&str|text.iter().find(|t|t.text==name&&t.clip.expand(0.5).contains_rect(t.bounds));
-            for title in [tr("趋势","Trend"),tr("模型榜","Models"),tr("渠道榜","Providers"),tr("Key 榜","Keys"),tr("错误 · 近30天","Errors · 30d"),tr("延迟 · 实时样本","Latency · live samples"),tr("冷却 · 运行态","Cooldown · runtime"),tr("上游实报","Reported"),tr("本地估算","Estimated"),tr("输入","Input"),tr("输出","Output"),tr("RTK累计 · 字符非Token","RTK all-time · chars not tokens"),tr("尝试","Attempts"),tr("替换","Replaced"),tr("未变化/失败","Unchanged/fail"),tr("节省字符","Saved chars"),tr("30天活动 · 灰色缺测","30d activity · grey missing")]{assert!(visible(title).is_some(),"{title} clipped at {w}x{h}, dark={dark}");}
+            for title in [tr("趋势","Trend"),tr("模型榜","Models"),tr("渠道榜","Providers"),tr("Key 榜","Keys"),tr("分类错误 · 近30天","Classified errors · 30d"),tr("延迟 · 实时样本","Latency · live samples"),tr("冷却 · 运行态","Cooldown · runtime"),tr("上游实报","Reported"),tr("本地估算","Estimated"),tr("输入","Input"),tr("输出","Output"),tr("RTK累计 · 字符非Token","RTK all-time · chars not tokens"),tr("尝试","Attempts"),tr("替换","Replaced"),tr("未变化/失败","Unchanged/fail"),tr("节省字符","Saved chars"),tr("30天活动 · 灰色缺测","30d activity · grey missing")]{assert!(visible(title).is_some(),"{title} clipped at {w}x{h}, dark={dark}");}
             let activity=visible(tr("30天活动 · 灰色缺测","30d activity · grey missing")).unwrap().bounds;
             let active_cells:Vec<_>=rects.iter().filter(|(r,c,_)|r.top()>=activity.bottom()-2.0&&r.top()<activity.bottom()+16.0&&r.left()>=activity.left()-2.0&&r.width()<20.0&&r.height()>=8.0&&c.expand(0.5).contains_rect(*r)).collect();
             assert_eq!(active_cells.len(),30,"activity strip is not fully visible at {w}x{h}");
@@ -468,9 +489,97 @@ mod tests {
             for i in 0..rows{let value=(900-i as u64).to_string();for name in [format!("{} m{i:02} · p{i:02}",i+1),format!("{} p{i:02}",i+1),format!("{} p{i:02} · ••••K{i:03}",i+1)]{
                 let label=visible(&name).unwrap_or_else(||panic!("missing rank row {name} at {w}x{h}"));
                 let number=text.iter().find(|t|t.text==value&&t.clip.expand(0.5).contains_rect(t.bounds)&&(t.bounds.center().y-label.bounds.center().y).abs()<1.0&& t.bounds.left()>label.bounds.right()&&t.bounds.left()-label.bounds.right()<w/3.0).unwrap_or_else(||panic!("missing value {name} at {w}x{h}"));
+                // The panel heading occupies the full inner width. The
+                // value must stop before its right edge (allocated scrollbar
+                // + explicit breathing room), even while the thumb is hot.
+                let title=[tr("模型榜","Models"),tr("渠道榜","Providers"),tr("Key 榜","Keys")].into_iter()
+                    .map(|title|visible(title).unwrap())
+                    .find(|t|t.clip.left()<=label.bounds.left()+1.0&&t.clip.right()>number.bounds.right())
+                    .expect("rank heading does not contain matched number lane");
+                assert!(number.bounds.right()<=title.clip.right()-8.0,"rank numeral runs into scrollbar lane: {name}");
                 assert!(rects.iter().any(|(r,clip,_)|r.height()==4.0&&r.left()>=label.bounds.right()-1.0&&r.right()<=number.bounds.left()+1.0&&(r.center().y-label.bounds.center().y).abs()<1.0&&clip.expand(0.5).contains_rect(*r)),"missing bar {name}");
             }}
         }}
+    }
+
+    #[test]
+    fn overview_formats_sample_duration_in_real_units(){
+        assert_eq!(duration_ms(0),"0 ms");
+        assert_eq!(duration_ms(999),"999 ms");
+        assert_eq!(duration_ms(1260),"1.3 s");
+        assert_eq!(duration_ms(2180),"2.2 s");
+    }
+
+    #[test]
+    fn overview_narrow_wheel_reaches_last_rows_without_moving_siblings(){
+        for dark in [false,true] {
+            let ctx=egui::Context::default();
+            crate::theme::apply_light(&ctx);crate::theme::set_graphite(&ctx,dark);
+            let mut state=AnalyticsUi::overview_default();
+            let (period,resource)=fixture();
+            state.overview.month.value=Some(period);
+            state.overview.rtk.value=Some(resource);
+            state.overview.rtk.loaded_at=Some(Instant::now());
+            let history=crate::gateway::UsageHistory::new(crate::kernel::repaint::repaint_fn(||{}));
+            let snap=Snapshot{ok:true,..Default::default()};
+            let analytics=AnalyticsView{error_total:2340,error_categories:
+                (0..9).map(|i|(format!("fixture-error-{i}"),i+1)).collect(),..Default::default()};
+            let viewport=Rect::from_min_max(Pos2::new(0.0,44.0),Pos2::new(900.0,532.0));
+            let render=|state:&mut AnalyticsUi,events:Vec<egui::Event>|{
+                let frame=ctx.run_ui(egui::RawInput{
+                    screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(900.0,560.0))),events,..Default::default()
+                },|ui|{
+                    egui::Panel::top("test-nav").exact_size(44.0).show_inside(ui,|_|{});
+                    egui::Panel::bottom("test-footer").exact_size(28.0).show_inside(ui,|_|{});
+                    crate::theme::graphite::page(ui,|ui|{
+                        let _=super::super::show_with_overview(ui,&snap,Some(&analytics),None,&history,false,state,"",None,None);
+                    });
+                });
+                let mut words=Vec::new();let mut rects=Vec::new();
+                for s in &frame.shapes{collect(&s.shape,s.clip_rect.intersect(viewport),&mut words,&mut rects);}
+                words
+            };
+            let visible=|words:&[PaintedText],title:&str|words.iter()
+                .find(|t|t.text==title&&t.clip.expand(0.5).contains_rect(t.bounds)).map(|t|t.bounds);
+            let _=render(&mut state,vec![]);
+            let initial=render(&mut state,vec![]);
+            // Distinct counters remain distinct in actual painted output.
+            let usage_label=visible(&initial,tr("用量错误","Usage errors")).expect("usage error KPI missing");
+            assert!(initial.iter().any(|t|t.text=="0"&&t.clip.expand(0.5).contains_rect(t.bounds)
+                &&t.bounds.top()>=usage_label.bottom()-1.0
+                &&t.bounds.top()<usage_label.bottom()+18.0
+                &&(t.bounds.left()-usage_label.left()).abs()<5.0),"wrong selected-period usage error value");
+            assert!(visible(&initial,&fmt_num(analytics.error_total)).is_some(),"classified subtotal missing");
+            let top=visible(&initial,tr("趋势","Trend")).expect("trend heading missing");
+            let first=[tr("前50组小计","Top 50 groups subtotal"),tr("首包P95","First data P95"),tr("已知冷却Key","Known cooling keys")];
+            let last=["fixture-error-8",tr("慢请求","Slow requests"),tr("兜底冷却","Fallback cooldown")];
+            let heading=[tr("分类错误 · 近30天","Classified errors · 30d"),tr("延迟 · 实时样本","Latency · live samples"),tr("冷却 · 运行态","Cooldown · runtime")];
+            // Preserve exact panel scope, since cooling also has an independent KPI.
+            let initial_headers=heading.map(|h|visible(&initial,h).unwrap_or_else(||panic!("missing {h}")));
+            let first_position=|words:&[PaintedText],i:usize|words.iter()
+                .find(|t|t.text==first[i]&&t.bounds.top()>initial_headers[i].bottom()&&t.clip.expand(0.5).contains_rect(t.bounds))
+                .map(|t|t.bounds);
+            let initial_first:[Rect;3]=std::array::from_fn(|i|first_position(&initial,i).expect("first diagnostic row clipped"));
+            let wheel=|phase,delta|egui::Event::MouseWheel{
+                unit:egui::MouseWheelUnit::Point,delta,phase,modifiers:egui::Modifiers::NONE
+            };
+            for i in 0..3 {
+                // Real pointer+wheel events on each diagnostic body, not
+                // synthetic set_scroll_offset or a direct helper truth table.
+                let _=render(&mut state,vec![egui::Event::PointerMoved(initial_first[i].center())]);
+                let _=render(&mut state,vec![wheel(egui::TouchPhase::Start,Vec2::ZERO),
+                    wheel(egui::TouchPhase::Move,Vec2::new(0.0,-2000.0))]);
+                let _=render(&mut state,vec![wheel(egui::TouchPhase::End,Vec2::ZERO)]);
+                let result=render(&mut state,vec![]);
+                assert!(visible(&result,last[i]).is_some(),"last diagnostic row unreachable: {}",last[i]);
+                assert_eq!(visible(&result,tr("趋势","Trend")),Some(top),"overview page scrolled");
+                for j in 0..3 {
+                    assert_eq!(visible(&result,heading[j]),Some(initial_headers[j]),"section header moved");
+                    if j>i {assert_eq!(first_position(&result,j),Some(initial_first[j]),"sibling diagnostic area scrolled");}
+                    if j<i {assert!(visible(&result,last[j]).is_some(),"sibling diagnostic lost its independent offset");}
+                }
+            }
+        }
     }
 }
 

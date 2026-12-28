@@ -1493,6 +1493,12 @@ fn workbench_keys(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&str,
                 }
             }
         });
+        let show_limits=ui.available_width()>=840.0;
+        if show_limits && !keys.is_empty() {
+            ui.label(RichText::new(ctl_text("配额：观测用量 / 运行态有效上限（— 未知）",
+                "Quota: observed usage / effective runtime limit (— unknown)"))
+                .small().color(palette.text_muted));
+        }
         ui.separator();
         if keys.is_empty() {
             ui.label(RichText::new(keys_empty_text(p)).small().color(palette.text_muted));
@@ -1516,46 +1522,120 @@ fn workbench_keys(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&str,
                         .corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(6,if compact{1}else{2}))
                         .show(ui,|ui| {
                             ui.set_width(ui.available_width());
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.selectable_label(selected,RichText::new(key_mask_for_display(&k.masked))
-                                    .monospace().color(palette.text)).on_hover_text(i18n::t("密钥详情")).clicked() {
-                                    if workspace_unique_key(keys,&k.key_id) {
-                                        kui.workspace_key=Some(k.key_id.clone());
-                                        if compact_detail {show_key_detail(kui,p,k,&state.0);}
-                                    } else {show_key_detail(kui,p,k,&state.0);}
-                                }
-                                draw_key_state(ui,&state); key_error(ui,k);
-                                if compact {
-                                    // The status may itself be "冷却"; name just the remaining
-                                    // duration here rather than repeating the state.
-                                    ui.label(RichText::new(ctl_text("剩余","Remaining")).small().color(palette.text_muted))
-                                        .on_hover_text(ctl_text("冷却剩余；— 表示无可信计时器",
-                                            "Cooldown remaining; — means no confirmed timer"));
-                                }
-                                show_cooldown(ui,kui,p,k);
-                                // Keep actual admission controls beside status in the short
-                                // row. Long provider/state strings may wrap rather than clip.
-                                if compact {
-                                    draw_key_controls(ui,p,k,&state.0,base,cmd_tx,act_tx,picker_tx,kui,false);
-                                }
-                            });
-                            ui.horizontal_wrapped(|ui| {
-                                for (label,n,limit) in [("RPM",k.rpm_used,k.rpm_limit),("TPM",k.tpm_used,k.tpm_limit),
-                                    ("RPD",k.rpd_used,k.rpd_limit),("TPD",k.tpd_used,k.tpd_limit)] {
-                                    let text=format!("{label} {}",n.map(fmt_num).unwrap_or_else(||"—".into()));
-                                    ui.label(RichText::new(text).monospace().small().color(palette.text_muted))
-                                        .on_hover_text(quota_axis_tooltip(label,n,limit));
-                                }
-                                // Exact controls in the non-compact row; no duplicate toggles.
-                                if !compact {
-                                    draw_key_controls(ui,p,k,&state.0,base,cmd_tx,act_tx,picker_tx,kui,false);
-                                }
-                            });
+                            let width=ui.available_width();
+                            // Broad group panels should be readable as columns, not
+                            // concentrate every value around the masked suffix.
+                            // Preserve the wrapped fallback for truly narrow panels.
+                            if width>=560.0 {
+                                let gap=ui.spacing().item_spacing.x;
+                                let widths=key_lane_widths(width,gap,
+                                    &[92.0,104.0,64.0,145.0,135.0],
+                                    &[0.10,0.30,0.15,0.25,0.20]);
+                                ui.horizontal_top(|ui| {
+                                    key_group_cell(ui,widths[0],|ui| {
+                                        workbench_key_choice(ui,kui,keys,p,k,&state.0,selected,compact_detail);
+                                    });
+                                    key_group_cell(ui,widths[1],|ui| { draw_key_state_cell(ui,&state); });
+                                    key_group_cell(ui,widths[2],|ui| { key_error(ui,k); });
+                                    key_group_cell(ui,widths[3],|ui| {
+                                        remaining_caption(ui,palette.text_muted);
+                                        show_cooldown(ui,kui,p,k);
+                                    });
+                                    // Use the same runtime admission controls/permission
+                                    // and local-editor entry point, at the right edge.
+                                    ui.allocate_ui_with_layout(egui::vec2(widths[4],ui.spacing().interact_size.y),
+                                        egui::Layout::right_to_left(egui::Align::Center),|ui| {
+                                        ui.set_width(widths[4]);
+                                        draw_key_controls(ui,p,k,&state.0,base,cmd_tx,act_tx,picker_tx,kui,false);
+                                    });
+                                });
+                                ui.horizontal_top(|ui| {
+                                    let axis_width=(width-3.0*gap).max(1.0)/4.0;
+                                    for (label,n,limit) in key_group_quota_axes(k) {
+                                        key_group_cell(ui,axis_width,|ui|
+                                            group_quota_axis(ui,label,n,limit,show_limits,palette.text_muted));
+                                    }
+                                });
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    workbench_key_choice(ui,kui,keys,p,k,&state.0,selected,compact_detail);
+                                    draw_key_state(ui,&state); key_error(ui,k);
+                                    if compact { remaining_caption(ui,palette.text_muted); }
+                                    show_cooldown(ui,kui,p,k);
+                                    if compact {
+                                        draw_key_controls(ui,p,k,&state.0,base,cmd_tx,act_tx,picker_tx,kui,false);
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    for (label,n,limit) in key_group_quota_axes(k) {
+                                        group_quota_axis(ui,label,n,limit,false,palette.text_muted);
+                                    }
+                                    if !compact {
+                                        draw_key_controls(ui,p,k,&state.0,base,cmd_tx,act_tx,picker_tx,kui,false);
+                                    }
+                                });
+                            }
                         });
                 });
             }
         });
     });
+}
+
+// Reserve a minimum per lane, then distribute remaining room to the data
+// that benefits from it (not an oversized credential-mask column).
+fn key_lane_widths(width:f32,gap:f32,minimum:&[f32],weight:&[f32])->Vec<f32> {
+    let usable=(width-gap*(minimum.len().saturating_sub(1) as f32)).max(1.0);
+    let sum: f32=minimum.iter().sum();
+    let spare=(usable-sum).max(0.0);
+    minimum.iter().zip(weight).map(|(&min,&w)|min+spare*w).collect()
+}
+
+fn key_group_cell(ui:&mut egui::Ui,width:f32,add:impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(egui::vec2(width,ui.spacing().interact_size.y),
+        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),|ui| {
+        ui.set_width(width);
+        add(ui);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn workbench_key_choice(ui:&mut egui::Ui,kui:&mut KeysUi,keys:&[&KeyView],p:&ProviderView,
+    k:&KeyView,status:&str,selected:bool,compact_detail:bool) {
+    let palette=theme::graphite::palette(ui.ctx());
+    if ui.selectable_label(selected,RichText::new(key_mask_for_display(&k.masked))
+        .monospace().color(palette.text)).on_hover_text(i18n::t("密钥详情")).clicked() {
+        if workspace_unique_key(keys,&k.key_id) {
+            kui.workspace_key=Some(k.key_id.clone());
+            if compact_detail {show_key_detail(kui,p,k,status);}
+        } else {show_key_detail(kui,p,k,status);}
+    }
+}
+
+fn remaining_caption(ui:&mut egui::Ui,color:Color32) {
+    ui.label(RichText::new(ctl_text("剩余","Remaining")).small().color(color))
+        .on_hover_text(ctl_text("冷却剩余；— 表示无可信计时器",
+            "Cooldown remaining; — means no confirmed timer"));
+}
+
+fn key_group_quota_axes(k:&KeyView)->[(&str,Option<u64>,Option<u64>);4] {
+    [("RPM",k.rpm_used,k.rpm_limit),("TPM",k.tpm_used,k.tpm_limit),
+     ("RPD",k.rpd_used,k.rpd_limit),("TPD",k.tpd_used,k.tpd_limit)]
+}
+
+fn group_quota_axis(ui:&mut egui::Ui,label:&str,n:Option<u64>,limit:Option<u64>,
+    show_limit:bool,color:Color32) {
+    let text=format!("{label} {}",n.map(fmt_num).unwrap_or_else(||"—".into()));
+    let hover=quota_axis_tooltip(label,n,limit);
+    if show_limit {
+        // The two values are rendered separately so each can be inspected
+        // without conflating an absent effective limit with a measured zero.
+        ui.label(RichText::new(text).monospace().small().color(color)).on_hover_text(&hover);
+        let text=format!("/ {}",limit.map(fmt_num).unwrap_or_else(||"—".into()));
+        ui.label(RichText::new(text).monospace().small().color(color)).on_hover_text(hover);
+    } else {
+        ui.label(RichText::new(text).monospace().small().color(color)).on_hover_text(hover);
+    }
 }
 
 /// Separate observed usage and effective limit; neither missing field is zero.
@@ -1884,6 +1964,17 @@ fn draw_key_state(ui: &mut egui::Ui, state: &(String, Color32)) {
     });
 }
 
+// Fixed-width table lanes keep long drain/localized states from covering
+// the adjacent error or action. Full confirmed text remains on hover.
+fn draw_key_state_cell(ui:&mut egui::Ui,state:&(String,Color32)) {
+    let color=theme::graphite::semantic_color(ui.ctx(),state.1);
+    ui.horizontal(|ui| {
+        theme::dot(ui,color,3.0);
+        ui.add(egui::Label::new(RichText::new(&state.0).small().color(color)).truncate())
+            .on_hover_text(&state.0);
+    });
+}
+
 fn key_error(ui: &mut egui::Ui, k: &KeyView) {
     let palette = theme::graphite::palette(ui.ctx());
     let value = k.last_error_status.map(|v| format!("HTTP {v}")).unwrap_or_else(|| "—".into());
@@ -2145,19 +2236,32 @@ fn keys_table(
         cols.push((ctl_text("在途","In flight"),None,false));
     }
     cols.push((i18n::t("操作"),None,false));
-    let mut cols_w: Vec<Column> = vec![
-        Column::auto(),         // 渠道
-        if wide_detail {Column::remainder().at_least(120.0)} else {Column::initial(220.0)}, // 密钥（只显示掩码）
-        Column::auto(),         // 状态
-        Column::auto(),         // RPM
-        Column::auto(),         // RPD
-        Column::auto(),         // TPM
-        Column::auto(),         // TPD
-        Column::auto(),         // 分级
-        Column::auto(),         // 下次探测
-    ];
-    if wide_detail { cols_w.extend([Column::auto(),Column::auto()]); }
-    cols_w.push(Column::auto()); // 操作
+    // Set initial widths from the actual panel, including the table's
+    // 8pt inter-column gaps and native scrollbar. Auto measurement alone
+    // leaves a substantial empty right strip and expands the mask instead
+    // of useful quota columns. The shared builder still permits resizing.
+    let width=ui.available_width();
+    let cols_w:Vec<Column>=if width>=820.0 {
+        let (minimum,weight):(&[f32],&[f32])=if wide_detail {
+            (&[105.0,82.0,85.0,55.0,55.0,55.0,65.0,44.0,76.0,64.0,50.0,112.0],
+             &[0.10,0.02,0.10,0.14,0.14,0.14,0.14,0.03,0.06,0.05,0.03,0.05])
+        } else {
+            (&[105.0,82.0,70.0,46.0,46.0,50.0,54.0,44.0,57.0,112.0],
+             &[0.15,0.04,0.15,0.12,0.12,0.12,0.12,0.03,0.07,0.08])
+        };
+        key_lane_widths(width-24.0,8.0,minimum,weight).into_iter().map(Column::initial).collect()
+    } else {
+        // Keep the original adaptive fallback for a very narrow list.
+        let mut cols=vec![Column::auto(),Column::initial(220.0),Column::auto(),
+            Column::auto(),Column::auto(),Column::auto(),Column::auto(),Column::auto(),Column::auto()];
+        cols.push(Column::auto());
+        cols
+    };
+    if wide_detail {
+        ui.label(RichText::new(ctl_text("配额列：观测用量 / 运行态有效上限（— 未知）",
+            "Quota columns: observed usage / effective runtime limit (— unknown)"))
+            .small().color(palette.text_muted));
+    }
     let sort_idx = cols.iter().position(|c| c.1 == Some(sort));
     let header_h = ui.spacing().interact_size.y + 8.0;
     let max_h = ui.available_height().max(160.0);
@@ -2201,12 +2305,17 @@ fn keys_table(
             row.col(|ui| {
                 if key_detail_button(ui, k).clicked() { show_key_detail(kui, p, k, &state.0); }
             });
-            row.col(|ui| { draw_key_state(ui, &state); });
+            row.col(|ui| { draw_key_state_cell(ui, &state); });
             for (axis,counted,limit) in [("RPM",k.rpm_used,k.rpm_limit),("RPD",k.rpd_used,k.rpd_limit),
                 ("TPM",k.tpm_used,k.tpm_limit),("TPD",k.tpd_used,k.tpd_limit)] {
                 row.col(|ui| {
-                    ui.label(RichText::new(counted.map(fmt_num).unwrap_or_else(|| "—".into()))
-                        .monospace().small().color(palette.text)).on_hover_text(quota_axis_tooltip(axis,counted,limit));
+                    let used=counted.map(fmt_num).unwrap_or_else(||"—".into());
+                    let text=if wide_detail {
+                        format!("{used} / {}",limit.map(fmt_num).unwrap_or_else(||"—".into()))
+                    } else { used };
+                    ui.add(egui::Label::new(RichText::new(text)
+                        .monospace().small().color(palette.text)).truncate())
+                        .on_hover_text(quota_axis_tooltip(axis,counted,limit));
                 });
             }
             row.col(|ui| {
@@ -2751,6 +2860,93 @@ mod runtime_workbench_tests {
             assert!(state.picker.is_none());
             assert!(state.detail.is_none() && state.loaded_at.is_none() && state.configured_keys.is_empty());
             assert!(cmd_rx.try_recv().is_err()&&act_rx.try_recv().is_err()&&picker_rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn key_list_and_group_use_real_width_without_losing_controls_or_quota_evidence() {
+        for dark in [false,true] {
+            for (width,height) in [(1600.0,1000.0),(900.0,560.0)] {
+                for list_mode in [false,true] {
+                    let ctx=egui::Context::default();
+                    crate::theme::apply_light(&ctx);
+                    crate::theme::set_graphite(&ctx,dark);
+                    let mut k=key("fp-layout","••••Q001",Some(0));
+                    k.rpm_limit=Some(60); k.tpm_used=None; k.tpm_limit=Some(100_000);
+                    k.rpd_used=Some(37); k.rpd_limit=None;
+                    k.tpd_used=Some(7_777); k.tpd_limit=Some(88_888);
+                    k.last_error_status=Some(429);
+                    let snap=Snapshot{ok:true,providers:vec![ProviderView{
+                        name:"fixture-provider-layout".into(),computed_status:"healthy".into(),
+                        total_keys:1,total_keys_reported:Some(1),keys_reported:true,
+                        keys:vec![k],..Default::default()}],..Default::default()};
+                    let mut state=KeysUi{list_mode,io:ConfigIo::new("fixture-only-local-config"),..Default::default()};
+                    let (cmd,cmd_rx)=std::sync::mpsc::channel();
+                    let (act,act_rx)=std::sync::mpsc::channel();
+                    let (ex,_ex_rx)=std::sync::mpsc::channel();
+                    let (copy,_copy_rx)=std::sync::mpsc::channel();
+                    let (legacy,_legacy_rx)=std::sync::mpsc::channel();
+                    let (picker,picker_rx)=std::sync::mpsc::channel();
+                    let render=|state:&mut KeysUi,events|ctx.run_ui(egui::RawInput{
+                        screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(width,height))),
+                        events,..Default::default()
+                    },|ui|show(ui,&snap,"fixture-only",false,&cmd,&act,&ex,&copy,&legacy,&picker,state));
+                    render(&mut state,Vec::new());
+                    let frame=render(&mut state,Vec::new());
+                    let mask=layout::text(&frame.shapes,"••••Q001");
+                    let action=layout::text(&frame.shapes,ctl_text("上次：启用","Last: enabled"));
+                    if list_mode {
+                        let operation=layout::text(&frame.shapes,i18n::t("操作"));
+                        assert!(operation.left()>width*0.80,
+                            "operation header left behind unused table width: {operation:?} at {width}");
+                        assert!(action.left()>width*0.80 && action.right()<width-7.0,
+                            "action not visible in the far-right data lane: {action:?}");
+                        let rpm=layout::text(&frame.shapes,if width>=1160.0 {"0 / 60"} else {"0"});
+                        let tpd=layout::text(&frame.shapes,if width>=1160.0 {"7,777 / 88,888"} else {"7,777"});
+                        assert!(tpd.left()>rpm.right()+110.0,"quota columns collapsed: {rpm:?} {tpd:?}");
+                        if width>=1160.0 {
+                            layout::text(&frame.shapes,"— / 100,000");
+                            layout::text(&frame.shapes,"37 / —");
+                            layout::text(&frame.shapes,"HTTP 429");
+                        }
+                    } else {
+                        let rpm=layout::text(&frame.shapes,"RPM 0");
+                        let tpm=layout::text(&frame.shapes,"TPM —");
+                        let rpd=layout::text(&frame.shapes,"RPD 37");
+                        let tpd=layout::text(&frame.shapes,"TPD 7,777");
+                        layout::text(&frame.shapes,"HTTP 429");
+                        assert!(rpm.right()<tpm.left() && tpm.right()<rpd.left() && rpd.right()<tpd.left());
+                        let required=if width>=1160.0 {550.0}else{360.0};
+                        assert!(tpd.left()-rpm.left()>required,
+                            "group quota columns collapsed into left strip: {rpm:?} {tpd:?}");
+                        assert!(action.left()>mask.left()+required && action.right()<width-7.0,
+                            "group action not visible in right lane: {mask:?} {action:?}");
+                        if width>=1160.0 {
+                            layout::text(&frame.shapes,"/ 60");
+                            layout::text(&frame.shapes,"/ 100,000");
+                            layout::text(&frame.shapes,"/ 88,888");
+                        } else {
+                            layout::text(&frame.shapes,ctl_text("所选密钥详情","Selected key details"));
+                        }
+                    }
+                    // A click on the actual rendered mask still opens the same
+                    // redacted read-only snapshot (wide group uses inspector).
+                    if list_mode || width<1160.0 {
+                        let pos=mask.center();
+                        let pointer=|pressed|egui::Event::PointerButton{pos,pressed,
+                            button:egui::PointerButton::Primary,modifiers:egui::Modifiers::NONE};
+                        render(&mut state,vec![egui::Event::PointerMoved(pos),pointer(true)]);
+                        render(&mut state,vec![pointer(false)]);
+                        let detail=state.detail.as_ref().expect("masked detail opened");
+                        assert_eq!(detail.masked,"••••Q001");
+                        assert_eq!((detail.rpm_used,detail.rpm_limit,detail.tpm_used,detail.tpm_limit),
+                            (Some(0),Some(60),None,Some(100_000)));
+                        assert!(detail.data.is_none() && !detail.loading);
+                    }
+                    assert!(!state.local_editor_active());
+                    assert!(cmd_rx.try_recv().is_err() && act_rx.try_recv().is_err() && picker_rx.try_recv().is_err());
+                }
+            }
         }
     }
 

@@ -1,4 +1,4 @@
-name: Windows F61 isolated quota diagnostic
+name: Windows C62 quota layout and isolated F62 diagnostic
 on:
   pull_request:
 permissions:
@@ -18,19 +18,19 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $head = (git rev-parse HEAD).Trim()
-          $p = '4586e977c86f1fe5755609cc219e9e27c213024c'
-          $f = '68f800aee41d3195f4762654161db344dbe5d16d'
+          $p = '2af3cb1a7f9328c8a2b35ab98fa53b7a3a0ebf99'
+          $f = '7e7fd6ffe8fb4fb5d3e0ab407ec014b2ad292dce'
           if ($env:GITHUB_REPOSITORY -cne 'sdbzd/agent-harbor-console' -or '${{ github.event.pull_request.number }}' -cne '36' -or '${{ github.event.pull_request.base.ref }}' -cne 'stage/daily-usage-console-test-011-1' -or '${{ github.event.pull_request.base.sha }}' -cne '0e2d681c3e6776332e45ff17ffed5d4c646c2383') { throw 'Unexpected PR' }
-          if ((git rev-list --parents -n 1 HEAD).Trim() -cne "$head 3bf0e8ce891b467a5bd17723950b959454153e37 $f") { throw 'Wrapper lineage' }
-          if ((git rev-parse "$f^").Trim() -cne $p -or (git rev-parse "$f^{tree}").Trim() -cne 'd326e12a16c4695316f8e423920805e22368c75d' -or (git rev-parse "$p^{tree}").Trim() -cne 'fa393248ab302ca04096f37492f9d209613722fe') { throw 'Fixture lineage' }
+          if ((git rev-list --parents -n 1 HEAD).Trim() -cne "$head c9a8c4461beafd4a570aaf8c36365a52b84cd223 $f") { throw 'Wrapper lineage' }
+          if ((git rev-parse "$f^").Trim() -cne $p -or (git rev-parse "$f^{tree}").Trim() -cne '448a0a1cc43be6565e432da730a4fc9e7678b7e1' -or (git rev-parse "$p^{tree}").Trim() -cne '04be05ca7bf3b55919e4a677bad21fb6c86b458f') { throw 'Fixture lineage' }
           $wrapper = @(git diff --name-only --no-renames $f $head)
           if ($wrapper.Count -ne 1 -or $wrapper[0] -cne '.github/workflows/ci.yml') { throw 'Wrapper scope' }
           $expected = @{
             'Cargo.lock' = 'a959999222e0e0b774fa4c8d3c691d8aa03f4673'
             'Cargo.toml' = 'a9e013c9cace9f6d160826d63787b4e745a8c641'
             'src/main.rs' = '345405faab8c16bd46d49f4842e9a984241f0db4'
-            'src/ui/key_quota_workspace.rs' = 'c0701da17bc42954a1327fee2c9a3c90fd01d964'
-            'src/fixture_capture.rs' = '0753ba852a425ddd1084743da553786170938df6'
+            'src/ui/key_quota_workspace.rs' = 'dec83f000f3725ed1efadb62ad5f8a0ee00bef74'
+            'src/fixture_capture.rs' = 'b7ff30d7e3283886b47af0d4e38f57c4c4710ca0'
           }
           $changed = @(git diff --name-only --no-renames $p $f)
           if ($changed.Count -ne $expected.Count -or (Compare-Object $changed @($expected.Keys) -CaseSensitive)) { throw 'Diagnostic scope' }
@@ -42,6 +42,42 @@ jobs:
           if ((git rev-parse 'HEAD:src/ui/keys_page.rs').Trim() -cne 'c4be5abfc1787adb8196be28b8b471b1a3a2f81a') { throw 'Key product mismatch' }
           "HARBOR_FIXTURE_SOURCE=$f" | Add-Content -LiteralPath $env:GITHUB_ENV
       - run: rustup update stable
+      - name: Clean product locked regression and candidate build (no publish)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $p = '2af3cb1a7f9328c8a2b35ab98fa53b7a3a0ebf99'
+          $old = '4586e977c86f1fe5755609cc219e9e27c213024c'
+          if ((git rev-parse "$p^").Trim() -cne $old) { throw 'Clean product parent' }
+          $delta = @(git diff --name-only --no-renames $old $p)
+          if ($delta.Count -ne 2 -or (Compare-Object $delta @('src/ui/key_quota_editor.rs','src/ui/key_quota_workspace.rs') -CaseSensitive)) { throw 'Clean product delta' }
+          git checkout --detach $p
+          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD).Trim() -cne $p) { throw 'Clean checkout' }
+          if ((git rev-parse 'HEAD:src/ui/key_quota_editor.rs').Trim() -cne '65f64bb5e5ac97e67f076529985ff2434b75a15a' -or (git rev-parse 'HEAD:src/ui/key_quota_workspace.rs').Trim() -cne 'd9e9c758f492975a613b6ed7dbc3965da36e2d89') { throw 'Product blob mismatch' }
+          $env:GITHUB_SHA = $p
+          $env:CARGO_TERM_COLOR = 'never'
+          cargo +stable check --locked --all-targets
+          if ($LASTEXITCODE -ne 0) { throw 'Product check failed' }
+          $lines = @(& cargo +stable test --locked --all-targets 2>&1 | ForEach-Object { $_.ToString() })
+          $lines | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw 'Product regression failed' }
+          $test = 'ui::key_quota_workspace::tests::mounted_c61_quota_layout_keeps_evidence_and_footer_disjoint_at_native_sizes'
+          if (@($lines | Where-Object { $_ -cmatch ('^test ' + [regex]::Escape($test) + ' \.\.\. ok$') }).Count -ne 1) { throw 'Missing exact geometry regression' }
+          cargo +stable build --locked --release
+          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD).Trim() -cne $p) { throw 'Product build failed' }
+          $dest = New-Item -ItemType Directory -Path product-dist
+          $exe = Join-Path $dest.FullName 'fag-console.exe'
+          Copy-Item -LiteralPath target/release/fag-console.exe -Destination $exe
+          (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content -LiteralPath (Join-Path $dest.FullName 'SHA256.txt') -Encoding ascii
+          $p | Set-Content -LiteralPath (Join-Path $dest.FullName 'SOURCE.txt') -Encoding ascii
+          git checkout --detach $env:HARBOR_FIXTURE_SOURCE
+          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD).Trim() -cne $env:HARBOR_FIXTURE_SOURCE) { throw 'Diagnostic checkout failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: harbor-console-c62-product-${{ github.run_id }}-windows-x64-internal
+          path: product-dist/
+          if-no-files-found: error
+          retention-days: 7
       - name: Locked fixture check, exact regression and release-mode diagnostic build
         shell: pwsh
         run: |
@@ -51,7 +87,7 @@ jobs:
           if ($env:HARBOR_BUILD_TAG -or $env:HARBOR_PACKAGE_SOURCE) { throw 'Release identity prohibited' }
           cargo +stable check --locked --features fixture-frame-export
           if ($LASTEXITCODE -ne 0) { throw 'Check failed' }
-          foreach ($test in @('fixture_capture::tests::quota_fixture_is_closed_case_and_width_set','fixture_capture::tests::foreground_focus_never_qualifies_as_valid_geometry','ui::key_quota_workspace::tests::fixture_mount_uses_strict_policy_and_distinguishes_drafts_and_hold')) {
+          foreach ($test in @('fixture_capture::tests::quota_fixture_is_closed_case_and_width_set','fixture_capture::tests::foreground_focus_never_qualifies_as_valid_geometry','ui::key_quota_workspace::tests::fixture_mount_uses_strict_policy_and_distinguishes_drafts_and_hold','ui::key_quota_workspace::tests::mounted_c61_quota_layout_keeps_evidence_and_footer_disjoint_at_native_sizes')) {
             $lines = @(& cargo +stable test --locked --features fixture-frame-export --bin fag-console $test -- --exact 2>&1 | ForEach-Object { $_.ToString() })
             $lines | Write-Host
             if ($LASTEXITCODE -ne 0 -or @($lines | Where-Object { $_ -cmatch ('^test ' + [regex]::Escape($test) + ' \.\.\. ok$') }).Count -ne 1) { throw "Missing exact regression: $test" }
@@ -78,7 +114,7 @@ jobs:
             $seen = $child.StandardOutput.ReadToEnd()
           } finally { $child.Dispose() }
           $v = ConvertFrom-Json -InputObject $seen -AsHashtable -ErrorAction Stop
-          if ($v.Count -ne 7 -or !$v.synthetic_only -or $v.schema -cne 'harbor-console-fixture-build-v1' -or $v.build_sha -cne $env:HARBOR_FIXTURE_SOURCE -or $v.production_base -cne '4586e977c86f1fe5755609cc219e9e27c213024c' -or $v.scope -cne 'actual_component_frame_not_full_application' -or $v.fixture_command -cne '--fixture-frame-export') { throw 'Wrong diagnostic identity' }
+          if ($v.Count -ne 7 -or !$v.synthetic_only -or $v.schema -cne 'harbor-console-fixture-build-v1' -or $v.build_sha -cne $env:HARBOR_FIXTURE_SOURCE -or $v.production_base -cne '2af3cb1a7f9328c8a2b35ab98fa53b7a3a0ebf99' -or $v.scope -cne 'actual_component_frame_not_full_application' -or $v.fixture_command -cne '--fixture-frame-export') { throw 'Wrong diagnostic identity' }
           $seen | Set-Content -LiteralPath (Join-Path $dest.FullName 'identity.json') -Encoding utf8
           (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content -LiteralPath (Join-Path $dest.FullName 'SHA256.txt') -Encoding ascii
           $proc = Start-Process -FilePath $exe -WorkingDirectory $dest.FullName -WindowStyle Hidden -PassThru
@@ -88,7 +124,7 @@ jobs:
           } finally { $proc.Dispose() }
       - uses: actions/upload-artifact@v4
         with:
-          name: harbor-console-f61-quota-fixture-${{ github.run_id }}-windows-x64-internal
+          name: harbor-console-f62-quota-fixture-${{ github.run_id }}-windows-x64-internal
           path: fixture-dist/
           if-no-files-found: error
           retention-days: 7

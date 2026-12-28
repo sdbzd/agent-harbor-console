@@ -172,21 +172,29 @@ impl QuotaWorkspace {
                 let width=(size.x-64.0).clamp(100.0,916.0);
                 let height=(size.y-88.0).clamp(108.0,520.0);
                 ui.set_width(width);
-                // Bounded actual modal body: widget owns its narrow scroll
-                // and fixed Apply footer; this shell owns Reload and Close.
-                ui.allocate_ui_with_layout(egui::vec2(width,(height-34.0).max(74.0)),
+                // Fixed shell controls below the independently bounded body.
+                // The widget scrolls all evidence; Apply remains outside it.
+                let shell_footer=ui.spacing().interact_size.y+3.0*ui.spacing().item_spacing.y+12.0;
+                let body_height=(height-shell_footer).max(74.0);
+                ui.allocate_ui_with_layout(egui::vec2(width,body_height),
                     egui::Layout::top_down(egui::Align::Min),|body|{
-                        body.set_max_height((height-34.0).max(74.0));
+                        body.set_max_height(body_height);
                         let frame=key_quota_editor::render(body,&mut self.state,access);
                         #[cfg(test)]
-                        body.ctx().data_mut(|data|data.insert_temp(egui::Id::new("quota-mounted-apply"),frame.apply_for_test_rect()));
+                        body.ctx().data_mut(|data|{
+                            data.insert_temp(egui::Id::new("quota-mounted-apply"),frame.apply_for_test_rect());
+                            data.insert_temp(egui::Id::new("quota-mounted-geometry"),frame.geometry_for_test());
+                        });
                         write=frame.write;
                     });
                 ui.separator();
                 ui.horizontal_wrapped(|ui|{
-                    reload=ui.add_enabled(!self.busy(),egui::Button::new(crate::keys_page::ctl_text(
-                        "重新读取（丢弃草稿）","Read again (discard draft)"))).clicked();
-                    close=ui.button(crate::kernel::i18n::t("关闭")).clicked();
+                    let r=ui.add_enabled(!self.busy(),egui::Button::new(crate::keys_page::ctl_text(
+                        "重新读取（丢弃草稿）","Read again (discard draft)")));
+                    let c=ui.button(crate::kernel::i18n::t("关闭"));
+                    reload=r.clicked();close=c.clicked();
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|data|data.insert_temp(egui::Id::new("quota-mounted-shell"),[r.rect,c.rect]));
                 });
             }));
         // Close/escape/overlay outrank Apply or Reload in the same frame.
@@ -359,6 +367,78 @@ mod tests {
             thread::sleep(Duration::from_millis(5));w.poll();
         }
         assert!(!w.busy());assert!(w.target().is_none());assert!(w.state.outcome().is_none());
+    }
+    #[test]
+    fn mounted_c61_quota_layout_keeps_evidence_and_footer_disjoint_at_native_sizes() {
+        type Geometry=([Option<egui::Rect>;4], Option<egui::Rect>, Option<egui::Rect>, Option<egui::Rect>, [Option<egui::Rect>;4], [f32;2]);
+        for size in [egui::vec2(900.0,560.0),egui::vec2(1600.0,1000.0)] {
+            for mode in ["positive","zero","readonly"] {
+                let ctx=egui::Context::default();crate::theme::apply_light(&ctx);
+                let t=target("http://127.0.0.1:9000","fixture",ID);
+                let editable=mode!="readonly";
+                let mut w=QuotaWorkspace::default();
+                let read=w.state.open(t.clone()).unwrap();w.target=Some(t.clone());
+                let mut fixture=body(&t,None,ManualLimits::default(),editable,false);
+                for axis in ["rpm","tpm","rpd","tpd"] {fixture["axes"][axis]["used"]=serde_json::json!(u64::MAX);}
+                if !editable {fixture["hold_reason"]=serde_json::json!("accounting restore pending");}
+                assert!(w.state.finish_read(&read,Ok(crate::kernel::gateway::key_quota::parse_quota_read(&t,fixture.to_string().as_bytes()).unwrap())));
+                if editable {
+                    assert!(w.state.set_field(0,if mode=="zero" {"0".into()}else{u32::MAX.to_string()}));
+                    assert!(w.state.set_field(1,"18000".into()));
+                    assert!(w.state.set_field(2,u32::MAX.to_string()));
+                    assert!(w.state.set_field(3,u32::MAX.to_string()));
+                }
+                let (cmd,_cmd_rx)=mpsc::channel();
+                let viewport=egui::Rect::from_min_size(egui::Pos2::ZERO,size);
+                let render=|w:&mut QuotaWorkspace,events|ctx.run_ui(egui::RawInput{screen_rect:Some(viewport),events,..Default::default()},|_ui|w.show_modal(&ctx,&cmd));
+                let geometry=||ctx.data(|d|d.get_temp::<Geometry>(egui::Id::new("quota-mounted-geometry"))).unwrap();
+                render(&mut w,vec![]);render(&mut w,vec![]);
+                let (fields,scroll,confirm,apply,_,needed)=geometry();
+                let scroll=scroll.expect("bounded evidence");let apply=apply.expect("Apply rect");
+                let shell=ctx.data(|d|d.get_temp::<[egui::Rect;2]>(egui::Id::new("quota-mounted-shell"))).unwrap();
+                for r in [scroll,apply,shell[0],shell[1]] {assert!(r.is_positive()&&viewport.contains_rect(r),"{mode} {size:?} invalid rect {r:?}");}
+                assert!(scroll.bottom()<=apply.top()+0.5,"evidence overlaps Apply: {mode} {size:?}");
+                assert!(apply.bottom()<=shell[0].top()+0.5 && apply.bottom()<=shell[1].top()+0.5,"Apply overlaps shell");
+                for r in fields.map(Option::unwrap) {
+                    assert!(scroll.contains_rect(r),"field not reachable: {r:?} vs {scroll:?}");
+                    assert!(r.width()>=needed[0]+12.0,"10-digit draft clips: rect={r:?}, glyphs={}",needed[0]);
+                }
+                assert!(fields[3].unwrap().right()>scroll.right()-45.0,"columns fail to use modal width");
+                if mode=="zero" {
+                    let c=confirm.expect("zero requires explicit checkbox");
+                    assert!(viewport.contains_rect(c)&&scroll.bottom()<=c.top()+0.5&&c.bottom()<=apply.top()+0.5);
+                    assert!(!w.state.zero_confirmed_for_test());
+                    let pos=c.center();
+                    let pointer=|pressed|egui::Event::PointerButton{pos,pressed,button:egui::PointerButton::Primary,modifiers:egui::Modifiers::NONE};
+                    render(&mut w,vec![egui::Event::PointerMoved(pos),pointer(true)]);
+                    render(&mut w,vec![pointer(false)]);
+                    assert!(w.state.zero_confirmed_for_test(),"zero checkbox must be hit-testable");
+                    assert!(!w.busy());
+                } else {assert!(confirm.is_none());}
+                if !editable {
+                    assert!(!w.state.editable());
+                    let pos=apply.center();
+                    let pointer=|pressed|egui::Event::PointerButton{pos,pressed,button:egui::PointerButton::Primary,modifiers:egui::Modifiers::NONE};
+                    render(&mut w,vec![egui::Event::PointerMoved(pos),pointer(true)]);
+                    render(&mut w,vec![pointer(false)]);
+                    assert!(!w.busy(),"read-only Apply must remain disabled");
+                }
+                // Scroll actual evidence to its final Used row. Every
+                // 20-digit value must have a full-width label inside clip.
+                let wheel=|phase,delta|egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,delta,phase,modifiers:egui::Modifiers::NONE};
+                render(&mut w,vec![egui::Event::PointerMoved(scroll.center()),wheel(egui::TouchPhase::Start,egui::Vec2::ZERO),wheel(egui::TouchPhase::Move,egui::vec2(0.0,-4000.0))]);
+                render(&mut w,vec![wheel(egui::TouchPhase::End,egui::Vec2::ZERO)]);
+                for _ in 0..20 {render(&mut w,vec![]);}
+                let (_,view,_,after_apply,used,needed)=geometry();
+                let view=view.unwrap();
+                for r in used.map(Option::unwrap) {
+                    assert!(view.contains_rect(r),"Used not reachable {mode} {size:?}: {r:?} vs {view:?}");
+                    assert!(r.width()+0.5>=needed[1],"20-digit value wraps/clips");
+                }
+                assert_eq!(after_apply,Some(apply),"scroll must not move Apply");
+                assert!(!w.busy(),"geometry must not dispatch");
+            }
+        }
     }
     #[test]
     fn current_write_error_only_verified_readback_reenables_editor() {

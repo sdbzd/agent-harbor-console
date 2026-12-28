@@ -227,7 +227,7 @@ fn write_frame(dir: &Path, s: &Selection, observation:Observation, image: &Color
     let mut meta=OpenOptions::new().write(true).create_new(true).open(dir.join("frame.json")).map_err(|e|e.to_string())?;
     let record=serde_json::json!({
         "synthetic_only":true, "scope":"actual_component_frame_not_full_application",
-        "production_base":"4586e977c86f1fe5755609cc219e9e27c213024c", "renderer":"glow", "case":s.case.name(), "theme":if s.dark {"graphite"} else {"light"},
+        "production_base":"2af3cb1a7f9328c8a2b35ab98fa53b7a3a0ebf99", "renderer":"glow", "case":s.case.name(), "theme":if s.dark {"graphite"} else {"light"},
         "requested_width_points":s.width, "requested_height_points":s.height,
         "actual_width_points":g.width, "actual_height_points":g.height, "content_width_points":g.content_width, "pixels_per_point":g.pixels_per_point,
         "pixel_width":w, "pixel_height":h, "nonblank":true,
@@ -489,7 +489,7 @@ fn build_identity() -> serde_json::Value {
         "build_version": env!("HARBOR_CONSOLE_BUILD_VERSION"),
         "build_sha": env!("HARBOR_CONSOLE_BUILD_SHA"),
         "fixture_command": "--fixture-frame-export",
-        "production_base":"4586e977c86f1fe5755609cc219e9e27c213024c",
+        "production_base":"2af3cb1a7f9328c8a2b35ab98fa53b7a3a0ebf99",
         "scope":"actual_component_frame_not_full_application",
     })
 }

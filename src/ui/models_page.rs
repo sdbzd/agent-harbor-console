@@ -1784,3 +1784,20 @@ mod auto_file_row_tests {
     }
 }
 
+
+#[cfg(all(windows, feature = "fixture-frame-export"))]
+pub(crate) fn fixture_catalog_inspection(ui: &mut Ui, models: &[ModelView], inspected: Option<&str>) {
+    // A fixed synthetic selection, not a simulated click or live deployment.
+    // The real catalog renderer retains its own production theme boundary.
+    let mut mui=ModelsUi { deployments_view:false, filter:0, inspected_id:inspected.map(str::to_owned), ..Default::default() };
+    let _=show(ui,models,None,None,None,false,false,None,false,false,None,"",&mut mui);
+}
+
+#[cfg(all(windows, feature = "fixture-frame-export"))]
+pub(crate) fn fixture_enabled_default(ui: &mut Ui, models: &[ModelView]) {
+    // Exercise the production default itself, not a simulated click or a
+    // forced filter. No real runtime connection or mutation permission.
+    let mut state=ModelsUi::default();
+    let enabled=models.iter().filter(|m|m.reported_enabled==Some(true)).map(|m|m.model.clone()).collect::<Vec<_>>();
+    let _=show(ui,models,Some(&enabled),None,None,false,false,None,false,false,None,"",&mut state);
+}

@@ -202,7 +202,12 @@ fn compact_topology_budget(remaining:f32, measurement_open:bool, channel_chips:b
         + if channel_chips {CHIP_RESERVE}else{0.0};
     // If a smaller viewport cannot fit the minimum, preserve the detail
     // reserve rather than growing the canvas past the visible area.
-    (remaining-tail).clamp(32.0,230.0)
+    let budget=(remaining-tail).clamp(32.0,230.0);
+    // On short windows keep the existing two-rail minimum when it fits;
+    // do not spend valuable triage room on a dangling third rail label.
+    // The real channel rows remain in the same scrollable canvas.
+    let complete=((budget-RAIL_HEADER_HEIGHT)/RAIL_HEIGHT).floor();
+    if complete>=2.0 {RAIL_HEADER_HEIGHT+complete*RAIL_HEIGHT}else{budget}
 }
 
 fn detail_panel_budget(remaining: f32, short: bool, side_by_side: bool) -> (f32, f32) {
@@ -635,7 +640,7 @@ impl LiveUi {
                     } else { topology_budget(remaining, self.graph_only) };
                     let mut picked = None;
                     egui::ScrollArea::vertical().id_salt("live_topology")
-                        .max_height(budget).auto_shrink([false, true])
+                        .max_height(budget).min_scrolled_height(0.0).auto_shrink([false, true])
                         .show(ui, |ui| {
                             picked = paint_rails(
                                 ui, &groups, self.provider.as_deref(), active, returning,
@@ -724,7 +729,7 @@ impl LiveUi {
                     || format!("{} 条保留记录", rows.len()),
                     |name| format!("渠道 {name} · {} 条保留记录", rows.len()),
                 ));
-                egui::ScrollArea::vertical().id_salt("live_requests").max_height(list_h)
+                egui::ScrollArea::vertical().id_salt("live_requests").max_height(list_h).min_scrolled_height(0.0)
                     .auto_shrink([false, !side_by_side]).show(ui,|ui| {
                     if rows.is_empty() {
                         ui.small(if self.provider.is_some() { "筛选内无保留请求" }
@@ -749,14 +754,34 @@ impl LiveUi {
                 exact.poll();
                 ui.strong("单请求实际执行链");
                 let Some(r)=selected.as_ref().and_then(|id|s.requests.iter().find(|r|&r.id==id)) else {ui.small("选择请求查看执行链");return;};
+                let identity=|ui:&mut Ui|{
+                    ui.label(egui::RichText::new(&r.id).small().monospace())
+                        .on_hover_text("网关生成的实时观测编号。");
+                };
+                if short {
+                    // Above the longer output/trace history, the exact
+                    // selected observation and latest explicitly reported
+                    // HTTP error are immediately useful in incident triage.
+                    // A prior error does not imply terminal request failure,
+                    // nor that the downstream client received an HTTP error.
+                    identity(ui);
+                    if let Some((a,label))=r.attempts.iter().rev()
+                        .filter(|a|a.index>0&&!a.provider.is_empty())
+                        .find_map(|a|a.upstream_error_label().map(|label|(a,label))) {
+                        ui.horizontal_wrapped(|ui|{
+                            ui.colored_label(red,label).on_hover_text("最近已记录的上游 HTTP 错误；不代表请求最终失败或客户端收到了该错误。");
+                            ui.small(format!("#{} · {}",a.index,a.provider))
+                                .on_hover_text(format!("最近已记录的上游错误尝试：#{} · {} / {}",a.index,a.provider,a.model));
+                        });
+                    }
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(r.label(since_snapshot_ms)).strong());
                     ui.small(format!("{:.1}s · 上游 SSE 接收 {} / 下游 SSE 入队 {}",
                         r.elapsed_ms as f64 / 1000.0, r.upstream_sse_label(), r.downstream_sse_label()));
                 });
                 show_useful_output(ui, r);
-                ui.label(egui::RichText::new(&r.id).small().monospace())
-                    .on_hover_text("网关生成的实时观测编号。");
+                if !short {identity(ui);}
                 if fresh && crate::gateway::canonical_observation_id(&r.id) {
                     if ui.add_enabled(exact.worker.is_none(), egui::Button::new("查看精确请求轨迹")).clicked() {
                         requested = Some(r.id.clone());
@@ -823,7 +848,7 @@ impl LiveUi {
                 ui.columns(2,|cols| {
                     egui::Frame::group(cols[0].style()).inner_margin(if short {5.0} else {10.0}).show(&mut cols[0],|ui|list(ui,&mut self.selected));
                     egui::Frame::group(cols[1].style()).inner_margin(if short {5.0} else {10.0}).show(&mut cols[1],|ui|{
-                        egui::ScrollArea::vertical().id_salt("live_detail").max_height(detail_h)
+                        egui::ScrollArea::vertical().id_salt("live_detail").max_height(detail_h).min_scrolled_height(0.0)
                             .auto_shrink([false,false]).show(ui,|ui|detail(ui,&self.selected,&mut self.exact));
                     });
                 });
@@ -831,7 +856,7 @@ impl LiveUi {
                 egui::Frame::group(ui.style()).inner_margin(10.0).show(ui,|ui|list(ui,&mut self.selected));
                 ui.add_space(8.0);
                 egui::Frame::group(ui.style()).inner_margin(10.0).show(ui,|ui|{
-                    egui::ScrollArea::vertical().id_salt("live_detail").max_height(detail_h)
+                    egui::ScrollArea::vertical().id_salt("live_detail").max_height(detail_h).min_scrolled_height(0.0)
                         .auto_shrink([false,true]).show(ui,|ui|detail(ui,&self.selected,&mut self.exact));
                 });
             }
@@ -876,6 +901,7 @@ mod exact_selection_tests {
 
 const RAIL_LIMIT: usize = 24;
 const RAIL_HEIGHT: f32 = 52.0;
+const RAIL_HEADER_HEIGHT: f32 = 42.0;
 
 #[derive(Clone, Copy)]
 struct RailPalette {
@@ -994,7 +1020,7 @@ fn paint_rails(
     let time = ui.input(|i| i.time);
     let phase = (time.rem_euclid(1.4) / 1.4) as f32;
     let (rect, _) = ui.allocate_exact_size(
-        Vec2::new(visible_width(ui), 50.0 + RAIL_HEIGHT * rows.len().max(1) as f32),
+        Vec2::new(visible_width(ui), RAIL_HEADER_HEIGHT + 8.0 + RAIL_HEIGHT * rows.len().max(1) as f32),
         egui::Sense::hover(),
     );
     let painter = ui.painter_at(rect);
@@ -1013,7 +1039,7 @@ fn paint_rails(
         "HARBOR", egui::FontId::monospace(13.0), fg);
     painter.text(Pos2::new(inner_right, rect.top() + 18.0), egui::Align2::RIGHT_CENTER,
         "渠道 · 点击筛选", font.clone(), colors.muted);
-    let cutoff = rect.top() + 42.0;
+    let cutoff = rect.top() + RAIL_HEADER_HEIGHT;
     if enqueue_count > 0 {
         rail(&painter, bus - 5.0, wire_left, rect.top() + 39.0,
             if fresh { colors.response } else { colors.muted }, true, None);
@@ -1649,6 +1675,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn narrow_selected_http_evidence_is_visible_before_scrolling_and_stays_bound() {
+        fn collect(shape:&egui::Shape,clip:Rect,out:&mut Vec<(String,Rect)>){
+            match shape{
+                egui::Shape::Text(t)=>{
+                    let r=t.galley.rect.translate(t.pos.to_vec2());
+                    if !t.galley.elided&&clip.expand(0.5).contains_rect(r){out.push((t.galley.text().to_owned(),r));}
+                }
+                egui::Shape::Vec(v)=>v.iter().for_each(|s|collect(s,clip,out)),
+                _=>{}
+            }
+        }
+        const ERROR_ID:&str="flow-selected-evidence";
+        const HTTP:&str="× 上游返回 HTTP 429";
+        const ACTIVE_ID:&str="flow-active-00";
+        for dark in [false,true]{for channels in [0usize,12,24]{
+            let ctx=egui::Context::default();
+            crate::theme::apply_light(&ctx);crate::theme::set_graphite(&ctx,dark);
+            let now=Instant::now();
+            let requests=(0..channels).map(|i|if i+1==channels{
+                request_with(serde_json::json!({"id":ERROR_ID,"status":"failed",
+                    "attempts":[{"provider":format!("rail-{i:02}"),"model":"m","index":1,
+                        "status":"failed","upstream_response_status":429}]}))
+            }else{
+                request_with(serde_json::json!({"id":format!("flow-active-{i:02}"),"status":"responding",
+                    "last_response_ms":10,"last_upstream_ms":10,
+                    "attempts":[{"provider":format!("rail-{i:02}"),"model":"m","index":1,"status":"upstream_ready"}]}))
+            }).collect();
+            let mut state=LiveUi{base:"fixture-only".into(),started:Some(now),received:Some(now),paused:true,motion:false,
+                selected:(channels>0).then(||ERROR_ID.to_owned()),
+                snapshot:Some(Snapshot{available:true,counters:None,dropped:0,requests}),..Default::default()};
+            let viewport=Rect::from_min_max(Pos2::new(0.0,70.0),Pos2::new(900.0,532.0));
+            let render=|state:&mut LiveUi,events:Vec<egui::Event>|{
+                let f=ctx.run_ui(egui::RawInput{
+                    screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(900.0,560.0))),events,..Default::default()
+                },|ui|{
+                    egui::Panel::top("capture-nav-fixture").exact_size(70.0).show_inside(ui,|_|{});
+                    egui::Panel::bottom("capture-footer").exact_size(28.0).show_inside(ui,|_|{});
+                    crate::theme::graphite::page(ui,|ui|{
+                        egui::Frame::new().inner_margin(egui::Margin::symmetric(20,12)).show(ui,|ui|state.show(ui,"fixture-only"));
+                    });
+                });
+                let mut words=Vec::new();
+                for s in &f.shapes{collect(&s.shape,s.clip_rect.intersect(viewport),&mut words);}
+                words
+            };
+            let pos=|words:&[(String,Rect)],label:&str|words.iter().find(|(t,_)|t==label).map(|(_,r)|*r);
+            let _=render(&mut state,vec![]);
+            let initial=render(&mut state,vec![]);
+            let detail=pos(&initial,"单请求实际执行链").expect("detail heading missing");
+            assert!(pos(&initial,"并发与近期请求").is_some(),"request list missing");
+            if channels==0 {
+                assert!(pos(&initial,"选择请求查看执行链").is_some(),"empty detail state hidden");
+                assert!(pos(&initial,HTTP).is_none(),"invented HTTP evidence on empty snapshot");
+                continue;
+            }
+            let selected=pos(&initial,ERROR_ID).expect("exact selected ID below fold");
+            let error=pos(&initial,HTTP).unwrap_or_else(||panic!("selected HTTP evidence below fold with {channels} rails"));
+            assert!(selected.top()>detail.bottom()-1.0&&error.top()>selected.bottom()-1.0);
+            assert!(pos(&initial,&format!("#1 · rail-{:02}",channels-1)).is_some(),"wrong attempt attribution");
+            // Select a different real provider using its actual rail hit box.
+            // This must replace the selected request and not leak the prior 429.
+            let first=pos(&initial,"rail-00").expect("initial rail missing").center();
+            let pointer=|pressed|egui::Event::PointerButton{pos:first,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+            let _=render(&mut state,vec![egui::Event::PointerMoved(first),pointer(true)]);
+            let _=render(&mut state,vec![pointer(false)]);
+            let filtered=render(&mut state,vec![]);
+            assert_eq!(state.provider.as_deref(),Some("rail-00"));
+            assert_eq!(state.selected.as_deref(),Some(ACTIVE_ID));
+            assert!(pos(&filtered,ACTIVE_ID).is_some(),"real ID did not follow rail selection");
+            assert!(pos(&filtered,HTTP).is_none(),"HTTP evidence leaked to unrelated selection");
+        }}
     }
 
     #[test]

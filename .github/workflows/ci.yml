@@ -1,10 +1,10 @@
-name: Windows CI
+name: Windows F61 isolated quota diagnostic
 on:
   pull_request:
 permissions:
   contents: read
 jobs:
-  check:
+  native-fixture:
     if: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' }}
     runs-on: windows-latest
     timeout-minutes: 45
@@ -13,91 +13,82 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - name: Bind exact clean quota candidate (no publish)
+      - name: Bind exact diagnostic-only source, never publish
         shell: pwsh
-        env:
-          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
-          EXPECTED_PR: ${{ github.event.pull_request.number }}
-          EXPECTED_BASE_REF: ${{ github.event.pull_request.base.ref }}
-          EXPECTED_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $clean = '4586e977c86f1fe5755609cc219e9e27c213024c'
-          $tree = 'fa393248ab302ca04096f37492f9d209613722fe'
-          $base = '52c93246e3c54daffd70f5aeac5c0e4752eae0b8'
-          $prior = '67b0e3557eeebd88120df1d55a561692f4c1f50d'
           $head = (git rev-parse HEAD).Trim()
-          if ($env:GITHUB_REPOSITORY -cne 'sdbzd/agent-harbor-console' -or $head -cne $env:EXPECTED_HEAD -or $env:EXPECTED_PR -cne '36' -or $env:EXPECTED_BASE_REF -cne 'stage/daily-usage-console-test-011-1' -or $env:EXPECTED_BASE_SHA -cne '0e2d681c3e6776332e45ff17ffed5d4c646c2383') { throw 'Unexpected exact PR identity' }
-          if ((git rev-list --parents -n 1 HEAD).Trim() -cne "$head $prior $clean") { throw 'Wrapper lineage' }
-          if ((git rev-parse "$clean^{tree}").Trim() -cne $tree -or (git rev-parse "$base^{tree}").Trim() -cne 'f7ecf7401502f400510c9a8cbee095295d94c7f4') { throw 'Clean tree mismatch' }
-          if ((git rev-list --parents -n 1 $clean).Trim() -cne "$clean $base") { throw 'Clean lineage' }
-          $only = @(git diff --name-only --no-renames $clean $head)
-          if ($only.Count -ne 1 -or $only[0] -cne '.github/workflows/ci.yml') { throw 'Unexpected wrapper scope' }
+          $p = '4586e977c86f1fe5755609cc219e9e27c213024c'
+          $f = '68f800aee41d3195f4762654161db344dbe5d16d'
+          if ($env:GITHUB_REPOSITORY -cne 'sdbzd/agent-harbor-console' -or '${{ github.event.pull_request.number }}' -cne '36' -or '${{ github.event.pull_request.base.ref }}' -cne 'stage/daily-usage-console-test-011-1' -or '${{ github.event.pull_request.base.sha }}' -cne '0e2d681c3e6776332e45ff17ffed5d4c646c2383') { throw 'Unexpected PR' }
+          if ((git rev-list --parents -n 1 HEAD).Trim() -cne "$head 3bf0e8ce891b467a5bd17723950b959454153e37 $f") { throw 'Wrapper lineage' }
+          if ((git rev-parse "$f^").Trim() -cne $p -or (git rev-parse "$f^{tree}").Trim() -cne 'd326e12a16c4695316f8e423920805e22368c75d' -or (git rev-parse "$p^{tree}").Trim() -cne 'fa393248ab302ca04096f37492f9d209613722fe') { throw 'Fixture lineage' }
+          $wrapper = @(git diff --name-only --no-renames $f $head)
+          if ($wrapper.Count -ne 1 -or $wrapper[0] -cne '.github/workflows/ci.yml') { throw 'Wrapper scope' }
           $expected = @{
-            'src/kernel/gateway/key_quota.rs' = '987058786105d6e3f0ef2fc071936fccb5eabe2c'
-            'src/kernel/gateway/mod.rs' = 'ed0368d99fe0a4503a02350dc4459c828ecf05a3'
-            'src/main.rs' = 'c386466070b29e25d953919a99de96c0f080723e'
-            'src/ui/dialogs.rs' = '459552fd950ca3a1ab7f4cc2ecece4d7c2ac4144'
-            'src/ui/key_quota_editor.rs' = 'be9066b1cb319ae9207ae1528e2aca550987676e'
-            'src/ui/key_quota_workspace.rs' = '6ef1954e66a74522cb56d19d8fcb35ee66e57d0e'
-            'src/ui/keys_page.rs' = 'c4be5abfc1787adb8196be28b8b471b1a3a2f81a'
-            'src/ui/mod.rs' = 'e246282a9d70dfd72b2c6719668c452e20940a7b'
+            'Cargo.lock' = 'a959999222e0e0b774fa4c8d3c691d8aa03f4673'
+            'Cargo.toml' = 'a9e013c9cace9f6d160826d63787b4e745a8c641'
+            'src/main.rs' = '345405faab8c16bd46d49f4842e9a984241f0db4'
+            'src/ui/key_quota_workspace.rs' = 'c0701da17bc42954a1327fee2c9a3c90fd01d964'
+            'src/fixture_capture.rs' = '0753ba852a425ddd1084743da553786170938df6'
           }
-          $changed = @(git diff --name-only --no-renames $base $clean)
-          if ($changed.Count -ne $expected.Count -or @(Compare-Object $changed @($expected.Keys) -CaseSensitive).Count -ne 0) { throw 'Unexpected product scope' }
-          foreach ($item in $expected.GetEnumerator()) {
-            $entry = (git ls-tree $clean -- $item.Key).Trim()
-            if ($entry -cne "100644 blob $($item.Value)`t$($item.Key)") { throw "Unexpected reviewed product blob $($item.Key)" }
+          $changed = @(git diff --name-only --no-renames $p $f)
+          if ($changed.Count -ne $expected.Count -or (Compare-Object $changed @($expected.Keys) -CaseSensitive)) { throw 'Diagnostic scope' }
+          git checkout --detach $f
+          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD).Trim() -cne $f) { throw 'Checkout failed' }
+          foreach ($v in $expected.GetEnumerator()) {
+            if ((git rev-parse "HEAD:$($v.Key)").Trim() -cne $v.Value) { throw "Unexpected blob $($v.Key)" }
           }
-          git checkout --detach $clean
-          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD).Trim() -cne $clean -or @(git status --porcelain=v1 --untracked-files=no).Count -ne 0) { throw 'Clean checkout failed' }
-          "HARBOR_PACKAGE_SOURCE=$clean" | Add-Content -LiteralPath $env:GITHUB_ENV
-          "HARBOR_PACKAGE_TREE=$tree" | Add-Content -LiteralPath $env:GITHUB_ENV
-          "HARBOR_BUILD_TAG=v0.1.2-test.61" | Add-Content -LiteralPath $env:GITHUB_ENV
+          if ((git rev-parse 'HEAD:src/ui/keys_page.rs').Trim() -cne 'c4be5abfc1787adb8196be28b8b471b1a3a2f81a') { throw 'Key product mismatch' }
+          "HARBOR_FIXTURE_SOURCE=$f" | Add-Content -LiteralPath $env:GITHUB_ENV
       - run: rustup update stable
-      - run: cargo +stable check --locked --all-targets
-      - name: Full Windows locked regressions
+      - name: Locked fixture check, exact regression and release-mode diagnostic build
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $log = Join-Path $env:RUNNER_TEMP 'console61-tests.log'
-          cargo +stable test --locked --all-targets 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -FilePath $log
-          if ($LASTEXITCODE -ne 0) { throw 'Windows tests failed' }
-          $seen = Get-Content -LiteralPath $log
-          foreach ($test in @('ui::dashboard_page::hourly_token_tests::reference_anomaly_seven_rows_and_all_six_metrics_fit_fixed_card','ui::dashboard_page::hourly_token_tests::reference_kpi_sparklines_fit_both_widths_and_unknown_data_is_not_zero','ui::dashboard_page::hourly_token_tests::dashboard_short_surface_keeps_period_live_and_channel_rows_visible','ui::dashboard_page::hourly_token_tests::modular_dashboard_resource_disclosure_survives_width_change','ui::dashboard_page::hourly_token_tests::resource_details_pair_on_desktop_and_stack_narrow_in_both_themes','ui::keys_page::runtime_workbench_tests::runtime_workbench_keeps_masked_selection_and_actions_across_widths','ui::keys_page::runtime_workbench_tests::workspace_key_identity_reconciles_by_provider_and_unique_fingerprint','ui::keys_page::runtime_workbench_tests::short_runtime_workbench_shows_four_complete_rows_and_scrolls_to_exact_detail','ui::keys_page::runtime_workbench_tests::compact_key_scroll_source_keeps_native_wheel_scrollbars_and_observed_touch_pan','ui::dialogs::local_file_revision_tests::add_channel_requires_explicit_tier_without_writing_or_enabling','ui::dialogs::provider_modal_layout_tests::provider_modal_full_width_url_and_fixed_actions_survive_narrow_scroll','ui::routes_page::local_scope::tests::route_local_revision_rejects_other_directory_and_external_edit_before_write','ui::routes_page::local_scope::tests::route_local_scope_rejects_flow_map_and_temp_before_write','ui::routes_page::responsive_route_layout_tests::runtime_route_and_group_rows_do_not_read_or_write_local_config','ui::routes_page::responsive_route_layout_tests::leaving_explicit_route_editor_clears_all_file_drafts','ui::routes_page::responsive_route_layout_tests::route_header_and_hot_reload_action_survive_responsive_page_inset','ui::routes_page::responsive_route_layout_tests::routes_actual_scope_paints_all_tabs_and_keeps_compact_provider_cards_visible','ui::routes_page::responsive_route_layout_tests::route_editor_modal_uses_scoped_surface_and_retains_draft_without_writes','kernel::gateway::api::route_reported_enabled_tests::runtime_route_enabled_preserves_missing_invalid_false_and_true','ui::routes_page::local_scope::tests::local_route_defaults_match_core_and_invalid_provider_is_unknown','ui::routes_page::local_scope::tests::local_route_targeted_layout_preserves_unrelated_flow_and_quoted_mapping','ui::routes_page::local_scope::tests::local_route_group_name_prevalidation_rejects_empty_and_existing_destination','ui::routes_page::responsive_route_layout_tests::route_cfg_before_write_error_preserves_draft_but_revision_conflict_discards','ui::routes_page::local_scope::tests::route_multiline_scalar_preflight_refuses_before_any_field_but_unrelated_write_succeeds','ui::routes_page::local_scope::tests::deleting_last_route_maps_preserves_pinned_typed_map_deserialization','ui::routes_page::responsive_route_layout_tests::short_route_editor_modals_keep_actions_reachable_without_real_writes','ui::theme::graphite::tests::native_scrollbars_paint_contrasting_resting_handles_without_allocation_change','ui::dashboard_page::hourly_token_tests::dense_dashboard_identities_start_left_and_large_values_fit','ui::dashboard_page::hourly_token_tests::modular_dashboard_pairs_independent_lanes_and_preserves_controls','ui::dashboard_page::breaker_alert_tests::breaker_alert_default_disclosure_keeps_many_circuits_to_one_row','ui::trace_page::trace_tests::trace_sample_summary_is_compact_and_retains_all_counts','ui::dashboard_page::hourly_token_tests::dashboard_heatmap_period_height_and_annual_zoom','ui::dashboard_page::dashboard_trend_tests::trend_daily_preserves_window_gap_duplicate_zero_overflow','ui::dashboard_page::dashboard_trend_tests::trend_hour_preserves_optional_token_and_repeated_hour','ui::dashboard_page::dashboard_trend_tests::trend_native_legend_scope_and_compact_height','ui::live_flow_page::tests::dashboard_preview_retained_evidence_bounds_group_attribution','kernel::gateway::fetcher::tests::analytics_entry_populates_shared_year_cache_within_ttl','ui::dashboard_page::dashboard_trend_tests::duration_human_format','ui::dashboard_page::hourly_token_tests::dashboard_success_rate_preserves_exact_endpoints_and_rounding_boundaries','ui::live_flow_page::tests::short_window_detail_reachable_with_0_12_24_channels','ui::dialogs::polish_layout_tests::short_window_dialogs_keep_actions_reachable','ui::dialogs::polish_layout_tests::danger_dialog_raw_input_focus_and_keys_never_misfire','ui::dialogs::polish_layout_tests::danger_modal_backdrop_close_same_object_reopen_reinitializes_focus','kernel::i18n::tests::polish_batch_strings_have_english_without_cjk','kernel::gateway::parse::usage_total_tests::provider_key_evidence_distinguishes_missing_invalid_and_known_empty','ui::keys_page::runtime_workbench_tests::keys_empty_text_distinguishes_known_empty_unknown_and_filtered','ui::dashboard_page::hourly_token_tests::compact_reference_headers_keep_legend_and_activity_stats_disjoint','ui::dashboard_page::hourly_token_tests::dashboard_topology_retained_failed_requests_not_failed_dispatches','ui::live_flow_page::tests::dashboard_preview_distinguishes_terminal_requests_and_failed_dispatches','kernel::gateway::api::route_reported_enabled_tests::runtime_route_arrays_distinguish_known_empty_from_invalid_payloads','ui::routes_page::responsive_route_layout_tests::local_route_empty_states_do_not_claim_runtime_and_tab_switch_uses_current_rows','kernel::gateway::parse::usage_total_tests::reported_key_counts_distinguish_zero_missing_invalid_inconsistent_and_overflow','ui::dashboard_page::hourly_token_tests::dashboard_key_counts_render_unknown_without_fabricating_a_bar','kernel::gateway::parse::usage_total_tests::model_enabled_requires_explicit_boolean_evidence','ui::models_page::auto_file_row_tests::runtime_toggle_requires_unique_reported_identity_and_unknown_is_not_disabled','ui::models_page::auto_file_row_tests::runtime_unknown_model_toggle_paints_passive_dash_and_no_action','ui::models_page::auto_file_row_tests::runtime_model_toggle_known_states_remain_operable_only_when_ready','kernel::gateway::api::route_group_provider_requires_explicit_runtime_evidence','ui::routes_page::tab_providers::route_key_counts_keep_unknown_zero_and_inconsistent_distinct','ui::settings_page::settings_fallback_navigation_is_available_without_runtime_config','ui::routes_page::responsive_route_layout_tests::local_fallback_editor_preserves_order_and_rejects_stale_draft','ui::routes_page::local_scope::agent_default_model_editor_uses_local_identity_and_rejects_stale_or_foreign_file','ui::routes_page::local_scope::agent_default_model_editor_rejects_invalid_shape_and_unsupported_scalar_layout','ui::settings_page::settings_runtime_persistence_has_accurate_scope_and_explicit_action','ui::settings_page::settings_status_and_appearance_pair_wide_stack_narrow_without_clipping','kernel::gateway::api::provider_rules_require_complete_collections_and_unique_exact_identities','ui::settings_page::settings_rules_failure_locks_old_rows_and_preserves_distinct_drafts','ui::settings_page::settings_rules_real_row_refuses_stale_click_and_submits_current_tuple_value','ui::routes_page::responsive_route_layout_tests::route_provider_actions_encode_identity_and_reject_stale_runtime','ui::radar_page::radar_has_single_canonical_management_entry_and_no_duplicate_mutations','kernel::gateway::api::metadata_summary_requires_reported_counts_and_collections','ui::analytics_page::metadata_and_failure_tabs_keep_unknown_distinct_and_omit_duplicate_gateway_card','kernel::gateway::api::metadata_catalog_reports_require_valid_arrays_and_rows','ui::metadata_page::metadata_tabs_independently_distinguish_unknown_empty_and_failed_cache','kernel::gateway::api::circuit_and_picker_evidence_reject_invalid_and_duplicate_rows','kernel::gateway::api::connection_http_tests::circuit_action_checks_fresh_identity_and_affirmative_receipt_over_http','ui::strategy_page::strategy_editor_preserves_current_core_default_and_other_variants','kernel::gateway::api::reliability_parser_distinguishes_empty_missing_invalid_and_false','kernel::gateway::api::connection_http_tests::reliability_http_failure_and_malformed_success_do_not_create_empty_read','ui::reliability_page::compact_reliability_tests::reliability_unknown_and_confirmed_empty_are_distinct_in_native_widgets','ui::reliability_page::compact_reliability_tests::actual_reliability_surface_keeps_rate_ink_and_reported_failure_categories_distinct','ui::strategy_page::scoped_strategy_theme_tests::strategy_delta_does_not_pin_inherited_or_unchanged_fields','ui::dialogs::local_file_revision_tests::batch_import_writes_one_local_transaction_and_rejects_duplicates_or_stale_revision','ui::keys_page::configured_key_tests::local_key_gate_uses_verified_fingerprint_and_never_changes_credential_or_foreign_scope','ui::dialogs::key_metadata_export_tests::metadata_export_omits_cleartext_and_untrusted_status','ui::keys_page::configured_key_tests::runtime_render_never_reads_or_merges_local_file_and_editor_has_no_runtime_rows','ui::live_flow_page::tests::detail_panels_consume_tall_viewport_and_share_narrow_remainder','ui::live_flow_page::tests::tall_window_dense_request_triage_shows_more_than_old_fixed_cap','ui::models_page::auto_file_row_tests::models_default_to_explicitly_enabled_deployments_catalog_remains_complete','ui::models_page::auto_file_row_tests::radar_provider_navigation_reopens_deployments_and_clears_old_catalog_state','kernel::gateway::parse::usage_total_tests::model_error_counts_distinguish_empty_missing_invalid_and_overflow','ui::dialogs::local_file_revision_tests::provider_edit_keeps_identity_other_fields_and_connection_file_separate','ui::keys_page::configured_key_tests::local_editor_rejects_nondefault_connection_pointer_without_writing','ui::keys_page::runtime_workbench_tests::quota_observations_preserve_distinct_unknown_limit_and_explicit_zero','ui::models_page::auto_file_row_tests::deployment_summary_keeps_unknown_outside_enabled_filter_and_partial_errors','ui::analytics_page::overview::tests::analysis_period_gaps_are_unknown_not_zero_and_csv_preserves_them','ui::analytics_page::overview::tests::analysis_exact_core_30_day_schema_reconciles_sparse_model_and_dense_daily_ledgers','ui::analytics_page::overview::tests::analysis_key_ranks_never_export_unmasked_keys_or_use_stale_status_counters','ui::analytics_page::overview::tests::overview_keeps_all_region_headings_on_first_screen','ui::models_page::auto_file_row_tests::deployment_default_paints_own_theme_and_filter_text_does_not_overlap','kernel::gateway::parse::usage_total_tests::key_quota_axes_prefer_current_window_and_never_fill_unknown_from_raw_fields','ui::live_flow_page::tests::compact_liveflow_densifies_rails_without_hiding_real_triage','ui::models_page::auto_file_row_tests::deployment_table_paints_readable_model_and_far_right_key_lane','ui::keys_page::runtime_workbench_tests::key_list_and_group_use_real_width_without_losing_controls_or_quota_evidence','ui::analytics_page::overview::tests::overview_formats_sample_duration_in_real_units','ui::analytics_page::overview::tests::overview_narrow_wheel_reaches_last_rows_without_moving_siblings','ui::dialogs::local_file_revision_tests::add_channel_rejects_invalid_or_credential_bearing_endpoint_without_any_write','ui::dialogs::local_file_revision_tests::add_native_anthropic_persists_exact_supported_protocol_and_auth_without_enabling','ui::dialogs::local_file_revision_tests::add_anthropic_form_displays_native_auth_without_mutating_generic_selection','ui::keys_page::configured_key_tests::runtime_visible_add_actions_open_exact_local_drafts_without_mutation','ui::keys_page::runtime_workbench_tests::narrow_key_views_show_complete_dense_rows_and_scroll_to_last_key_without_partial_evidence','ui::keys_page::runtime_workbench_tests::narrower_flat_table_can_scroll_horizontally_to_actual_operation','ui::live_flow_page::tests::narrow_selected_http_evidence_is_visible_before_scrolling_and_stays_bound','ui::models_page::auto_file_row_tests::deployment_compact_density_and_terminal_row_use_real_paint_and_wheel','ui::models_page::auto_file_row_tests::deployment_known_auto_score_remain_visible_after_passive_only_frame','kernel::gateway::key_quota::tests::quota_targets_and_capability_are_exact','kernel::gateway::key_quota::tests::quota_parser_rejects_missing_duplicate_invalid_null_and_conflicting_axes','kernel::gateway::key_quota::tests::quota_http_single_put_and_get_readback_outcomes','ui::key_quota_editor::tests::actual_quota_widget_narrow_and_wide_requires_explicit_current_draft_confirmation','ui::key_quota_editor::tests::actual_c60_detail_rail_scrolls_four_axes_and_esc_tab_cannot_dispatch','ui::key_quota_editor::tests::actual_widget_dormant_and_readonly_cannot_emit_write_ticket','ui::key_quota_editor::tests::editing_requires_exact_verified_read_and_explicit_zero_confirmation','ui::key_quota_editor::tests::late_reads_and_writes_cannot_cross_identity_or_operation_epoch','ui::key_quota_editor::tests::acknowledgement_alone_cannot_reenable_controls','ui::key_quota_workspace::tests::complete_snapshot_rejects_duplicate_provider_duplicate_id_and_missing_identity','ui::key_quota_workspace::tests::late_exact_read_cannot_restore_retired_endpoint_or_key','ui::key_quota_workspace::tests::scope_close_keeps_write_in_flight_and_disposes_late_ack','ui::key_quota_workspace::tests::mounted_narrow_modal_apply_is_reachable_and_dispatches_one_put_then_readback','ui::key_quota_workspace::tests::current_write_error_only_verified_readback_reenables_editor')) {
-            if (@($seen | Where-Object { $_ -cmatch ('^test ' + [regex]::Escape($test) + ' \.\.\. ok$') }).Count -ne 1) { throw "Missing exact regression: $test" }
+          $env:CARGO_TERM_COLOR = 'never'
+          $env:GITHUB_SHA = $env:HARBOR_FIXTURE_SOURCE
+          if ($env:HARBOR_BUILD_TAG -or $env:HARBOR_PACKAGE_SOURCE) { throw 'Release identity prohibited' }
+          cargo +stable check --locked --features fixture-frame-export
+          if ($LASTEXITCODE -ne 0) { throw 'Check failed' }
+          foreach ($test in @('fixture_capture::tests::quota_fixture_is_closed_case_and_width_set','fixture_capture::tests::foreground_focus_never_qualifies_as_valid_geometry','ui::key_quota_workspace::tests::fixture_mount_uses_strict_policy_and_distinguishes_drafts_and_hold')) {
+            $lines = @(& cargo +stable test --locked --features fixture-frame-export --bin fag-console $test -- --exact 2>&1 | ForEach-Object { $_.ToString() })
+            $lines | Write-Host
+            if ($LASTEXITCODE -ne 0 -or @($lines | Where-Object { $_ -cmatch ('^test ' + [regex]::Escape($test) + ' \.\.\. ok$') }).Count -ne 1) { throw "Missing exact regression: $test" }
           }
-      - name: Build and stage exact Test61 quota candidate without publishing
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $env:GITHUB_SHA = $env:HARBOR_PACKAGE_SOURCE
-          cargo +stable build --locked --release
-          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD).Trim() -cne $env:HARBOR_PACKAGE_SOURCE -or @(git status --porcelain=v1 --untracked-files=no).Count -ne 0) { throw 'Build or source verification failed' }
-          $dist = Join-Path $env:RUNNER_TEMP 'console61-dist'
-          New-Item -ItemType Directory -Path $dist | Out-Null
-          Copy-Item target/release/fag-console.exe $dist
-          Copy-Item README.md,CHANGELOG.md,LICENSE $dist
-          $exe = Join-Path $dist 'fag-console.exe'
+          cargo +stable build --locked --release --features fixture-frame-export
+          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD).Trim() -cne $env:HARBOR_FIXTURE_SOURCE -or @(git status --porcelain=v1 --untracked-files=no).Count -ne 0) { throw 'Build/source mismatch' }
+          $dest = New-Item -ItemType Directory -Path fixture-dist
+          $exe = Join-Path $dest.FullName 'fag-console-fixture.exe'
+          Copy-Item -LiteralPath target/release/fag-console.exe -Destination $exe
           $bytes = [IO.File]::ReadAllBytes($exe)
           if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4d -or $bytes[1] -ne 0x5a) { throw 'Not PE' }
-          $pe = [BitConverter]::ToInt32($bytes,0x3c)
-          if ($pe -lt 0 -or $pe + 26 -gt $bytes.Length -or [BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes,$pe+4) -ne 0x8664 -or [BitConverter]::ToUInt16($bytes,$pe+24) -ne 0x20b) { throw 'Not x64 PE32+' }
-          $raw = [Text.Encoding]::ASCII.GetString($bytes)
-          if (!$raw.Contains($env:HARBOR_BUILD_TAG) -or !$raw.Contains($env:HARBOR_PACKAGE_SOURCE)) { throw 'Missing exact build identity' }
-          "$( (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant())  fag-console.exe" | Set-Content -Encoding ascii (Join-Path $dist 'SHA256SUMS.txt')
-          $env:HARBOR_PACKAGE_SOURCE | Set-Content -Encoding ascii (Join-Path $dist 'SOURCE.txt')
-          $env:HARBOR_PACKAGE_TREE | Set-Content -Encoding ascii (Join-Path $dist 'TREE.txt')
-          $env:HARBOR_BUILD_TAG | Set-Content -Encoding ascii (Join-Path $dist 'TAG.txt')
-          $out = Join-Path $env:RUNNER_TEMP 'console61-stage'
-          New-Item -ItemType Directory -Path $out | Out-Null
-          $zip = Join-Path $out 'harbor-console-v0.1.2-test.61-windows-x64.zip'
-          Compress-Archive -Path (Join-Path $dist '*') -DestinationPath $zip
-          "$( (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant())  harbor-console-v0.1.2-test.61-windows-x64.zip" | Set-Content -Encoding ascii (Join-Path $out 'ZIP-SHA256SUMS.txt')
-          Copy-Item (Join-Path $env:RUNNER_TEMP 'console61-tests.log') $out
-          Copy-Item (Join-Path $dist 'SHA256SUMS.txt'),(Join-Path $dist 'SOURCE.txt'),(Join-Path $dist 'TREE.txt'),(Join-Path $dist 'TAG.txt') $out
+          $pe = [BitConverter]::ToInt32($bytes,60)
+          if ($pe -lt 64 -or $pe -gt ($bytes.Length-26) -or [BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes,$pe+4) -ne 0x8664 -or [BitConverter]::ToUInt16($bytes,$pe+24) -ne 0x20b) { throw 'Not x64 PE32+' }
+          $start = [Diagnostics.ProcessStartInfo]::new()
+          $start.FileName = $exe
+          $start.ArgumentList.Add('--fixture-build-identity')
+          $start.WorkingDirectory = $dest.FullName
+          $start.UseShellExecute = $false
+          $start.RedirectStandardOutput = $true
+          $child = [Diagnostics.Process]::Start($start)
+          try {
+            if (!$child.WaitForExit(5000)) { if (!$child.HasExited) { $child.Kill() }; throw 'Identity timed out' }
+            if ($child.ExitCode -ne 0) { throw 'Identity failed' }
+            $seen = $child.StandardOutput.ReadToEnd()
+          } finally { $child.Dispose() }
+          $v = ConvertFrom-Json -InputObject $seen -AsHashtable -ErrorAction Stop
+          if ($v.Count -ne 7 -or !$v.synthetic_only -or $v.schema -cne 'harbor-console-fixture-build-v1' -or $v.build_sha -cne $env:HARBOR_FIXTURE_SOURCE -or $v.production_base -cne '4586e977c86f1fe5755609cc219e9e27c213024c' -or $v.scope -cne 'actual_component_frame_not_full_application' -or $v.fixture_command -cne '--fixture-frame-export') { throw 'Wrong diagnostic identity' }
+          $seen | Set-Content -LiteralPath (Join-Path $dest.FullName 'identity.json') -Encoding utf8
+          (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content -LiteralPath (Join-Path $dest.FullName 'SHA256.txt') -Encoding ascii
+          $proc = Start-Process -FilePath $exe -WorkingDirectory $dest.FullName -WindowStyle Hidden -PassThru
+          try {
+            if (!$proc.WaitForExit(5000)) { if (!$proc.HasExited) { $proc.Kill() }; throw 'No-argument fixture did not exit' }
+            if ($proc.ExitCode -ne 2) { throw 'No-argument fixture failed closed' }
+          } finally { $proc.Dispose() }
       - uses: actions/upload-artifact@v4
         with:
-          name: harbor-console-test61-quota-windows-staging-do-not-publish
-          path: ${{ runner.temp }}/console61-stage/
+          name: harbor-console-f61-quota-fixture-${{ github.run_id }}-windows-x64-internal
+          path: fixture-dist/
           if-no-files-found: error
+          retention-days: 7

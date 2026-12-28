@@ -161,7 +161,8 @@ pub fn show(
                         );
                     }
                     if !names.is_empty() {
-                        egui::ComboBox::from_id_salt("add-credential-provider").selected_text(add.provider.as_str())
+                        egui::ComboBox::from_id_salt("add-credential-provider").selected_text(
+                            if add.provider.is_empty() {ctl_text("选择本机渠道","Select local provider")} else {add.provider.as_str()})
                             .show_ui(ui,|ui| {
                                 egui::ScrollArea::vertical().max_height(160.0).show(ui,|ui| {
                                     for p in &names {
@@ -502,6 +503,7 @@ pub fn show(
     // Render only allowlisted metadata already in the masked provider snapshot.
     if let Some(d) = kui.detail.as_ref() {
         let mut close = false;
+        let mut manage = false;
         let p=crate::theme::graphite::palette(ctx);
         let resp = Modal::new(Id::new("dlg_detail"))
             .frame(Frame::new().fill(p.card).stroke(Stroke::new(1.0,p.border))
@@ -550,9 +552,17 @@ pub fn show(
                     });
                     });
                 ui.add_space(8.0);
-                close = ui.button(i18n::t("关闭")).clicked();
+                ui.small(ctl_text("本版本尚无配额编辑入口。","Quota editing is not available in this version."));
+                ui.horizontal_wrapped(|ui| {
+                    manage = outline_button(ui,ctl_text("编辑 / 删除本机凭据","Edit / delete local credentials")).clicked();
+                    close = ui.button(i18n::t("关闭")).clicked();
+                });
             }));
         if close || resp.should_close() { kui.detail = None; }
+        else if manage {
+            // No remote row selection is carried into the local editor.
+            if let Err(e)=kui.enter_local_editor() { kui.note_local(Err(e)); }
+        }
     }
 
     // ── 刷新模型（多选启用） ──
@@ -1013,7 +1023,8 @@ fn provider_modal(ctx:&egui::Context,local_path:&str,add:&mut AddProvider,
                             provider_form_label(ui,i18n::t("类型"));
                             egui::ComboBox::from_id_salt("dlg_add_channel_kind")
                                 .width(ui.available_width())
-                                .selected_text(provider_kinds()[*value].1)
+                                .selected_text(provider_kinds().get(*value).map(|(_,label)|*label)
+                                    .unwrap_or(ctl_text("选择类型","Select type")))
                                 .show_ui(ui,|ui| {
                                     for (i,(_,shown)) in provider_kinds().iter().enumerate() {
                                         ui.selectable_value(value,i,*shown);
@@ -1031,7 +1042,11 @@ fn provider_modal(ctx:&egui::Context,local_path:&str,add:&mut AddProvider,
                         ui.add_space(gap);
                         // Endpoint is the most error-prone long value: never
                         // put it in a narrow label/value grid.
-                        provider_text_field(ui,"Base URL",&mut add.base_url,"https://api.example.com/v1",false,field_height);
+                        let native_anthropic=provider_kinds().get(add.kind).is_some_and(|(kind,_)|*kind=="anthropic");
+                        // A placeholder is guidance only, never an automatic
+                        // endpoint selection or permission to use a provider.
+                        let example=if native_anthropic {"https://api.anthropic.com/v1"} else {"https://api.example.com/v1"};
+                        provider_text_field(ui,"Base URL",&mut add.base_url,example,false,field_height);
                         ui.add_space(gap);
                         let health=|ui:&mut egui::Ui,value:&mut String|
                             provider_text_field(ui,i18n::t("健康检查模型"),value,
@@ -1051,10 +1066,20 @@ fn provider_modal(ctx:&egui::Context,local_path:&str,add:&mut AddProvider,
                         ui.add_space(gap);
                         let auth=|ui:&mut egui::Ui,value:&mut usize| {
                             provider_form_label(ui,i18n::t("认证方式"));
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.selectable_label(*value==0,"Authorization: Bearer").clicked(){*value=0;}
-                                if ui.selectable_label(*value==1,"x-api-key").clicked(){*value=1;}
-                            });
+                            if native_anthropic {
+                                // Pinned Core AnthropicProvider::auth sends the
+                                // credential as a raw header (default x-api-key).
+                                // A Bearer option here would misstate its behavior.
+                                // Preserve the generic auth draft when switching back.
+                                ui.label("x-api-key").on_hover_text(ctl_text(
+                                    "原生 Anthropic Messages 协议使用 x-api-key。",
+                                    "Native Anthropic Messages uses x-api-key."));
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.selectable_label(*value==0,"Authorization: Bearer").clicked(){*value=0;}
+                                    if ui.selectable_label(*value==1,"x-api-key").clicked(){*value=1;}
+                                });
+                            }
                         };
                         let tier=|ui:&mut egui::Ui,paid:&mut Option<bool>| {
                             let hint=ctl_text("仅设置本地分级，不验证实际费用或授予付费权限。",
@@ -1198,11 +1223,15 @@ fn add_channel(kui: &mut KeysUi, add: &AddProvider) -> Result<(), String> {
     if base.is_empty() {
         return Err(i18n::t("Base URL 不能为空").into());
     }
-    if !(base.starts_with("http://") || base.starts_with("https://")) {
-        return Err(i18n::t("Base URL 必须以 http:// 或 https:// 开头").into());
+    // Same endpoint admission as the existing provider edit action. Do not
+    // save invalid authorities, credential-bearing URLs or query secrets into
+    // either YAML file, and do not repeat user input in the error message.
+    if !valid_provider_endpoint(base) {
+        return Err(ctl_text("请输入无用户凭据、查询参数或片段的 HTTP(S) 地址。","Enter an HTTP(S) URL without user credentials, query parameters or fragments.").into());
     }
 
-    let kind = provider_kinds()[add.kind].0;
+    let kind = provider_kinds().get(add.kind).map(|(kind,_)|*kind)
+        .ok_or_else(local_mutation_error)?;
     let tier = match add.paid {
         Some(true)=>"paid", Some(false)=>"free",
         None=>return Err(ctl_text("请先明确选择计费分级","Choose a billing tier first").into()),
@@ -1221,7 +1250,9 @@ fn add_channel(kui: &mut KeysUi, add: &AddProvider) -> Result<(), String> {
         if !health.is_empty() {
             e.set_scalar("health_check_model", &yaml_scalar(health))?;
         }
-        if add.auth == 1 {
+        // Core native Anthropic authentication is x-api-key, never the
+        // OpenAI Bearer convention. Its fixed UI shadow must match saving.
+        if kind=="anthropic" || add.auth == 1 {
             e.set_scalar("auth_header", "x-api-key")?;
         }
         Ok(())
@@ -1377,6 +1408,124 @@ mod local_file_revision_tests {
             assert_eq!(std::fs::read(fixture.0.join("keys.yaml")).unwrap(),keys);
             assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(),2);
         }
+    }
+
+    #[test]
+    fn add_channel_rejects_invalid_or_credential_bearing_endpoint_without_any_write() {
+        for bad in [
+            "https://", "https:///example.invalid/v1", "http://:80/v1",
+            "https://user:SYNTHETIC_URL_SECRET@example.invalid/v1",
+            "https://example.invalid/v1?key=SYNTHETIC_URL_SECRET",
+            "https://example.invalid/v1#fragment",
+            "https://example.invalid/with space", "https://example.invalid\\authority",
+            "https://example.invalid/\npath", "file:///tmp/fixture",
+        ] {
+            let fixture=Fixture::new();
+            let config=std::fs::read(fixture.0.join("config.yaml")).unwrap();
+            let keys=std::fs::read(fixture.0.join("keys.yaml")).unwrap();
+            let mut state=KeysUi::default();
+            state.io=crate::config_io::ConfigIo::new(fixture.0.clone());
+            assert!(state.open_test_local_draft());
+            let mut add=AddProvider::new();
+            add.name="new-provider".into();
+            add.base_url=bad.into();
+            add.key="SYNTHETIC_NEW0".into(); add.paid=Some(false);
+            let err=add_channel(&mut state,&add).expect_err("invalid endpoint must be rejected");
+            assert!(!err.contains("SYNTHETIC_URL_SECRET")&&!err.contains("SYNTHETIC_NEW0"));
+            assert_eq!(std::fs::read(fixture.0.join("config.yaml")).unwrap(),config);
+            assert_eq!(std::fs::read(fixture.0.join("keys.yaml")).unwrap(),keys);
+            assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(),2,"no temp or backup");
+            // Checked type identity must not panic or bypass the same writer.
+            add.base_url="https://example.invalid/v1".into(); add.kind=usize::MAX;
+            assert!(add_channel(&mut state,&add).is_err());
+            assert_eq!(std::fs::read(fixture.0.join("config.yaml")).unwrap(),config);
+            assert_eq!(std::fs::read(fixture.0.join("keys.yaml")).unwrap(),keys);
+            assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(),2);
+        }
+    }
+
+    #[test]
+    fn add_native_anthropic_persists_exact_supported_protocol_and_auth_without_enabling() {
+        let fixture=Fixture::new();
+        let mut state=KeysUi::default();
+        state.io=crate::config_io::ConfigIo::new(fixture.0.clone());
+        assert!(state.open_test_local_draft());
+        let mut add=AddProvider::radar_draft("anthropic-fixture","anthropic");
+        assert_eq!(provider_kinds()[add.kind].0,"anthropic");
+        assert!(add.base_url.is_empty()&&add.key.is_empty()&&add.paid.is_none()&&!add.enabled);
+        add.base_url="https://fixture.invalid/v1".into();
+        add.key="SYNTHETIC_ANTHROPIC".into();
+        // Generic auth selection is not silently changed by a native adapter.
+        assert_eq!(add.auth,0);
+        add.paid=Some(false);
+        assert!(add_channel(&mut state,&add).is_ok());
+        let configuration=serde_yaml::from_str::<serde_yaml::Value>(
+            &std::fs::read_to_string(fixture.0.join("config.yaml")).unwrap()).unwrap();
+        let links=serde_yaml::from_str::<serde_yaml::Value>(
+            &std::fs::read_to_string(fixture.0.join("keys.yaml")).unwrap()).unwrap();
+        let provider=&configuration["providers"]["anthropic-fixture"];
+        assert_eq!(provider["type"].as_str(),Some("anthropic"));
+        assert_eq!(provider["auth_header"].as_str(),Some("x-api-key"));
+        assert_eq!(provider["enabled"].as_bool(),Some(false));
+        assert_eq!(provider["key_tier"].as_str(),Some("free"));
+        assert_eq!(provider["base_url"].as_str(),Some("https://fixture.invalid/v1"));
+        let link=&links["providers"]["anthropic-fixture"];
+        assert_eq!(link["base_url"].as_str(),Some("https://fixture.invalid/v1"));
+        assert_eq!(link["api_keys"][0].as_str(),Some("SYNTHETIC_ANTHROPIC"));
+        for field in ["type","auth_header","key_tier","enabled"] {
+            assert!(link.get(field).is_none(),"only connection fields in keys.yaml");
+        }
+        assert_eq!(state.io.read_keys().unwrap()["p"],["SYNTHETIC_OLD0"]);
+        assert!(!state.io.read_enabled().unwrap()["anthropic-fixture"]);
+        assert!(state.open_test_local_draft()&&state.io_error.is_none());
+
+        // The legacy generic Add Provider must retain its previous auth behavior.
+        let mut generic=AddProvider::new();
+        generic.name="generic-fixture".into();
+        generic.base_url="https://generic.invalid/v1".into();
+        generic.paid=Some(false);
+        assert!(add_channel(&mut state,&generic).is_ok());
+        let configuration=serde_yaml::from_str::<serde_yaml::Value>(
+            &std::fs::read_to_string(fixture.0.join("config.yaml")).unwrap()).unwrap();
+        assert!(configuration["providers"]["generic-fixture"].get("auth_header").is_none());
+        assert_eq!(configuration["providers"]["anthropic-fixture"]["auth_header"].as_str(),Some("x-api-key"));
+    }
+
+    #[test]
+    fn add_anthropic_form_displays_native_auth_without_mutating_generic_selection() {
+        use crate::dashboard_page::compact_layout_test_support as layout;
+        use egui::{Pos2,Rect,Vec2};
+        let ctx=egui::Context::default();
+        crate::theme::apply_light(&ctx);
+        crate::theme::set_graphite(&ctx,true);
+        let mut add=AddProvider::radar_draft("anthropic-fixture","anthropic");
+        let draw=|add:&mut AddProvider| {
+            let mut save=false;let mut cancel=false;
+            ctx.run_ui(egui::RawInput{
+                screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(1600.0,1000.0))),
+                ..Default::default()
+            },|_ui|{let _=provider_modal(&ctx,"fixture-only",&mut *add,&mut save,&mut cancel);})
+        };
+        fn paints(shape:&egui::Shape,label:&str)->bool {
+            match shape {
+                egui::Shape::Text(t)=>t.galley.text()==label,
+                egui::Shape::Vec(v)=>v.iter().any(|shape|paints(shape,label)),
+                _=>false,
+            }
+        }
+        draw(&mut add);draw(&mut add);
+        let native=draw(&mut add);
+        layout::text(&native.shapes,"Anthropic");
+        layout::text(&native.shapes,"x-api-key");
+        assert!(!native.shapes.iter().any(|s|paints(&s.shape,"Authorization: Bearer")));
+        assert_eq!(add.auth,0);
+        assert!(add.base_url.is_empty()&&add.paid.is_none()&&!add.enabled);
+        add.kind=0; // switch back to the pre-existing generic adapter
+        draw(&mut add);draw(&mut add);
+        let generic=draw(&mut add);
+        layout::text(&generic.shapes,"Authorization: Bearer");
+        layout::text(&generic.shapes,"x-api-key");
+        assert_eq!(add.auth,0);
     }
 
     #[test]
@@ -1591,7 +1740,8 @@ mod provider_modal_layout_tests {
                 assert_eq!(add.timeout_secs,30);
                 assert_eq!(add.paid,Some(false));
                 assert!(!add.enabled);
-                assert_eq!(provider_kinds().len(),7);
+                assert_eq!(provider_kinds().map(|(kind,_)|kind),
+                    ["openai_compatible","github_models","nvidia","gemini","huggingface","ollama","cloudflare","anthropic"]);
             }
         }
     }

@@ -714,35 +714,49 @@ fn model_status_text(ui:&mut Ui,text:&str,color:Color32) {
     let ink=model_ink(ui,color);
     status_text(ui,text,ink);
 }
-fn model_card(ui:&mut Ui,add:impl FnOnce(&mut Ui)) {
+fn model_card(ui:&mut Ui,compact:bool,add:impl FnOnce(&mut Ui)) {
     let p=crate::theme::graphite::palette_for_ui(ui);
     Frame::new().fill(p.card).stroke(Stroke::new(1.0,p.border))
         .corner_radius(CornerRadius::same(crate::theme::CARD_RADIUS))
-        .inner_margin(Margin::same(crate::theme::CARD_PADDING_LADDER[1]))
+        .inner_margin(if compact {Margin::symmetric(crate::theme::CARD_PADDING_LADDER[1],4)}
+            else {Margin::same(crate::theme::CARD_PADDING_LADDER[1])})
         .show(ui,|ui| {ui.set_width(ui.available_width());add(ui);});
 }
-fn model_filter_bar(ui:&mut Ui,mui:&mut ModelsUi,providers:&[String],labels:&[&str],count:&str,compact:bool) {
+fn model_filter_controls(ui:&mut Ui,mui:&mut ModelsUi,providers:&[String],compact:bool) {
+    ui.add_sized([if compact{145.0}else{240.0},if compact{24.0}else{30.0}],
+        egui::TextEdit::singleline(&mut mui.search).hint_text(i18n::t("筛选模型名或提供方…")));
+    crate::widgets::surface::select_opt(ui,"model_provider_filter",if compact{115.0}else{168.0},
+        &mut mui.provider,providers,i18n::t("全部提供方"));
+}
+fn model_filter_buttons(ui:&mut Ui,mui:&mut ModelsUi,labels:&[&str]) {
     let p=crate::theme::graphite::palette_for_ui(ui);
-    // Separate controls and segmented filters into independent wrapped lanes.
-    // No nested wrapped group followed by RTL allocation in an exhausted row.
-    ui.horizontal_wrapped(|ui| {
-        ui.add_sized([if compact{155.0}else{240.0},if compact{24.0}else{30.0}],
-            egui::TextEdit::singleline(&mut mui.search).hint_text(i18n::t("筛选模型名或提供方…")));
-        crate::widgets::surface::select_opt(ui,"model_provider_filter",if compact{125.0}else{168.0},
-            &mut mui.provider,providers,i18n::t("全部提供方"));
-        model_muted(ui,count);
-    });
-    ui.horizontal_wrapped(|ui| {
-        for (idx,label) in labels.iter().enumerate() {
-            let selected=idx==mui.filter;
-            let button=egui::Button::new(RichText::new(*label).small()
-                .color(if selected {p.on_accent}else{p.text_muted}))
-                .fill(if selected {p.primary}else{p.card})
-                .stroke(if selected{Stroke::NONE}else{Stroke::new(1.0,p.border)})
-                .corner_radius(CornerRadius::same(7));
-            if ui.add(button).clicked() {mui.filter=idx;}
-        }
-    });
+    for (idx,label) in labels.iter().enumerate() {
+        let selected=idx==mui.filter;
+        let button=egui::Button::new(RichText::new(*label).small()
+            .color(if selected {p.on_accent}else{p.text_muted}))
+            .fill(if selected {p.primary}else{p.card})
+            .stroke(if selected{Stroke::NONE}else{Stroke::new(1.0,p.border)})
+            .corner_radius(CornerRadius::same(7));
+        if ui.add(button).clicked() {mui.filter=idx;}
+    }
+}
+fn model_filter_bar(ui:&mut Ui,mui:&mut ModelsUi,providers:&[String],labels:&[&str],count:&str,compact:bool) {
+    if compact {
+        // One true wrapped lane: each control appears once with its native
+        // hit area. Longer translations/counts wrap rather than overlap.
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x=5.0;
+            model_filter_controls(ui,mui,providers,true);
+            model_filter_buttons(ui,mui,labels);
+            model_muted(ui,count);
+        });
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            model_filter_controls(ui,mui,providers,false);
+            model_muted(ui,count);
+        });
+        ui.horizontal_wrapped(|ui| model_filter_buttons(ui,mui,labels));
+    }
 }
 
 /// Unknown or ambiguous identities show a passive dash, never a fake switch.
@@ -770,7 +784,7 @@ fn deployment_table_lane(ui:&Ui)->f32 {
 /// lane width; the final Key column never swallows the unused viewport.
 /// Columns remain resizable through the existing data_table_v wrapper.
 fn deployment_column_widths(ui:&Ui,cols:&[(&'static str,Option<SortKey>,bool)],
-    rows:&[(&ModelView,Option<&StrategyEntryView>)],lane:f32,wide:bool)->Vec<f32> {
+    rows:&[(&ModelView,Option<&StrategyEntryView>)],lane:f32,wide:bool,auto_dash_only:bool,score_dash_only:bool)->Vec<f32> {
     let palette=crate::theme::graphite::palette_for_ui(ui);
     let measured=|text:&str,size:f32|ui.painter().layout_no_wrap(text.to_owned(),
         egui::FontId::proportional(size),palette.text).size().x;
@@ -784,6 +798,7 @@ fn deployment_column_widths(ui:&Ui,cols:&[(&'static str,Option<SortKey>,bool)],
             Some(SortKey::Model)=>{model_idx=idx;0.0}
             Some(SortKey::Idx)=>header.clamp(36.0,52.0),
             Some(SortKey::On)=>header.clamp(42.0,64.0),
+            Some(SortKey::Auto) if auto_dash_only=>header.max(36.0),
             Some(SortKey::Auto)=>{
                 let action=[ctl_text("未排除","Included entry"),ctl_text("已排除","Excluded entry"),
                     ctl_text("全局排除","Global exclusion"),ctl_text("待核实","Unverified")]
@@ -797,6 +812,7 @@ fn deployment_column_widths(ui:&Ui,cols:&[(&'static str,Option<SortKey>,bool)],
             Some(SortKey::Status)=>header.max(if wide{76.0}else{62.0}),
             Some(SortKey::Ctx)=>header.max(72.0),
             Some(SortKey::Caps)=>header.max(126.0),
+            Some(SortKey::Score) if score_dash_only=>header.max(36.0),
             Some(SortKey::Score)=>header.max(68.0),
             Some(SortKey::SuccessRate)=>header.max(if wide{108.0}else{98.0}),
             Some(SortKey::TokS)=>header.max(76.0),
@@ -1005,29 +1021,33 @@ fn show_deployments(
         egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
         |ui| {
         if compact {
-            ui.spacing_mut().item_spacing.y=3.0;
+            ui.spacing_mut().item_spacing.y=2.0;
             ui.spacing_mut().interact_size.y=22.0;
             ui.spacing_mut().button_padding.y=2.0;
         }
         let p=crate::theme::graphite::palette_for_ui(ui);
-        page_header_with(
-            ui,
-            i18n::t("模型"),
-            if compact {ctl_text("网关返回的部署 · 启停与 Auto", "Returned deployments · allowlist & Auto")}
-                else {i18n::t("全部提供方的模型清单：可用性、评分、密钥与错误统计（数据源 /admin/models/available）")},
-            22.0,p.text,p.text_muted,
-            |ui| {
-                if ui.button(i18n::t("刷新")).clicked() {
-                    action = ModelsAction::Refresh;
-                }
-                if ui.button(catalog_button).clicked() {
-                    mui.deployments_view=false;mui.detail=None;mui.auto_file_confirmation=None;
-                }
-                if loading {
-                    ui.label(RichText::new(i18n::t("加载中…")).small().color(model_ink(ui,TEXT_MUTED)));
-                }
-            },
-        );
+        let mut header_actions=|ui:&mut Ui| {
+            if ui.button(i18n::t("刷新")).clicked() {
+                action = ModelsAction::Refresh;
+            }
+            if ui.button(catalog_button).clicked() {
+                mui.deployments_view=false;mui.detail=None;mui.auto_file_confirmation=None;
+            }
+            if loading {
+                ui.label(RichText::new(i18n::t("加载中…")).small().color(model_ink(ui,TEXT_MUTED)));
+            }
+        };
+        if compact {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(i18n::t("模型")).size(19.0).strong().color(p.text));
+                model_muted(ui,ctl_text("网关返回的部署 · 启停与 Auto","Returned deployments · allowlist & Auto"));
+                header_actions(ui);
+            });
+        } else {
+            page_header_with(ui,i18n::t("模型"),
+                i18n::t("全部提供方的模型清单：可用性、评分、密钥与错误统计（数据源 /admin/models/available）"),
+                22.0,p.text,p.text_muted,header_actions);
+        }
         if toggle_busy {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -1059,7 +1079,7 @@ fn show_deployments(
             (i18n::t("异常"), count_text(summary.abnormal), if summary.abnormal>0 { RED } else { TEXT_MUTED }),
             (i18n::t("错误总数"), error_text, if summary.error_known.is_some_and(|n|n>0) { RED } else { TEXT_MUTED }),
         ];
-        model_card(ui, |ui| {
+        model_card(ui,compact, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = if compact {8.0}else{16.0};
                 for (label, value, color) in stats {
@@ -1216,7 +1236,7 @@ fn show_deployments(
         ];
         let refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
         let count=i18n::tf("{} 个提供方 · 显示 {} / {} 条", &[&n_prov,&rows.len(),&models.len()]);
-        model_card(ui, |ui| model_filter_bar(ui,mui,&providers,&refs,&count,compact));
+        model_card(ui,compact, |ui| model_filter_bar(ui,mui,&providers,&refs,&count,compact));
         ui.add_space(if compact{3.0}else{8.0});
 
         if let Some(e) = err {
@@ -1294,12 +1314,20 @@ fn show_deployments(
         let keys: Vec<Option<SortKey>> = cols.iter().map(|c| c.1).collect();
         let sort_idx = keys.iter().position(|k| *k == Some(mui.sort));
         let sort_asc = mui.sort_asc;
-        let header_h = ui.spacing().interact_size.y + 8.0;
+        let header_h = if compact {24.0} else {ui.spacing().interact_size.y + 8.0};
 
         // Claim the real content lane and assign every initial column width.
         // Measure labels and provider text, preserve user resizing, and put
         // the model name in the spare space instead of the last Key column.
-        let measured_widths=deployment_column_widths(ui,&cols,&rows,table_lane,wide_columns);
+        // Keep both columns and their sort entries even when every cell
+        // is a passive dash. Reclaim only unused action/value width, never
+        // the space for a known exclusion, ambiguous label or actual action.
+        let auto_dash_only=rows.iter().all(|(m,_)| matches!(
+            auto_row_state(m.reported_enabled,exclude,&m.provider,&m.model),
+            AutoRowState::Disabled|AutoRowState::Unknown));
+        let score_dash_only=rows.iter().all(|(_,sc)|sc.is_none());
+        let measured_widths=deployment_column_widths(ui,&cols,&rows,table_lane,wide_columns,
+            auto_dash_only,score_dash_only);
         let cols_w=measured_widths.iter().map(|&w|Column::initial(w)).collect::<Vec<_>>();
 
         // 表格高度吃满页面剩余空间，滚动条由 TableBuilder 自己提供（不放 f32::INFINITY，
@@ -1307,9 +1335,12 @@ fn show_deployments(
         // 用户 2026-11-26 要求：模型页隐藏表格滚动条（滚轮滚动仍可用）。
         let visible_bottom=ui.clip_rect().intersect(ui.ctx().content_rect()).bottom();
         let max_h=(visible_bottom-ui.cursor().top()-header_h-8.0).max(90.0);
+        // Recompute measured widths when evidence changes so a previously
+        // narrow passive column cannot clip an action after refresh.
+        let table_id=format!("models_table_full_lane_v2_{}_{}",auto_dash_only,score_dash_only);
         let table = crate::widgets::data_table_v(
             ui,
-            "models_table_full_lane_v1",
+            &table_id,
             &cols_w,
             max_h,
             egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
@@ -1343,7 +1374,7 @@ fn show_deployments(
         });
 
         table.body(|body| {
-            body.rows(if compact{28.0}else{ROW_H}, rows.len(), |mut row| {
+            body.rows(if compact{24.0}else{ROW_H}, rows.len(), |mut row| {
                 let i = row.index();
                 let (m, sc) = rows[i];
                 for k in keys.iter() {
@@ -1814,6 +1845,141 @@ mod auto_file_row_tests {
         }
     }
 
+    // Inspect only fully visible, non-elided actual text. Virtualized rows
+    // can have paint shapes outside the clip; they do not count as accessible.
+    fn deployment_visible_text(shapes:&[egui::epaint::ClippedShape],label:&str)->Option<egui::Rect> {
+        fn find(shape:&egui::Shape,clip:egui::Rect,label:&str)->Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text()==label && !t.galley.elided => {
+                    let r=t.galley.rect.translate(t.pos.to_vec2());
+                    clip.expand(0.5).contains_rect(r).then_some(r)
+                }
+                egui::Shape::Vec(ss)=>ss.iter().find_map(|s|find(s,clip,label)),
+                _=>None,
+            }
+        }
+        shapes.iter().find_map(|s|find(&s.shape,s.clip_rect,label))
+    }
+
+    #[test]
+    fn deployment_compact_density_and_terminal_row_use_real_paint_and_wheel() {
+        use egui::{Event,Modifiers,MouseWheelUnit,Pos2,Rect,TouchPhase,Vec2};
+        // Same counts as the native enabled-default fixture: 48 explicit
+        // enabled, 581 disabled, 49 unknown (not assumed disabled).
+        let models=(0..678).map(|i|ModelView {
+            model:format!("fixture/model-{i:03}"),provider:format!("fixture-channel-{:02}",i%4),
+            reported_enabled:if i<48{Some(true)}else if i<629{Some(false)}else{None},
+            enabled:i<48,overall_status:if i<48{"available"}else{"disabled"}.into(),
+            available_keys:2,supported_keys:3,context_window:Some(131072),supports_tools:true,
+            ..Default::default()
+        }).collect::<Vec<_>>();
+        let enabled=models.iter().take(48).map(|m|m.model.clone()).collect::<Vec<_>>();
+        fn complete_switches(shape:&egui::Shape,clip:egui::Rect)->usize {
+            match shape {
+                egui::Shape::Rect(r) if (r.rect.width()-34.0).abs()<0.1
+                    && (r.rect.height()-20.0).abs()<0.1
+                    && r.fill==GREEN && clip.expand(0.5).contains_rect(r.rect)=>1,
+                egui::Shape::Vec(ss)=>ss.iter().map(|s|complete_switches(s,clip)).sum(),
+                _=>0,
+            }
+        }
+        for dark in [false,true] {
+            for (width,height) in [(900.0,560.0),(1600.0,1000.0)] {
+                let ctx=egui::Context::default();
+                crate::theme::apply_light(&ctx);
+                crate::theme::set_graphite(&ctx,dark);
+                let mut mui=ModelsUi::default();
+                let render=|mui:&mut ModelsUi,events:Vec<Event>|ctx.run_ui(egui::RawInput {
+                    screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(width,height))),
+                    events,..Default::default()
+                },|ui| {
+                    // Exact native fixture chrome: top nav + tab + synthetic
+                    // banner (104px); bottom status strip (28px).
+                    egui::Panel::top("model-nav").exact_size(104.0).show_inside(ui,|_|{});
+                    egui::Panel::bottom("model-footer").exact_size(28.0).show_inside(ui,|_|{});
+                    let _=show(ui,&models,Some(&enabled),None,None,false,true,None,false,false,None,"",mui);
+                });
+                let _=render(&mut mui,vec![]);
+                let initial=render(&mut mui,vec![]);
+                let visible=|frame:&egui::FullOutput,id:&str|deployment_visible_text(&frame.shapes,id);
+                let name=visible(&initial,"fixture/model-000").expect("first row missing");
+                let second=visible(&initial,"fixture/model-001").expect("second row missing");
+                let header=visible(&initial,i18n::t("模型")).expect("model heading missing");
+                let key_header=visible(&initial,i18n::t("密钥")).expect("key header missing");
+                let names=(0..48).filter(|i|visible(&initial,&format!("fixture/model-{i:03}")).is_some()).count();
+                let switches=initial.shapes.iter().map(|s|complete_switches(&s.shape,s.clip_rect)).sum::<usize>();
+                // F59.1 native narrow had only 5 complete rows. Count the
+                // actual intact 34x20 switch track in addition to its name;
+                // a clipped partial next row cannot inflate row density.
+                let full=names.min(switches);
+                assert!(full>=if width<1000.0{8}else{12},"only {full} complete model rows at {width}x{height}; {names} names / {switches} controls");
+                if width<1000.0 {
+                    let pitch=second.center().y-name.center().y;
+                    assert!((24.0..=28.0).contains(&pitch),"unsafe or oversized row pitch {pitch}");
+                }
+                assert!(key_header.left()>width*0.83 && key_header.right()<width);
+                assert!(name.right()<key_header.left());
+                assert!(visible(&initial,"fixture/model-047").is_none(),"fixture must actually require scrolling");
+                let wheel=|phase,delta|Event::MouseWheel{
+                    unit:MouseWheelUnit::Point,delta,phase,modifiers:Modifiers::NONE
+                };
+                let _=render(&mut mui,vec![Event::PointerMoved(name.center())]);
+                let _=render(&mut mui,vec![wheel(TouchPhase::Start,Vec2::ZERO),
+                    wheel(TouchPhase::Move,Vec2::new(0.0,-3000.0))]);
+                let _=render(&mut mui,vec![wheel(TouchPhase::End,Vec2::ZERO)]);
+                for _ in 0..12 {let _=render(&mut mui,vec![]);}
+                let end=render(&mut mui,vec![]);
+                let last=visible(&end,"fixture/model-047").expect("last model unreachable by real wheel");
+                assert!(last.bottom()<height-28.0 && last.top()>key_header.bottom());
+                assert_eq!(visible(&end,i18n::t("模型")),Some(header),"page heading moved with internal table");
+                assert_eq!(visible(&end,i18n::t("密钥")),Some(key_header),"sticky column header moved");
+                assert_eq!(mui.filter,1,"scroll changed enabled-only selection");
+            }
+        }
+    }
+
+    #[test]
+    fn deployment_known_auto_score_remain_visible_after_passive_only_frame() {
+        let model=ModelView{
+            model:"fixture/actionable-model".into(),provider:"fixture-provider".into(),
+            reported_enabled:Some(true),enabled:true,overall_status:"available".into(),
+            available_keys:2,supported_keys:3,..Default::default()
+        };
+        let enabled=vec![model.model.clone()];
+        let strategy=StrategyView{enabled:true,entries:vec![StrategyEntryView{
+            provider:model.provider.clone(),model:model.model.clone(),score:0.987,..Default::default()
+        }],..Default::default()};
+        let empty:Vec<String>=Vec::new();
+        for dark in [false,true] {
+            for (width,height) in [(900.0,560.0),(1600.0,1000.0)] {
+                let ctx=egui::Context::default();
+                crate::theme::apply_light(&ctx);
+                crate::theme::set_graphite(&ctx,dark);
+                let mut mui=ModelsUi::default();
+                let render=|mui:&mut ModelsUi,known:bool|ctx.run_ui(egui::RawInput {
+                    screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,height))),
+                    ..Default::default()
+                },|ui| {
+                    let _=show(ui,std::slice::from_ref(&model),Some(&enabled),
+                        known.then_some(empty.as_slice()),None,known,true,known.then_some(&strategy),false,false,None,"",mui);
+                });
+                let _=render(&mut mui,false);
+                let passive=render(&mut mui,false);
+                assert!(deployment_visible_text(&passive.shapes,i18n::t("自动")).is_some());
+                assert!(deployment_visible_text(&passive.shapes,&format!("{} ↓",i18n::t("综合分"))).is_some());
+                assert!(deployment_visible_text(&passive.shapes,"—").is_some());
+                assert!(deployment_visible_text(&passive.shapes,ctl_text("未排除","Included entry")).is_none());
+                let _=render(&mut mui,true);
+                let known=render(&mut mui,true);
+                assert!(deployment_visible_text(&known.shapes,ctl_text("未排除","Included entry")).is_some(),
+                    "refreshed Auto action must fit after passive column");
+                assert!(deployment_visible_text(&known.shapes,"0.987").is_some(),
+                    "known score must fit after passive column");
+                assert!(deployment_visible_text(&known.shapes,"fixture/actionable-model").is_some());
+            }
+        }
+    }
+
     #[test]
     fn deployment_default_paints_own_theme_and_filter_text_does_not_overlap() {
         use crate::ui::dashboard_page::compact_layout_test_support as layout;
@@ -1847,7 +2013,7 @@ mod auto_file_row_tests {
                 let rects=labels.iter().map(|label|layout::text_in(&frame.shapes,label,Some(panel))).collect::<Vec<_>>();
                 for (i,rect) in rects.iter().enumerate() {
                     layout::in_card(panel,*rect);
-                    assert!(count_bounds.bottom()<=rect.top()+1.0,"count/filter lanes overlap");
+                    assert!(!count_bounds.intersects(*rect),"count/filter labels overlap");
                     for previous in &rects[..i] { assert!(!rect.intersects(*previous),"filter labels overlap"); }
                 }
                 let summary_label=ctl_text("返回部署","Returned deployments");

@@ -1940,9 +1940,9 @@ impl eframe::App for App {
                         self.kui.filter = 0;
                         self.page = Page::Keys;
                         self.toast = Some((if i18n::is_zh() {
-                            "请点击“凭据管理 / 添加导入”，核对本机存储目标后重新选择渠道。".into()
+                            "请点击“管理本机凭据”，核对本机存储目标后重新选择渠道。".into()
                         } else {
-                            "Open Credentials / add & import, verify the local storage target and reselect the provider.".into()
+                            "Open Manage local credentials, verify the local storage target and reselect the provider.".into()
                         }, theme::AMBER, Instant::now()));
                     }
                     R::ManageKeys(name) => {

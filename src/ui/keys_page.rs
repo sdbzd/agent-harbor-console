@@ -16,6 +16,8 @@ use std::time::Instant;
 
 /// 读盘节流：网关每 10s 轮询 mtime，控制台 2s 重读足够跟上。
 const RELOAD_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+// Ten narrow table lanes: 666pt minima + 9×8pt gaps + 24pt scroll/insets.
+const NARROW_KEY_TABLE_MIN:f32=762.0;
 
 /// 页面交互状态（由 App 持有，跨帧保留）
 ///
@@ -198,7 +200,7 @@ impl KeysUi {
         self.local_revision=None; self.loaded_at = None; self.io_error = None;
     }
 
-    fn enter_local_editor(&mut self) -> Result<(), String> {
+    pub(crate) fn enter_local_editor(&mut self) -> Result<(), String> {
         let dir = self.io.dir().canonicalize().map_err(|_| local_scope_error())?;
         let local = ConfigIo::new(dir.clone());
         let snapshot=read_local_snapshot(&local,&self.revision_seeds)?;
@@ -207,6 +209,21 @@ impl KeysUi {
         self.key_runtime_accessible = false;
         self.apply_local_snapshot(snapshot);
         Ok(())
+    }
+
+    /// Entry actions are explicit local operations, never inferred from a
+    /// selected gateway provider, masked suffix or runtime fingerprint.
+    fn open_runtime_local_add(&mut self, provider: bool) {
+        if let Err(e)=self.enter_local_editor() { self.note_local(Err(e)); return; }
+        if let Some(e)=self.io_error.clone() { self.note_local(Err(e)); return; }
+        if !provider && self.prov_enabled.is_empty() {
+            self.note_local(Err(ctl_text("尚无本机渠道，请先添加渠道。","No local providers; add a provider first.").into()));
+            return;
+        }
+        if self.begin_local_draft(self.local_revision) {
+            if provider { self.add_provider=Some(AddProvider::new()); }
+            else { self.adding=Some(AddKey::default()); }
+        }
     }
 
     fn local_io(&self) -> Result<ConfigIo, String> {
@@ -438,7 +455,7 @@ pub struct AddKey {
 
 /// 渠道类型下拉：`(yaml 里的 type 值, 界面显示名)`
 /// 显示名要翻译，所以是函数不是 const（`t()` 不能进 const）。
-pub fn provider_kinds() -> [(&'static str, &'static str); 7] {
+pub fn provider_kinds() -> [(&'static str, &'static str); 8] {
     [
         ("openai_compatible", i18n::t("OpenAI 兼容")),
         ("github_models", "GitHub Models"),
@@ -447,6 +464,8 @@ pub fn provider_kinds() -> [(&'static str, &'static str); 7] {
         ("huggingface", "HuggingFace"),
         ("ollama", "Ollama"),
         ("cloudflare", "Cloudflare"),
+        // Core e80f00ae / e87fd379 ProviderType::Anthropic; native Messages.
+        ("anthropic", "Anthropic"),
     ]
 }
 
@@ -725,8 +744,9 @@ fn local_editor(ui: &mut egui::Ui, kui: &mut KeysUi) {
             if ui.button(ctl_text("刷新本机凭据", "Reload local credentials")).clicked() { kui.reload(); }
             if ui.add_enabled(ready && !kui.prov_enabled.is_empty(), Button::new(ctl_text("＋ 添加 / 批量导入", "+ Add / batch import"))).clicked()
                 && kui.begin_local_draft(rendered_revision) {
-                let provider = kui.prov_enabled.keys().min().cloned().unwrap_or_default();
-                kui.adding = Some(AddKey { provider, key: String::new(),tier_paid:false });
+                // No alphabetical default: the operator explicitly selects
+                // a local provider. Row-specific add already has local identity.
+                kui.adding = Some(AddKey::default());
             }
             if ui.add_enabled(ready,Button::new(i18n::t("＋ 添加渠道"))).clicked() && kui.begin_local_draft(rendered_revision) { kui.add_provider=Some(AddProvider::new()); }
             let has_local_keys=kui.configured_keys.values().any(|keys|!keys.is_empty());
@@ -976,6 +996,74 @@ mod configured_key_tests {
     }
 
     #[test]
+    fn runtime_visible_add_actions_open_exact_local_drafts_without_mutation() {
+        use crate::dashboard_page::compact_layout_test_support as layout;
+        use egui::{Event,Pos2,Rect,Vec2,PointerButton,Modifiers};
+        for (width,height) in [(1600.0,1000.0),(900.0,560.0)] {
+            for provider in [true,false] {
+                let fixture=FileFixture::new();
+                // Different local and runtime identities, with two local providers.
+                std::fs::write(fixture.0.join("config.yaml"),"providers:\n  local-file-canary:\n    enabled: false\n  second-local-canary:\n    enabled: false\n").unwrap();
+                let cfg=std::fs::read(fixture.0.join("config.yaml")).unwrap();
+                let keys=std::fs::read(fixture.0.join("keys.yaml")).unwrap();
+                let mut state=KeysUi {io:ConfigIo::new(fixture.0.clone()),..Default::default()};
+                let runtime=Snapshot {ok:true,providers:vec![ProviderView {name:"remote-runtime-canary".into(),..Default::default()}],..Default::default()};
+                let (cmd,cmd_rx)=std::sync::mpsc::channel();
+                let (act,act_rx)=std::sync::mpsc::channel();
+                let (ex,ex_rx)=std::sync::mpsc::channel();
+                let (copy,copy_rx)=std::sync::mpsc::channel();
+                let (detail,detail_rx)=std::sync::mpsc::channel();
+                let (picker,picker_rx)=std::sync::mpsc::channel();
+                let ctx=egui::Context::default();
+                crate::theme::apply_light(&ctx);
+                crate::theme::set_graphite(&ctx,true);
+                let render=|state:&mut KeysUi,events|ctx.run_ui(egui::RawInput{
+                    screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(width,height))),
+                    events,..Default::default()
+                },|ui|{
+                    show(ui,&runtime,"fixture-only",true,&cmd,&act,&ex,&copy,&detail,&picker,state);
+                    crate::dialogs::show(&ctx,&runtime,"fixture-only",&cmd,&act,&ex,&picker,state);
+                });
+                render(&mut state,Vec::new());
+                let before=render(&mut state,Vec::new());
+                assert!(!state.local_editor_active() && state.loaded_at.is_none());
+                let add_provider=layout::text(&before.shapes,ctl_text("＋ 添加渠道（本机）","+ Add provider (local)"));
+                let add_key=layout::text(&before.shapes,ctl_text("＋ 添加密钥（本机）","+ Add keys (local)"));
+                assert!(!add_provider.intersects(add_key));
+                let target=if provider {add_provider.center()} else {add_key.center()};
+                let pointer=|pressed|Event::PointerButton{pos:target,pressed,button:PointerButton::Primary,modifiers:Modifiers::NONE};
+                render(&mut state,vec![Event::PointerMoved(target),pointer(true)]);
+                render(&mut state,vec![pointer(false)]);
+                assert!(state.local_editor_active()&&state.has_local_draft());
+                assert!(!state.key_runtime_accessible);
+                assert!(!state.prov_enabled.contains_key("remote-runtime-canary"));
+                assert_eq!(state.prov_enabled.len(),2);
+                let modal=render(&mut state,Vec::new());
+                if provider {
+                    let draft=state.add_provider.as_ref().expect("canonical provider draft");
+                    assert!(draft.name.is_empty()&&draft.key.is_empty()&&!draft.enabled&&draft.paid.is_none());
+                    assert!(state.adding.is_none());
+                    layout::text(&modal.shapes,i18n::t("添加渠道"));
+                } else {
+                    let draft=state.adding.as_ref().expect("canonical key draft");
+                    assert!(draft.provider.is_empty()&&draft.key.is_empty(),"explicit local selection required");
+                    assert!(state.add_provider.is_none());
+                    layout::text(&modal.shapes,ctl_text("选择本机渠道","Select local provider"));
+                }
+                let esc=|pressed|Event::Key{key:egui::Key::Escape,physical_key:None,pressed,repeat:false,modifiers:Modifiers::NONE};
+                render(&mut state,vec![esc(true),esc(false)]);
+                assert!(state.local_editor_active()&&!state.has_local_draft());
+                assert!(state.add_provider.is_none()&&state.adding.is_none());
+                assert_eq!(std::fs::read(fixture.0.join("config.yaml")).unwrap(),cfg);
+                assert_eq!(std::fs::read(fixture.0.join("keys.yaml")).unwrap(),keys);
+                assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(),2);
+                assert!(cmd_rx.try_recv().is_err()&&act_rx.try_recv().is_err()&&ex_rx.try_recv().is_err()
+                    &&copy_rx.try_recv().is_err()&&detail_rx.try_recv().is_err()&&picker_rx.try_recv().is_err());
+            }
+        }
+    }
+
+    #[test]
     fn leaving_explicit_scope_discards_sensitive_drafts_and_local_rows() {
         let mut kui=KeysUi::default();
         kui.local_dir=Some(PathBuf::from("fixture"));
@@ -1034,7 +1122,7 @@ pub fn show(
     let n_keys: usize = visible.iter().map(|(_, ks)| ks.len()).sum();
 
     graphite_page(ui, |ui| {
-    let compact=ui.ctx().viewport_rect().height()<700.0 && !kui.list_mode;
+    let compact=ui.ctx().viewport_rect().height()<700.0;
     Frame::new()
         .inner_margin(Margin { left: crate::widgets::page_margin_x(ui), right: crate::widgets::page_margin_x(ui), top: if compact {8}else{14}, bottom: if compact {10}else{20}, ..Default::default() })
         .show(ui, |ui| {
@@ -1054,11 +1142,14 @@ pub fn show(
                     let scope=ctl_text("所选网关运行态 · 凭据在本机管理", "Selected gateway runtime · credentials managed locally");
                     ui.label(RichText::new(if compact {ctl_text("网关运行态","Gateway runtime")}else{scope})
                         .small().color(palette.text_muted)).on_hover_text(scope);
-                    if outline_button(ui,ctl_text("凭据管理 / 添加导入","Credentials / add & import")).clicked() {
-                        match kui.enter_local_editor() {
-                            Ok(()) => (),
-                            Err(e) => { kui.note_local(Err(e)); }
-                        }
+                    if outline_button(ui,ctl_text("＋ 添加渠道（本机）","+ Add provider (local)")).clicked() {
+                        kui.open_runtime_local_add(true);
+                    }
+                    if outline_button(ui,ctl_text("＋ 添加密钥（本机）","+ Add keys (local)")).clicked() {
+                        kui.open_runtime_local_add(false);
+                    }
+                    if outline_button(ui,ctl_text("管理本机凭据","Manage local credentials")).clicked() {
+                        if let Err(e)=kui.enter_local_editor() { kui.note_local(Err(e)); }
                     }
                 });
                 ui.add_space(if compact {2.0}else{8.0});
@@ -1196,7 +1287,20 @@ pub fn show(
 
                 // ── 视图：分组（渠道分区）或列表（全渠道平铺表格）──
                 if kui.list_mode && ui.available_width() >= 670.0 {
-                    keys_table(ui, &visible, base, cmd_tx, act_tx, picker_tx, kui);
+                    if ui.available_width()<NARROW_KEY_TABLE_MIN {
+                        // All ten default columns remain reachable on a
+                        // narrower content pane; the horizontal scrollbar
+                        // is separate from the existing sticky vertical body.
+                        egui::ScrollArea::horizontal().id_salt("keys-table-horizontal")
+                            .auto_shrink([false,true])
+                            .scroll_bar_visibility(ScrollBarVisibility::AlwaysVisible)
+                            .show(ui,|ui|{
+                                ui.set_width(NARROW_KEY_TABLE_MIN);
+                                keys_table(ui,&visible,base,cmd_tx,act_tx,picker_tx,kui,14.0);
+                            });
+                    }else{
+                        keys_table(ui,&visible,base,cmd_tx,act_tx,picker_tx,kui,0.0);
+                    }
                 } else if n_prov == 0 {
                     ui.add_space(30.0);
                     ui.label(RichText::new(i18n::t("没有匹配的提供方")).color(palette.text_muted));
@@ -1334,6 +1438,22 @@ fn workbench_card(ui:&mut egui::Ui,compact:bool,add:impl FnOnce(&mut egui::Ui)) 
         .show(ui,|ui| {ui.set_width(ui.available_width());add(ui);});
 }
 
+// Compact bodies are bounded by their actual start in the clipped viewport,
+// not the unbounded available_height inside the outer ScrollArea. Round the
+// cap down to whole row pitches so the initial and final views fit rows.
+fn compact_body_height(ui:&egui::Ui,row_height:f32,count:usize,reserve:f32)->f32 {
+    let pitch=row_height+ui.spacing().item_spacing.y;
+    let budget=(ui.clip_rect().bottom()-ui.cursor().top()-reserve).max(pitch);
+    pitch*(budget/pitch).floor().max(1.0).min(count as f32)
+}
+
+// At intermediate wheel/drag offsets a boundary may intersect a row. Do
+// not expose a clipped mask/action/partial quota as if it were a complete
+// evidence row. The allocated row still contributes to scrolling.
+fn whole_row_visible(rect:egui::Rect,clip:egui::Rect)->bool {
+    rect.top()>=clip.top()-0.5 && rect.bottom()<=clip.bottom()+0.5
+}
+
 fn workbench_scroll(ui:&mut egui::Ui,id:egui::Id,max_height:f32,add:impl FnOnce(&mut egui::Ui)) {
     ui.scope_builder(egui::UiBuilder::new().id(id),|ui| {
         let mut scroll=crate::theme::readable_solid_scroll();
@@ -1431,8 +1551,8 @@ fn keys_empty_text(p: &ProviderView) -> String {
     }
     match (p.total_keys_reported, p.keys_reported) {
         (Some(0), true) => ctl_text(
-            "该渠道运行态暂无密钥。可从「凭据管理 / 添加导入」添加本机凭据；本机保存不代表网关已生效，需重新加载后确认。",
-            "No runtime keys for this provider. Open Credentials / add & import to add local credentials; confirm gateway application after reload.",
+            "该渠道运行态暂无密钥。可从「＋ 添加密钥（本机）」添加本机凭据；本机保存不代表网关已生效，需重新加载后确认。",
+            "No runtime keys for this provider. Use Add keys (local) to add local credentials; confirm gateway application after reload.",
         )
         .into(),
         // 明确报告总数 >0 但列表未返回：保留明确总数，不假零、不称暂无。
@@ -1502,6 +1622,14 @@ fn workbench_keys(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&str,
         ui.separator();
         if keys.is_empty() {
             ui.label(RichText::new(keys_empty_text(p)).small().color(palette.text_muted));
+            return;
+        }
+        // The broad, short grouped panel has room for its existing five
+        // information/action lanes, plus a separate four-axis quota line.
+        // Fixed-height compact rows are deliberate: no variable wrapping
+        // at the bottom edge. Keep the original wrap path in tighter widths.
+        if compact && compact_detail && ui.available_width()>=586.0 {
+            compact_group_rows(ui,p,keys,base,cmd_tx,act_tx,picker_tx,kui);
             return;
         }
         workbench_scroll(ui,egui::Id::new(("keys-workbench-keys",p.name.as_str())),max_height,|ui| {
@@ -1579,6 +1707,84 @@ fn workbench_keys(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&str,
                 });
             }
         });
+    });
+}
+
+// A short grouped viewport preserves a 20pt control lane and a separate
+// 15pt quota lane with a 1pt divider. Use explicit child rectangles so
+// virtual row spacing and the visible row budget agree even for long text.
+#[allow(clippy::too_many_arguments)]
+fn compact_group_rows(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&str,
+    cmd_tx:&Sender<Cmd>,act_tx:&Sender<Result<String,String>>,picker_tx:&Sender<PickerMsg>,
+    kui:&mut KeysUi) {
+    const ROW_H:f32=36.0;
+    const TOP_H:f32=20.0;
+    const GAP:f32=5.0;
+    let palette=theme::graphite::palette(ui.ctx());
+    ui.scope_builder(egui::UiBuilder::new().id(egui::Id::new(("keys-compact-group",p.name.as_str()))),|ui| {
+        let mut scroll=crate::theme::readable_solid_scroll();
+        scroll.bar_width=10.0;
+        ui.style_mut().spacing.scroll=scroll;
+        ui.spacing_mut().item_spacing.y=1.0;
+        let body_h=compact_body_height(ui,ROW_H,keys.len(),16.0);
+        // egui 0.34.3 expands the content clip by visual clip_rect_margin.
+        // Use the actual allocated body extent as an additional y boundary.
+        let visible_body=egui::Rect::from_min_max(
+            egui::pos2(ui.clip_rect().left(),ui.cursor().top()),
+            egui::pos2(ui.clip_rect().right(),ui.cursor().top()+body_h));
+        egui::ScrollArea::vertical().id_salt("compact-complete-rows")
+            .max_height(body_h).min_scrolled_height(0.0).auto_shrink([false,true])
+            .scroll_bar_visibility(ScrollBarVisibility::VisibleWhenNeeded)
+            .show_rows(ui,ROW_H,keys.len(),|ui,range| {
+                for idx in range {
+                    let k=keys[idx];
+                    let (rect,_)=ui.allocate_exact_size(egui::vec2(ui.available_width(),ROW_H),egui::Sense::hover());
+                    if !whole_row_visible(rect,ui.clip_rect().intersect(visible_body)) { continue; }
+                    let state=key_state_meta(kui,p,k);
+                    let selected=kui.workspace_key.as_deref()==Some(k.key_id.as_str())&&workspace_unique_key(keys,&k.key_id);
+                    if selected { ui.painter().rect_filled(rect,CornerRadius::same(6),palette.selected); }
+                    let width=(rect.width()-12.0).max(1.0);
+                    let widths=key_lane_widths(width,GAP,&[92.0,104.0,64.0,145.0,135.0],
+                        &[0.10,0.30,0.15,0.25,0.20]);
+                    let mut x=rect.left()+6.0;
+                    for (lane,w) in widths.into_iter().enumerate() {
+                        let cell=egui::Rect::from_min_size(egui::pos2(x,rect.top()),egui::vec2(w,TOP_H));
+                        x+=w+GAP;
+                        let layout=if lane==4 {egui::Layout::right_to_left(egui::Align::Center)}
+                            else {egui::Layout::left_to_right(egui::Align::Center)};
+                        let mut child=ui.new_child(egui::UiBuilder::new()
+                            .id_salt((idx,&k.key_id,lane)).max_rect(cell).layout(layout));
+                        child.set_clip_rect(ui.clip_rect().intersect(cell));
+                        child.spacing_mut().interact_size.y=TOP_H;
+                        child.spacing_mut().item_spacing=egui::vec2(GAP,1.0);
+                        child.spacing_mut().button_padding=egui::vec2(6.0,1.0);
+                        match lane {
+                            0=>workbench_key_choice(&mut child,kui,keys,p,k,&state.0,selected,true),
+                            1=>draw_key_state_cell(&mut child,&state),
+                            2=>key_error(&mut child,k),
+                            3=>{
+                                remaining_caption(&mut child,palette.text_muted);
+                                show_cooldown_inner(&mut child,kui,p,k,true);
+                            }
+                            _=>draw_key_controls(&mut child,p,k,&state.0,base,cmd_tx,act_tx,picker_tx,kui,false),
+                        }
+                    }
+                    let axis_width=(width-3.0*GAP).max(1.0)/4.0;
+                    for (axis,(label,used,limit)) in key_group_quota_axes(k).into_iter().enumerate() {
+                        let cell=egui::Rect::from_min_size(egui::pos2(
+                            rect.left()+6.0+(axis_width+GAP)*axis as f32,rect.top()+TOP_H+1.0),
+                            egui::vec2(axis_width,ROW_H-TOP_H-1.0));
+                        let mut child=ui.new_child(egui::UiBuilder::new()
+                            .id_salt((idx,&k.key_id,"quota",axis)).max_rect(cell)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)));
+                        child.set_clip_rect(ui.clip_rect().intersect(cell));
+                        child.spacing_mut().interact_size.y=ROW_H-TOP_H-1.0;
+                        let text=format!("{label} {}",used.map(fmt_num).unwrap_or_else(||"—".into()));
+                        child.add(egui::Label::new(RichText::new(text).monospace().small().color(palette.text_muted)).truncate())
+                            .on_hover_text(quota_axis_tooltip(label,used,limit));
+                    }
+                }
+            });
     });
 }
 
@@ -1699,6 +1905,7 @@ fn workbench_detail(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],kui:&mut K
             });
             ui.add_space(6.0);
             ui.small(ctl_text("配额范围未知：不推断独占或共享池，也不把使用量当上限。","Quota scope unknown: no exclusive/shared pool inference; usage is not a limit."));
+            ui.small(ctl_text("本版本尚无配额编辑入口。","Quota editing is not available in this version."));
         });
         ui.separator();
         // Fixed action footer outside the inspector scroll, with explicit local scope.
@@ -1723,8 +1930,16 @@ fn runtime_workspace(ui:&mut egui::Ui,visible:&[(&ProviderView,Vec<&KeyView>)],b
     // Short headers/rows reclaim 40 logical points of list viewport. This
     // bound depends on clip height, not scroll position, avoiding resize
     // feedback when the outer page scrolls.
-    let rows_h=(ui.clip_rect().height()-(if compact{210.0}else{250.0})).clamp(180.0,if compact{500.0}else{740.0});
-    let hint=rows_h+(if compact{110.0}else{160.0});
+    let (rows_h,hint)=if compact && width>=740.0 {
+        // Global compact header/filter already allocated. Bound the parallel
+        // rail by remaining visible height; the key body measures again
+        // after its own provider heading and actions.
+        let h=(ui.clip_rect().bottom()-ui.cursor().top()-12.0).max(100.0);
+        ((h-32.0).max(68.0),h)
+    } else {
+        let rows_h=(ui.clip_rect().height()-(if compact{210.0}else{250.0})).clamp(180.0,if compact{500.0}else{740.0});
+        (rows_h,rows_h+(if compact{110.0}else{160.0}))
+    };
     let middle=|ui:&mut egui::Ui,kui:&mut KeysUi| {
         let idx=workspace_provider_index(kui,visible);
         let (p,keys)=&visible[idx];
@@ -1990,6 +2205,10 @@ fn remaining_cooldown(k: &KeyView, runtime: Option<bool>, config: Option<bool>, 
 }
 
 fn show_cooldown(ui: &mut egui::Ui, kui: &KeysUi, p: &ProviderView, k: &KeyView) {
+    show_cooldown_inner(ui,kui,p,k,false);
+}
+
+fn show_cooldown_inner(ui:&mut egui::Ui,kui:&KeysUi,p:&ProviderView,k:&KeyView,compact:bool) {
     let palette = theme::graphite::palette(ui.ctx());
     let (disabled, config, _) = kui.key_display(&p.name, k);
     let text = if p.computed_status == "disabled" || p.status == "disabled" {
@@ -1997,14 +2216,19 @@ fn show_cooldown(ui: &mut egui::Ui, kui: &KeysUi, p: &ProviderView, k: &KeyView)
     } else {
         remaining_cooldown(k, disabled, config, chrono::Utc::now().timestamp().max(0) as u64)
     };
-    match text {
-        Some(0) => { ui.label(RichText::new(ctl_text("待网关确认", "Awaiting gateway")).small().color(palette.text_muted)); }
-        Some(secs) => {
+    let (label,color,mono)=match text {
+        Some(0)=>(ctl_text("待网关确认","Awaiting gateway").to_owned(),palette.text_muted,false),
+        Some(secs)=>{
             ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
-            ui.label(RichText::new(fmt_remaining(secs)).monospace().small().color(palette.amber));
+            (fmt_remaining(secs),palette.amber,true)
         }
-        None => { ui.label(RichText::new("—").small().color(palette.text_muted)); }
-    }
+        None=>("—".into(),palette.text_muted,false),
+    };
+    let rich=RichText::new(&label).small().color(color);
+    let rich=if mono {rich.monospace()}else{rich};
+    if compact {
+        ui.add(egui::Label::new(rich).truncate()).on_hover_text(label);
+    } else { ui.label(rich); }
 }
 
 fn quota_counters(k: &KeyView) -> String {
@@ -2177,6 +2401,7 @@ fn keys_table(
     act_tx: &Sender<Result<String, String>>,
     picker_tx: &Sender<PickerMsg>,
     kui: &mut KeysUi,
+    horizontal_footer:f32,
 ) {
     let palette = theme::graphite::palette(ui.ctx());
     use egui_extras::Column;
@@ -2241,7 +2466,7 @@ fn keys_table(
     // leaves a substantial empty right strip and expands the mask instead
     // of useful quota columns. The shared builder still permits resizing.
     let width=ui.available_width();
-    let cols_w:Vec<Column>=if width>=820.0 {
+    let cols_w:Vec<Column>=if width>=NARROW_KEY_TABLE_MIN {
         let (minimum,weight):(&[f32],&[f32])=if wide_detail {
             (&[105.0,82.0,85.0,55.0,55.0,55.0,65.0,44.0,76.0,64.0,50.0,112.0],
              &[0.10,0.02,0.10,0.14,0.14,0.14,0.14,0.03,0.06,0.05,0.03,0.05])
@@ -2263,9 +2488,21 @@ fn keys_table(
             .small().color(palette.text_muted));
     }
     let sort_idx = cols.iter().position(|c| c.1 == Some(sort));
-    let header_h = ui.spacing().interact_size.y + 8.0;
-    let max_h = ui.available_height().max(160.0);
-    let table = crate::widgets::data_table(ui, "keys_table", &cols_w, max_h);
+    let compact=ui.ctx().viewport_rect().height()<700.0;
+    if compact {
+        ui.spacing_mut().item_spacing.y=2.0;
+        ui.spacing_mut().interact_size.y=20.0;
+        ui.spacing_mut().button_padding.y=1.0;
+    }
+    let header_h = ui.spacing().interact_size.y + if compact {4.0}else{8.0};
+    let row_h=if compact {23.0}else{30.0};
+    let table=if compact {
+        let body_h=compact_body_height(ui,row_h,rows.len(),header_h+15.0+horizontal_footer);
+        crate::widgets::compact_data_table(ui,"keys_table",&cols_w,row_h,rows.len(),body_h)
+    } else {
+        let max_h=ui.available_height().max(160.0);
+        crate::widgets::data_table(ui,"keys_table",&cols_w,max_h)
+    };
 
     let mut sort_clicked: Option<KeysSort> = None;
     let table = table.header(header_h, |mut header| {
@@ -2294,21 +2531,23 @@ fn keys_table(
         }
     });
 
-    let row_h = 30.0;
     table.body(|body| {
         body.rows(row_h, rows.len(), |mut row| {
             let (p, k) = rows[row.index()];
             row.col(|ui| {
+                if compact&&!ui.is_sizing_pass()&&!whole_row_visible(ui.max_rect(),ui.clip_rect()) {return;}
                 ui.label(RichText::new(&p.name).size(12.5));
             });
             let state = key_state_meta(kui, p, k);
             row.col(|ui| {
+                if compact&&!ui.is_sizing_pass()&&!whole_row_visible(ui.max_rect(),ui.clip_rect()) {return;}
                 if key_detail_button(ui, k).clicked() { show_key_detail(kui, p, k, &state.0); }
             });
-            row.col(|ui| { draw_key_state_cell(ui, &state); });
+            row.col(|ui| { if !compact||ui.is_sizing_pass()||whole_row_visible(ui.max_rect(),ui.clip_rect()) {draw_key_state_cell(ui,&state);} });
             for (axis,counted,limit) in [("RPM",k.rpm_used,k.rpm_limit),("RPD",k.rpd_used,k.rpd_limit),
                 ("TPM",k.tpm_used,k.tpm_limit),("TPD",k.tpd_used,k.tpd_limit)] {
                 row.col(|ui| {
+                if compact&&!ui.is_sizing_pass()&&!whole_row_visible(ui.max_rect(),ui.clip_rect()) {return;}
                     let used=counted.map(fmt_num).unwrap_or_else(||"—".into());
                     let text=if wide_detail {
                         format!("{used} / {}",limit.map(fmt_num).unwrap_or_else(||"—".into()))
@@ -2319,6 +2558,7 @@ fn keys_table(
                 });
             }
             row.col(|ui| {
+                if compact&&!ui.is_sizing_pass()&&!whole_row_visible(ui.max_rect(),ui.clip_rect()) {return;}
                 match &k.tier {
                     Some(t) => {
                         let c = if t == "free" { palette.green } else { palette.amber };
@@ -2330,6 +2570,7 @@ fn keys_table(
                 }
             });
             row.col(|ui| {
+                if compact&&!ui.is_sizing_pass()&&!whole_row_visible(ui.max_rect(),ui.clip_rect()) {return;}
                 match k.next_probe_at {
                     Some(at) => {
                         ui.label(RichText::new(fmt_time(Some(at))).small().color(palette.text));
@@ -2340,13 +2581,15 @@ fn keys_table(
                 }
             });
             if wide_detail {
-                row.col(|ui| { key_error(ui,k); });
+                row.col(|ui| { if !compact||ui.is_sizing_pass()||whole_row_visible(ui.max_rect(),ui.clip_rect()) {key_error(ui,k);} });
                 row.col(|ui| {
+                if compact&&!ui.is_sizing_pass()&&!whole_row_visible(ui.max_rect(),ui.clip_rect()) {return;}
                     ui.label(RichText::new(kui.key_display(&p.name,k).2.map(fmt_num).unwrap_or_else(||"—".into()))
                         .monospace().small().color(palette.text));
                 });
             }
             row.col(|ui| {
+                if compact&&!ui.is_sizing_pass()&&!whole_row_visible(ui.max_rect(),ui.clip_rect()) {return;}
                 draw_key_controls(ui, p, k, &state.0, base, cmd_tx, act_tx, picker_tx, kui, true);
             });
         });
@@ -2948,6 +3191,169 @@ mod runtime_workbench_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn narrow_key_views_show_complete_dense_rows_and_scroll_to_last_key_without_partial_evidence() {
+        fn painted(shape:&egui::Shape,clip:Rect,label:&str,out:&mut Vec<Rect>) {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text()==label=>{
+                    let bounds=t.galley.rect.translate(t.pos.to_vec2());
+                    assert!(clip.expand(1.0).contains_rect(bounds)&&!t.galley.elided,
+                        "partial evidence {label} {bounds:?} outside {clip:?}");
+                    out.push(bounds);
+                }
+                egui::Shape::Vec(xs)=>for child in xs {painted(child,clip,label,out)},
+                _=>(),
+            }
+        }
+        fn evidence(shapes:&[egui::epaint::ClippedShape],label:&str)->Vec<Rect> {
+            let mut out=Vec::new();
+            for shape in shapes {painted(&shape.shape,shape.clip_rect,label,&mut out);}
+            out
+        }
+        for dark in [false,true] {
+            for list_mode in [true,false] {
+                let ctx=egui::Context::default();
+                crate::theme::apply_light(&ctx);
+                crate::theme::set_graphite(&ctx,dark);
+                let dense:Vec<KeyView>=(1..=20).map(|n| {
+                    let mut k=key(&format!("fp-dense-{n:03}"),&format!("••••D{n:03}"),Some(1000+n));
+                    k.tpm_used=Some(2000+n); k.rpd_used=Some(3000+n); k.tpd_used=Some(4000+n);
+                    k.rpm_limit=Some(9000); k.tpm_limit=None; k.rpd_limit=Some(0); k.tpd_limit=Some(8000);
+                    k
+                }).collect();
+                let snap=Snapshot{ok:true,providers:vec![ProviderView{
+                    name:"fixture-dense".into(),computed_status:"healthy".into(),total_keys:20,
+                    total_keys_reported:Some(20),keys_reported:true,keys:dense,..Default::default()
+                }],..Default::default()};
+                let mut state=KeysUi{list_mode,io:ConfigIo::new("fixture-only-local-config"),..Default::default()};
+                let (cmd,cmd_rx)=std::sync::mpsc::channel();
+                let (act,act_rx)=std::sync::mpsc::channel();
+                let (ex,_ex_rx)=std::sync::mpsc::channel();
+                let (copy,_copy_rx)=std::sync::mpsc::channel();
+                let (legacy,_legacy_rx)=std::sync::mpsc::channel();
+                let (picker,picker_rx)=std::sync::mpsc::channel();
+                let render=|state:&mut KeysUi,events|ctx.run_ui(egui::RawInput{
+                    screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(900.0,560.0))),
+                    events,..Default::default()
+                },|ui|show(ui,&snap,"fixture-only",false,&cmd,&act,&ex,&copy,&legacy,&picker,state));
+                let assert_rows=|shapes:&[egui::epaint::ClippedShape]| {
+                    let mut all=Vec::new();
+                    let actions=evidence(shapes,ctl_text("上次：启用","Last: enabled"));
+                    let menus=evidence(shapes,"···");
+                    for n in 1u64..=20 {
+                        let mask=evidence(shapes,&format!("••••D{n:03}"));
+                        let axes=[("RPM",1000+n),("TPM",2000+n),("RPD",3000+n),("TPD",4000+n)];
+                        let cells:Vec<_>=axes.into_iter().map(|(axis,used)|{
+                            let value=fmt_num(used);
+                            evidence(shapes,&if list_mode {value}else{format!("{axis} {value}")})
+                        }).collect();
+                        if mask.is_empty() {
+                            assert!(cells.iter().all(Vec::is_empty),"dangling quota for hidden row {n}");
+                            continue;
+                        }
+                        assert_eq!(mask.len(),1);
+                        assert!(cells.iter().all(|v|v.len()==1),"missing quota cell in row {n}");
+                        let bounds=mask[0];
+                        assert!(actions.iter().any(|action|
+                            (action.center().y-bounds.center().y).abs()<12.0&&action.left()>bounds.right()),
+                            "complete row {n} lacks visible action");
+                        assert!(menus.iter().any(|menu|
+                            (menu.center().y-bounds.center().y).abs()<12.0&&menu.left()>bounds.right()),
+                            "complete row {n} lacks visible action menu");
+                        all.push((n,bounds));
+                    }
+                    all
+                };
+                render(&mut state,Vec::new()); render(&mut state,Vec::new());
+                let first=render(&mut state,Vec::new());
+                let rows=assert_rows(&first.shapes);
+                let count=rows.len();
+                // Conservative minimums: the physical window remains a
+                // separate gate and measured counts are recorded by this test.
+                assert!(count>=(if list_mode{8}else{6}),"initial complete rows: list={list_mode},count={count}");
+                assert_eq!(rows.iter().map(|(n,_)|*n).collect::<Vec<_>>(),(1..=count as u64).collect::<Vec<_>>());
+                assert!(count<20);
+                eprintln!("900x560 measured complete initial rows list={list_mode} dark={dark}: {count}");
+                let first_mask=rows[0].1;
+                layout::text(&first.shapes,ctl_text("＋ 添加渠道（本机）","+ Add provider (local)"));
+                layout::text(&first.shapes,ctl_text("＋ 添加密钥（本机）","+ Add keys (local)"));
+                let wheel=|phase,delta|egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,
+                    delta,phase,modifiers:egui::Modifiers::NONE};
+                render(&mut state,vec![egui::Event::PointerMoved(first_mask.center()),
+                    wheel(egui::TouchPhase::Start,Vec2::ZERO),wheel(egui::TouchPhase::Move,Vec2::new(0.0,-4000.0))]);
+                render(&mut state,vec![wheel(egui::TouchPhase::End,Vec2::ZERO)]);
+                let last=render(&mut state,Vec::new());
+                let reached=assert_rows(&last.shapes);
+                assert_eq!(reached.last().map(|(n,_)|*n),Some(20),"last row must scroll into view completely");
+                let mask=reached.last().unwrap().1;
+                let menu=evidence(&last.shapes,"···").into_iter().find(|menu|
+                    (menu.center().y-mask.center().y).abs()<12.0&&menu.left()>mask.right())
+                    .expect("last row action menu").center();
+                let pointer=|pos,pressed|egui::Event::PointerButton{pos,pressed,
+                    button:egui::PointerButton::Primary,modifiers:egui::Modifiers::NONE};
+                render(&mut state,vec![egui::Event::PointerMoved(menu),pointer(menu,true)]);
+                render(&mut state,vec![pointer(menu,false)]);
+                let popup=render(&mut state,Vec::new());
+                let action=layout::text(&popup.shapes,i18n::t("详情")).center();
+                render(&mut state,vec![egui::Event::PointerMoved(action),pointer(action,true)]);
+                render(&mut state,vec![pointer(action,false)]);
+                let detail=state.detail.as_ref().expect("actual last-row action opens details");
+                assert_eq!(detail.masked,"••••D020");
+                assert_eq!((detail.rpm_used,detail.rpm_limit,detail.tpm_used,detail.tpm_limit,
+                    detail.rpd_used,detail.rpd_limit,detail.tpd_used,detail.tpd_limit),
+                    (Some(1020),Some(9000),Some(2020),None,Some(3020),Some(0),Some(4020),Some(8000)));
+                assert!(!detail.loading&&detail.data.is_none());
+                assert!(cmd_rx.try_recv().is_err()&&act_rx.try_recv().is_err()&&picker_rx.try_recv().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn narrower_flat_table_can_scroll_horizontally_to_actual_operation() {
+        let ctx=egui::Context::default();
+        crate::theme::apply_light(&ctx);
+        crate::theme::set_graphite(&ctx,true);
+        let snap=Snapshot{ok:true,providers:vec![ProviderView{
+            name:"fixture-narrow".into(),computed_status:"healthy".into(),total_keys:1,
+            total_keys_reported:Some(1),keys_reported:true,
+            keys:vec![key("fp-narrow","••••N001",Some(29))],..Default::default()
+        }],..Default::default()};
+        let mut state=KeysUi{list_mode:true,io:ConfigIo::new("fixture-only-local-config"),..Default::default()};
+        let (cmd,cmd_rx)=std::sync::mpsc::channel();
+        let (act,act_rx)=std::sync::mpsc::channel();
+        let (ex,_ex_rx)=std::sync::mpsc::channel();
+        let (copy,_copy_rx)=std::sync::mpsc::channel();
+        let (legacy,_legacy_rx)=std::sync::mpsc::channel();
+        let (picker,picker_rx)=std::sync::mpsc::channel();
+        let render=|state:&mut KeysUi,events|ctx.run_ui(egui::RawInput{
+            screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(760.0,560.0))),
+            events,..Default::default()
+        },|ui|show(ui,&snap,"fixture-only",false,&cmd,&act,&ex,&copy,&legacy,&picker,state));
+        render(&mut state,Vec::new()); render(&mut state,Vec::new());
+        let first=render(&mut state,Vec::new());
+        let pos=layout::text(&first.shapes,"••••N001").center();
+        let wheel=|phase,delta|egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,
+            delta,phase,modifiers:egui::Modifiers::NONE};
+        render(&mut state,vec![egui::Event::PointerMoved(pos),
+            wheel(egui::TouchPhase::Start,Vec2::ZERO),wheel(egui::TouchPhase::Move,Vec2::new(-800.0,0.0))]);
+        render(&mut state,vec![wheel(egui::TouchPhase::End,Vec2::ZERO)]);
+        let last=render(&mut state,Vec::new());
+        let operation=layout::text(&last.shapes,i18n::t("操作"));
+        let action=layout::text(&last.shapes,ctl_text("上次：启用","Last: enabled"));
+        assert!(operation.right()<760.0&&action.right()<760.0);
+        let menu=layout::text(&last.shapes,"···").center();
+        let pointer=|pos,pressed|egui::Event::PointerButton{pos,pressed,
+            button:egui::PointerButton::Primary,modifiers:egui::Modifiers::NONE};
+        render(&mut state,vec![egui::Event::PointerMoved(menu),pointer(menu,true)]);
+        render(&mut state,vec![pointer(menu,false)]);
+        let popup=render(&mut state,Vec::new());
+        let details=layout::text(&popup.shapes,i18n::t("详情")).center();
+        render(&mut state,vec![egui::Event::PointerMoved(details),pointer(details,true)]);
+        render(&mut state,vec![pointer(details,false)]);
+        assert_eq!(state.detail.as_ref().unwrap().masked,"••••N001");
+        assert!(cmd_rx.try_recv().is_err()&&act_rx.try_recv().is_err()&&picker_rx.try_recv().is_err());
     }
 
     #[test]

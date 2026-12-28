@@ -216,7 +216,11 @@ fn line_slot(ui:&mut Ui,r:Rect,name:&str,value:&str){
     text_slot(ui,Rect::from_min_max(Pos2::new(x,r.top()),r.max),value,10.5,TEXT,true,true);
     ui.interact(r,ui.id().with(("value",name,r.left().to_bits(),r.top().to_bits())),Sense::hover()).on_hover_text(format!("{name}: {value}"));
 }
-fn scroll_body(ui:&mut Ui,rect:Rect,id:&str,render:impl FnOnce(&mut Ui)){
+fn scroll_body(ui:&mut Ui,rect:Rect,id:&str,row_height:f32,render:impl FnOnce(&mut Ui)){
+    // Resting fixed-row viewports show integral rows only. Keep the
+    // sub-row remainder as card padding, not a clipped next line.
+    let full_rows=(rect.height()/row_height).floor().max(0.0);
+    let rect=Rect::from_min_size(rect.min,Vec2::new(rect.width(),full_rows*row_height));
     let mut child=ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(rect).layout(Layout::top_down(Align::Min)));
     child.set_clip_rect(ui.clip_rect().intersect(rect));child.spacing_mut().item_spacing.y=0.0;
     // Rank and diagnostic numbers are right-aligned. A floating thumb can
@@ -228,7 +232,8 @@ fn scroll_body(ui:&mut Ui,rect:Rect,id:&str,render:impl FnOnce(&mut Ui)){
     // tail permanently inaccessible even at the end of the scrollbar.
     egui::ScrollArea::vertical().id_salt(id).max_height(rect.height()).min_scrolled_height(0.0).auto_shrink([false,false]).show(&mut child,render);
 }
-fn kvline(ui:&mut Ui,title:&str,value:String){let (r,_)=ui.allocate_exact_size(Vec2::new(ui.available_width(),15.0),Sense::hover());line_slot(ui,r,title,&value);}
+const DIAGNOSTIC_ROW_HEIGHT:f32=15.0;
+fn kvline(ui:&mut Ui,title:&str,value:String){let (r,_)=ui.allocate_exact_size(Vec2::new(ui.available_width(),DIAGNOSTIC_ROW_HEIGHT),Sense::hover());line_slot(ui,r,title,&value);}
 fn chart(ui:&mut Ui,r:Rect,p:Option<&Period>,n:usize){
     let rows=p.map(|p|p.buckets(n)).unwrap_or_default();
     if rows.is_empty(){text_slot(ui,r,tr("尚无趋势数据","No trend data yet"),12.0,TEXT_MUTED,false,false);return}
@@ -250,7 +255,7 @@ fn chart(ui:&mut Ui,r:Rect,p:Option<&Period>,n:usize){
 }
 fn rank_panel(ui:&mut Ui,rect:Rect,id:&str,title:&str,scope:&str,row_height:f32,rows:Option<Vec<Rank>>){
     let body=panel(ui,rect,title,Some(scope));
-    scroll_body(ui,body,id,|ui|match rows{
+    scroll_body(ui,body,id,row_height,|ui|match rows{
         None=>{muted(ui,tr("未报告 / 未读取","Unreported / unread"));},Some(rows) if rows.is_empty()=>{muted(ui,tr("已返回空列表","Returned empty list"));},Some(rows)=>{
             let peak=rows.first().map(|r|r.value).unwrap_or(0).max(1);
             for (i,row) in rows.iter().enumerate(){let (mut r,_)=ui.allocate_exact_size(Vec2::new(ui.available_width(),row_height),Sense::hover());
@@ -390,8 +395,8 @@ pub(super) fn show(ui:&mut Ui,state:&mut AnalyticsUi,snap:&Snapshot,analytics:Op
     ui.interact(title_area,ui.id().with("classified-error-scope"),Sense::hover()).on_hover_text(tr(
         "分类错误按网关本地日期从今天减30天起，取提供方/模型/类别错误计数前50组小计；不同于上方所选周期用量账本。",
         "Classified errors: gateway local date from today minus 30 days, subtotal of the top 50 provider/model/category groups; distinct from the selected-period usage ledger above."));
-    scroll_body(ui,body,"overview-errors",|ui|{
-        if state.metadata_error.is_some(){muted(ui,if analytics.is_some(){tr("保留上次数据","Retained data")}else{tr("读取失败","Read failed")});}
+    scroll_body(ui,body,"overview-errors",DIAGNOSTIC_ROW_HEIGHT,|ui|{
+        if state.metadata_error.is_some(){kvline(ui,if analytics.is_some(){tr("保留上次数据","Retained data")}else{tr("读取失败","Read failed")},String::new());}
         if let Some(a)=analytics{
             // Core /admin/metadata sums get_error_summary(30), which limits
             // to the top 50 provider/model/category groups in model_errors;
@@ -401,12 +406,12 @@ pub(super) fn show(ui:&mut Ui,state:&mut AnalyticsUi,snap:&Snapshot,analytics:Op
             for (category,n) in &a.error_categories{kvline(ui,category,fmt_num(*n));}
         }else{muted(ui,tr("未知","Unknown"));}
     });
-    let body=panel(ui,lower[1],tr("延迟 · 实时样本","Latency · live samples"),None);scroll_body(ui,body,"overview-latency",|ui|{
+    let body=panel(ui,lower[1],tr("延迟 · 实时样本","Latency · live samples"),None);scroll_body(ui,body,"overview-latency",DIAGNOSTIC_ROW_HEIGHT,|ui|{
         kvline(ui,tr("首包P95","First data P95"),live.and_then(|p|p.sample_first_data_p95_ms).map(|ms|format!("{ms}ms")).unwrap_or_else(||NA.into()));
         kvline(ui,tr("有用输出P95","Useful output P95"),live.and_then(|p|p.sample_useful_first_p95_ms).map(|ms|format!("{ms}ms")).unwrap_or_else(||NA.into()));
         for title in [tr("首字P50","First token P50"),tr("总时长","Total duration"),"Tok/s",tr("慢请求","Slow requests")]{kvline(ui,title,NA.into());}
     });
-    let body=panel(ui,lower[2],tr("冷却 · 运行态","Cooldown · runtime"),None);scroll_body(ui,body,"overview-cooling",|ui|{
+    let body=panel(ui,lower[2],tr("冷却 · 运行态","Cooldown · runtime"),None);scroll_body(ui,body,"overview-cooling",DIAGNOSTIC_ROW_HEIGHT,|ui|{
         kvline(ui,tr("已知冷却Key","Known cooling keys"),cooling.0.clone());
         kvline(ui,tr("下次已知探测","Next known probe"),cooling.1.map(|t|format!("{}s",t.saturating_sub(now))).unwrap_or_else(||NA.into()));
         kvline(ui,tr("打开熔断器","Open breakers"),count(circuits.map(|rows|rows.iter().filter(|r|r.state=="open").count()as u64)));
@@ -488,6 +493,14 @@ mod tests {
             let activity=visible(tr("30天活动 · 灰色缺测","30d activity · grey missing")).unwrap().bounds;
             let active_cells:Vec<_>=rects.iter().filter(|(r,c,_)|r.top()>=activity.bottom()-2.0&&r.top()<activity.bottom()+16.0&&r.left()>=activity.left()-2.0&&r.width()<20.0&&r.height()>=8.0&&c.expand(0.5).contains_rect(*r)).collect();
             assert_eq!(active_cells.len(),30,"activity strip is not fully visible at {w}x{h}");
+            // No dangling partial label in a resting rank viewport.
+            for i in 0..14 {
+                for name in [format!("{} m{i:02} · p{i:02}",i+1),format!("{} p{i:02}",i+1),format!("{} p{i:02} · ••••K{i:03}",i+1)]{
+                    for t in text.iter().filter(|t|t.text==name&&t.clip.width()>0.0&&t.clip.height()>0.0&&t.clip.intersects(t.bounds)){
+                        assert!(t.clip.expand(0.5).contains_rect(t.bounds),"partial rank text at resting viewport: {name}, {w}x{h}");
+                    }
+                }
+            }
             // Assert actual name, value, and bar geometry for every required
             // row in all three lists. Count no clipped or truncated text.
             for i in 0..rows{let value=(900-i as u64).to_string();for name in [format!("{} m{i:02} · p{i:02}",i+1),format!("{} p{i:02}",i+1),format!("{} p{i:02} · ••••K{i:03}",i+1)]{
@@ -564,6 +577,15 @@ mod tests {
                 .find(|t|t.text==first[i]&&t.bounds.top()>initial_headers[i].bottom()&&t.clip.expand(0.5).contains_rect(t.bounds))
                 .map(|t|t.bounds);
             let initial_first:[Rect;3]=std::array::from_fn(|i|first_position(&initial,i).expect("first diagnostic row clipped"));
+            let second=["fixture-error-0",tr("有用输出P95","Useful output P95"),tr("下次已知探测","Next known probe")];
+            let third=["fixture-error-1",tr("首字P50","First token P50"),tr("打开熔断器","Open breakers")];
+            for i in 0..3 {
+                let second=visible(&initial,second[i]).expect("second complete diagnostic row missing");
+                assert!((second.center().y-initial_first[i].center().y-DIAGNOSTIC_ROW_HEIGHT).abs()<1.0,
+                    "diagnostic row pitch changed");
+                assert!(!initial.iter().any(|t|t.text==third[i]&&t.clip.width()>0.0&&t.clip.height()>0.0&&t.clip.intersects(t.bounds)),
+                    "dangling partial third diagnostic row: {}",third[i]);
+            }
             let wheel=|phase,delta|egui::Event::MouseWheel{
                 unit:egui::MouseWheelUnit::Point,delta,phase,modifiers:egui::Modifiers::NONE
             };

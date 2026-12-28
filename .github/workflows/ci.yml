@@ -22,21 +22,21 @@ jobs:
           EXPECTED_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $clean = 'fc210f916360b4879fbd93bb768d3b5a8739ae45'
-          $tree = '0b9f41b94d65931454f38a8fbc2c52177cafdfa6'
+          $clean = '3a14d42f59940555696141c7dce95f68d042da59'
+          $tree = '957c64655ad439ee14a8c98abf426412320673e9'
           $base = '3571844dede646dffe6bf2e8812fc31cada3361f'
-          $prior = '9500e919dbfe1776f0742a92d1c3b0777b5f5a3a'
-          $fixture = 'af8d280fa03ce020f77498decc72a5d7069869d2'
+          $prior = '54a0fd1f31cb50fc8e35e49ce4829e6e83a0cdf4'
+          $fixture = '934e6bf8e6901f9387b303ee6b57507b0625e1af'
           $head = (git rev-parse HEAD).Trim()
           if ($env:GITHUB_REPOSITORY -cne 'sdbzd/agent-harbor-console' -or $head -cne $env:EXPECTED_HEAD -or $env:EXPECTED_PR -cne '36' -or $env:EXPECTED_BASE_REF -cne 'stage/daily-usage-console-test-011-1' -or $env:EXPECTED_BASE_SHA -cne '0e2d681c3e6776332e45ff17ffed5d4c646c2383') { throw 'Unexpected exact PR identity' }
           if ($clean -cnotmatch '^[0-9a-f]{40}$' -or $tree -cnotmatch '^[0-9a-f]{40}$') { throw 'Missing clean identity' }
           if ((git rev-list --parents -n 1 HEAD).Trim() -cne "$head $prior $fixture") { throw 'Wrapper lineage' }
-          if ((git rev-list --parents -n 1 $clean).Trim() -cne "$clean $base" -or (git rev-parse "$clean^{tree}").Trim() -cne $tree -or (git rev-parse "$base^{tree}").Trim() -cne '726a7c0f6047c1e1a0d7e114a9a4beb32f370257') { throw 'Clean lineage' }
+          if ((git rev-list --parents -n 1 $clean).Trim() -cne "$clean fc210f916360b4879fbd93bb768d3b5a8739ae45" -or (git rev-list --parents -n 1 'fc210f916360b4879fbd93bb768d3b5a8739ae45').Trim() -cne "fc210f916360b4879fbd93bb768d3b5a8739ae45 $base" -or (git rev-parse "$clean^{tree}").Trim() -cne $tree -or (git rev-parse "$base^{tree}").Trim() -cne '726a7c0f6047c1e1a0d7e114a9a4beb32f370257') { throw 'Clean lineage' }
           if ((git rev-parse "$fixture^").Trim() -cne $clean) { throw 'Fixture parent mismatch' }
           $only = @(git diff --name-only --no-renames $fixture $head)
           if ($only.Count -ne 1 -or $only[0] -cne '.github/workflows/ci.yml') { throw 'Unexpected wrapper scope' }
           $expected = @{
-            'src/ui/analytics_page/overview.rs' = 'ba7e6d24eac6b1a973b72fb58f634cfb5262790f'
+            'src/ui/analytics_page/overview.rs' = 'ec1c13be741c28a18a107c72ddefc60e5de39453'
             'src/ui/keys_page.rs' = '451c3a32e6036efbb6f730af5cfe9f62638ad2fe'
             'src/ui/live_flow_page.rs' = 'e245afaf7a9ac6a8b0e0686aaf27bf701be3518f'
             'src/ui/models_page.rs' = '12a8ee84d70fc4677ece9d17b101089cb151ee85'
@@ -123,11 +123,11 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $head = (git rev-parse HEAD).Trim()
-          $product = 'fc210f916360b4879fbd93bb768d3b5a8739ae45'
-          $fixture = 'af8d280fa03ce020f77498decc72a5d7069869d2'
+          $product = '3a14d42f59940555696141c7dce95f68d042da59'
+          $fixture = '934e6bf8e6901f9387b303ee6b57507b0625e1af'
           $parents = @((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
-          if ($parents.Count -ne 3 -or $parents[1] -cne '9500e919dbfe1776f0742a92d1c3b0777b5f5a3a' -or $parents[2] -cne $fixture -or $head -cne '${{ github.event.pull_request.head.sha }}') { throw 'Wrapper lineage mismatch' }
-          if ((git rev-parse "$fixture^").Trim() -cne $product -or (git rev-parse "$fixture^{tree}").Trim() -cne '78c10a53a498c03ec217e0b7f45439feea57fff1' -or (git rev-parse "$product^{tree}").Trim() -cne '0b9f41b94d65931454f38a8fbc2c52177cafdfa6') { throw 'Fixture lineage mismatch' }
+          if ($parents.Count -ne 3 -or $parents[1] -cne '54a0fd1f31cb50fc8e35e49ce4829e6e83a0cdf4' -or $parents[2] -cne $fixture -or $head -cne '${{ github.event.pull_request.head.sha }}') { throw 'Wrapper lineage mismatch' }
+          if ((git rev-parse "$fixture^").Trim() -cne $product -or (git rev-parse "$fixture^{tree}").Trim() -cne 'bafe785ae0dff898fe6b7f061874947c446c5dca' -or (git rev-parse "$product^{tree}").Trim() -cne '957c64655ad439ee14a8c98abf426412320673e9') { throw 'Fixture lineage mismatch' }
           if ($env:GITHUB_REPOSITORY -cne 'sdbzd/agent-harbor-console' -or '${{ github.event.pull_request.number }}' -cne '36' -or '${{ github.event.pull_request.base.ref }}' -cne 'stage/daily-usage-console-test-011-1' -or '${{ github.event.pull_request.base.sha }}' -cne '0e2d681c3e6776332e45ff17ffed5d4c646c2383') { throw 'Unexpected exact PR identity' }
           $only = @(git diff --name-only --no-renames $fixture $head)
           if ($only.Count -ne 1 -or $only[0] -cne '.github/workflows/ci.yml') { throw 'Unexpected wrapper scope' }
@@ -137,7 +137,7 @@ jobs:
             'src/fixture_capture.rs' = '11c5171f259e857acbbde733723981cb0dc5b125'
             'src/main.rs' = '5db2957f41368cfdcacda0330888e8fdc601dbc1'
             'src/ui/analytics_page.rs' = 'dace83481aeb1dd942fc1026dce41cb3d824f13b'
-            'src/ui/analytics_page/overview.rs' = 'f92333cfca658065cb32e9c4a9c42063d6f822c7'
+            'src/ui/analytics_page/overview.rs' = '1eedf638901fab60483edd9551297c155e1715da'
             'src/ui/context_inspector.rs' = '0e2f4b405f2efda6deee5b922e821f47f0a4857e'
             'src/ui/dialogs.rs' = '10e136b75d5fc5f713ea64a512312d1db6bed5bd'
             'src/ui/keys_page.rs' = '470838fc729e66bd8b92e5549a861373a8124b5b'

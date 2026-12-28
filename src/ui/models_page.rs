@@ -741,22 +741,19 @@ fn model_filter_buttons(ui:&mut Ui,mui:&mut ModelsUi,labels:&[&str]) {
     }
 }
 fn model_filter_bar(ui:&mut Ui,mui:&mut ModelsUi,providers:&[String],labels:&[&str],count:&str,compact:bool) {
-    if compact {
-        // One true wrapped lane: each control appears once with its native
-        // hit area. Longer translations/counts wrap rather than overlap.
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x=5.0;
-            model_filter_controls(ui,mui,providers,true);
-            model_filter_buttons(ui,mui,labels);
-            model_muted(ui,count);
-        });
-    } else {
-        ui.horizontal_wrapped(|ui| {
-            model_filter_controls(ui,mui,providers,false);
-            model_muted(ui,count);
-        });
-        ui.horizontal_wrapped(|ui| model_filter_buttons(ui,mui,labels));
-    }
+    // Keep the count in a separate measured lane from segmented buttons.
+    // A wrapped label at the end of the same row can paint into a preceding
+    // segment (real C60 Windows paint regression). Neither lane nests an
+    // RTL/remaining-width child; long translations can wrap independently.
+    ui.horizontal_wrapped(|ui| {
+        if compact {ui.spacing_mut().item_spacing.x=5.0;}
+        model_filter_controls(ui,mui,providers,compact);
+        model_muted(ui,count);
+    });
+    ui.horizontal_wrapped(|ui| {
+        if compact {ui.spacing_mut().item_spacing.x=5.0;}
+        model_filter_buttons(ui,mui,labels);
+    });
 }
 
 /// Unknown or ambiguous identities show a passive dash, never a fake switch.
@@ -1061,7 +1058,7 @@ fn show_deployments(
             model_muted(ui, ctl_text("运行态目录未确认或已过期，启停暂不可操作，请刷新。",
                 "Runtime catalog unverified or stale. Refresh before changing allowlist status."));
         }
-        ui.add_space(if compact{4.0}else{12.0});
+        ui.add_space(if compact{1.0}else{12.0});
 
         // ── 统计卡：`ui.columns` 等宽分栏，宽度交给 egui 算，不手算像素 ──
         // 【准确显示 · 勿回退】这里**不能**把逐行的 `available_keys` 求和。
@@ -1097,7 +1094,7 @@ fn show_deployments(
                 }
             });
         });
-        ui.add_space(if compact{4.0}else{12.0});
+        ui.add_space(if compact{1.0}else{12.0});
 
         // File state is valid only for the explicitly matched local target.
         if let Some(exclude) = exclude {
@@ -1114,7 +1111,7 @@ fn show_deployments(
                 "Auto configuration unverified: start and manage the matching local Core with Console, then refresh.",
             )).color(model_ink(ui,AMBER))).on_hover_text(exclude_error.unwrap_or(""));
         }
-        ui.add_space(if compact{3.0}else{8.0});
+        ui.add_space(if compact{1.0}else{8.0});
 
         if let Some((provider, model, expected_excluded)) = mui.auto_file_confirmation.clone() {
             let entry = format!("{provider}/{model}");
@@ -1221,7 +1218,7 @@ fn show_deployments(
             };
             if compact { ui.collapsing(i18n::t("评分策略"),strategy_summary); }
             else { strategy_summary(ui); }
-            ui.add_space(if compact{4.0}else{12.0});
+            ui.add_space(if compact{1.0}else{12.0});
         }
 
         // ── 筛选 + 搜索 + 提供方下拉 ──
@@ -1237,7 +1234,7 @@ fn show_deployments(
         let refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
         let count=i18n::tf("{} 个提供方 · 显示 {} / {} 条", &[&n_prov,&rows.len(),&models.len()]);
         model_card(ui,compact, |ui| model_filter_bar(ui,mui,&providers,&refs,&count,compact));
-        ui.add_space(if compact{3.0}else{8.0});
+        ui.add_space(if compact{1.0}else{8.0});
 
         if let Some(e) = err {
             Frame::new()
@@ -1252,7 +1249,7 @@ fn show_deployments(
                             .color(model_ink(ui,RED)),
                     );
                 });
-            ui.add_space(if compact{3.0}else{8.0});
+            ui.add_space(if compact{1.0}else{8.0});
         }
 
         if rows.is_empty() {
@@ -2013,7 +2010,8 @@ mod auto_file_row_tests {
                 let rects=labels.iter().map(|label|layout::text_in(&frame.shapes,label,Some(panel))).collect::<Vec<_>>();
                 for (i,rect) in rects.iter().enumerate() {
                     layout::in_card(panel,*rect);
-                    assert!(!count_bounds.intersects(*rect),"count/filter labels overlap");
+                    assert!(!count_bounds.intersects(*rect),"count/filter labels overlap at {width}x{height}: {count_bounds:?} vs {rect:?}");
+                    assert!(count_bounds.bottom()<=rect.top()+1.0,"count must precede segment lane: {count_bounds:?} vs {rect:?}");
                     for previous in &rects[..i] { assert!(!rect.intersects(*previous),"filter labels overlap"); }
                 }
                 let summary_label=ctl_text("返回部署","Returned deployments");

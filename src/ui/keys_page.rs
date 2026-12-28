@@ -1752,8 +1752,13 @@ fn compact_group_rows(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&st
                         x+=w+GAP;
                         let layout=if lane==4 {egui::Layout::right_to_left(egui::Align::Center)}
                             else {egui::Layout::left_to_right(egui::Align::Center)};
+                        // A virtualized row can enter/leave the paint range
+                        // between frames. id_salt alone still mixes the
+                        // parent's sequential allocation into widget IDs.
+                        // Anchor every lane to the actual provider/key/row.
+                        let lane_id=ui.id().with(("compact-group-lane",&p.name,&k.key_id,idx,lane));
                         let mut child=ui.new_child(egui::UiBuilder::new()
-                            .id_salt((idx,&k.key_id,lane)).max_rect(cell).layout(layout));
+                            .id(lane_id).max_rect(cell).layout(layout));
                         child.set_clip_rect(ui.clip_rect().intersect(cell));
                         child.spacing_mut().interact_size.y=TOP_H;
                         child.spacing_mut().item_spacing=egui::vec2(GAP,1.0);
@@ -1774,8 +1779,9 @@ fn compact_group_rows(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&st
                         let cell=egui::Rect::from_min_size(egui::pos2(
                             rect.left()+6.0+(axis_width+GAP)*axis as f32,rect.top()+TOP_H+1.0),
                             egui::vec2(axis_width,ROW_H-TOP_H-1.0));
+                        let quota_id=ui.id().with(("compact-group-quota",&p.name,&k.key_id,idx,axis));
                         let mut child=ui.new_child(egui::UiBuilder::new()
-                            .id_salt((idx,&k.key_id,"quota",axis)).max_rect(cell)
+                            .id(quota_id).max_rect(cell)
                             .layout(egui::Layout::left_to_right(egui::Align::Center)));
                         child.set_clip_rect(ui.clip_rect().intersect(cell));
                         child.spacing_mut().interact_size.y=ROW_H-TOP_H-1.0;
@@ -2533,7 +2539,8 @@ fn keys_table(
 
     table.body(|body| {
         body.rows(row_h, rows.len(), |mut row| {
-            let (p, k) = rows[row.index()];
+            let row_idx=row.index();
+            let (p, k) = rows[row_idx];
             row.col(|ui| {
                 if compact&&!ui.is_sizing_pass()&&!whole_row_visible(ui.max_rect(),ui.clip_rect()) {return;}
                 ui.label(RichText::new(&p.name).size(12.5));
@@ -2541,7 +2548,13 @@ fn keys_table(
             let state = key_state_meta(kui, p, k);
             row.col(|ui| {
                 if compact&&!ui.is_sizing_pass()&&!whole_row_visible(ui.max_rect(),ui.clip_rect()) {return;}
-                if key_detail_button(ui, k).clicked() { show_key_detail(kui, p, k, &state.0); }
+                // The table's internal child ID also includes the varying
+                // sequential visible-row allocation. Scope interaction to
+                // the exact row identity, so scrolling can't lose the click.
+                let id=ui.id().with(("flat-key-id",&p.name,&k.key_id,row_idx));
+                ui.scope_builder(egui::UiBuilder::new().id(id),|ui|{
+                    if key_detail_button(ui, k).clicked() { show_key_detail(kui, p, k, &state.0); }
+                });
             });
             row.col(|ui| { if !compact||ui.is_sizing_pass()||whole_row_visible(ui.max_rect(),ui.clip_rect()) {draw_key_state_cell(ui,&state);} });
             for (axis,counted,limit) in [("RPM",k.rpm_used,k.rpm_limit),("RPD",k.rpd_used,k.rpd_limit),
@@ -2590,7 +2603,10 @@ fn keys_table(
             }
             row.col(|ui| {
                 if compact&&!ui.is_sizing_pass()&&!whole_row_visible(ui.max_rect(),ui.clip_rect()) {return;}
-                draw_key_controls(ui, p, k, &state.0, base, cmd_tx, act_tx, picker_tx, kui, true);
+                let id=ui.id().with(("flat-key-actions",&p.name,&k.key_id,row_idx));
+                ui.scope_builder(egui::UiBuilder::new().id(id),|ui|{
+                    draw_key_controls(ui, p, k, &state.0, base, cmd_tx, act_tx, picker_tx, kui, true);
+                });
             });
         });
     });
@@ -3284,7 +3300,10 @@ mod runtime_workbench_tests {
                 render(&mut state,vec![egui::Event::PointerMoved(first_mask.center()),
                     wheel(egui::TouchPhase::Start,Vec2::ZERO),wheel(egui::TouchPhase::Move,Vec2::new(0.0,-4000.0))]);
                 render(&mut state,vec![wheel(egui::TouchPhase::End,Vec2::ZERO)]);
+                for _ in 0..12 {render(&mut state,Vec::new());}
+                let previous=render(&mut state,Vec::new());
                 let last=render(&mut state,Vec::new());
+                assert_eq!(assert_rows(&previous.shapes),assert_rows(&last.shapes),"virtual row geometry still moving before click");
                 let reached=assert_rows(&last.shapes);
                 assert_eq!(reached.last().map(|(n,_)|*n),Some(20),"last row must scroll into view completely");
                 let mask=reached.last().unwrap().1;
@@ -3424,8 +3443,11 @@ mod runtime_workbench_tests {
             render(&mut state,vec![egui::Event::PointerMoved(first_mask.center()),
                 wheel(egui::TouchPhase::Start,Vec2::ZERO),wheel(egui::TouchPhase::Move,Vec2::new(0.0,-2000.0))]);
             render(&mut state,vec![wheel(egui::TouchPhase::End,Vec2::ZERO)]);
+            for _ in 0..12 {render(&mut state,Vec::new());}
+            let previous=render(&mut state,Vec::new());
             let last=render(&mut state,Vec::new());
             let mask=layout::text(&last.shapes,"••••K014");
+            assert_eq!(layout::text(&previous.shapes,"••••K014"),mask,"virtual row geometry still moving before click");
             layout::text(&last.shapes,"RPM 14");
             layout::text(&last.shapes,"TPM 1,400");
             layout::text(&last.shapes,"RPD 140");

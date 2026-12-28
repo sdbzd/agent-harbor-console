@@ -222,7 +222,11 @@ fn scroll_body(ui:&mut Ui,rect:Rect,id:&str,render:impl FnOnce(&mut Ui)){
     // Rank and diagnostic numbers are right-aligned. A floating thumb can
     // cover their last digit; use an allocated scrollbar lane instead.
     child.style_mut().spacing.scroll=crate::theme::readable_solid_scroll();
-    egui::ScrollArea::vertical().id_salt(id).max_height(rect.height()).auto_shrink([false,false]).show(&mut child,render);
+    // egui defaults to 64px minimum scrolled height. The 900px
+    // diagnostic bodies are smaller than that after their headers; its
+    // internal scroll range otherwise extends past our clip, making the
+    // tail permanently inaccessible even at the end of the scrollbar.
+    egui::ScrollArea::vertical().id_salt(id).max_height(rect.height()).min_scrolled_height(0.0).auto_shrink([false,false]).show(&mut child,render);
 }
 fn kvline(ui:&mut Ui,title:&str,value:String){let (r,_)=ui.allocate_exact_size(Vec2::new(ui.available_width(),15.0),Sense::hover());line_slot(ui,r,title,&value);}
 fn chart(ui:&mut Ui,r:Rect,p:Option<&Period>,n:usize){
@@ -570,6 +574,9 @@ mod tests {
                 let _=render(&mut state,vec![wheel(egui::TouchPhase::Start,Vec2::ZERO),
                     wheel(egui::TouchPhase::Move,Vec2::new(0.0,-2000.0))]);
                 let _=render(&mut state,vec![wheel(egui::TouchPhase::End,Vec2::ZERO)]);
+                // Let native scroll animation and hit-test state settle,
+                // as in the existing reliability real-pointer regression.
+                for _ in 0..12 {let _=render(&mut state,vec![]);}
                 let result=render(&mut state,vec![]);
                 assert!(visible(&result,last[i]).is_some(),"last diagnostic row unreachable: {}",last[i]);
                 assert_eq!(visible(&result,tr("趋势","Trend")),Some(top),"overview page scrolled");

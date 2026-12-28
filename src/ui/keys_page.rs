@@ -2,6 +2,8 @@ use crate::kernel::i18n;
 use crate::config_io::{ConfigIo, Target};
 use crate::dialogs::{DeleteKey, EditKey, ExportState, KeyDetail};
 use crate::gateway::{Cmd, GatePersistence, KeyView, ProviderView, Snapshot};
+use crate::kernel::gateway::key_quota::QuotaTarget;
+use crate::ui::key_quota_workspace::{self, QuotaWorkspace};
 use crate::theme::{self, graphite::{AMBER, GREEN, PRIMARY, RED, TEXT_MUTED}};
 use crate::widgets::{confirmed_switch_sized, fmt_num, switch_sized};
 use egui::containers::scroll_area::ScrollBarVisibility;
@@ -30,6 +32,8 @@ pub struct KeysUi {
     // Runtime-only visual selection. Never identify a key by displayed suffix.
     workspace_provider: Option<String>,
     workspace_key: Option<String>,
+    pub(crate) quota: QuotaWorkspace,
+    quota_origin: Option<String>,
     /// 渠道级启停 —— `config.yaml` 的 `providers.<name>.enabled`
     pub prov_enabled: HashMap<String, bool>,
     /// key 级停用 —— `config.yaml` 的 `providers.<name>.disabled_keys`（存指纹）
@@ -131,6 +135,8 @@ impl Default for KeysUi {
             open: HashMap::new(),
             workspace_provider: None,
             workspace_key: None,
+            quota: QuotaWorkspace::default(),
+            quota_origin: None,
             prov_enabled: HashMap::new(),
             key_disabled: HashMap::new(),
             configured_keys: HashMap::new(),
@@ -168,6 +174,7 @@ impl Default for KeysUi {
 
 impl KeysUi {
     pub fn focus_provider(&mut self, name: &str) {
+        self.close_quota_scope();
         self.search = name.to_string();
         self.filter = 0;
         self.open.insert(name.to_string(), true);
@@ -187,7 +194,20 @@ impl KeysUi {
         self.adding = None; self.add_provider = None; self.edit_provider = None; self.editing = None; self.delete_confirm = None;
         self.draft_revision = None;
     }
+    pub(crate) fn close_quota_scope(&mut self) {
+        self.quota.close();
+        self.quota_origin=None;
+        if let Some(detail)=&mut self.detail {detail.quota_target=None;}
+    }
+    pub(crate) fn quota_target_for(&self,snap:&Snapshot,provider:&str,id:&str)->Option<QuotaTarget> {
+        if self.local_editor_active(){return None;}
+        key_quota_workspace::exact_target(snap,self.quota_origin.as_deref()?,provider,id,self.key_runtime_accessible)
+    }
+    pub(crate) fn quota_target_current(&self,snap:&Snapshot,target:&QuotaTarget)->bool {
+        self.quota_target_for(snap,target.provider(),target.fingerprint()).as_ref()==Some(target)
+    }
     fn clear_scoped_dialogs(&mut self) {
+        self.close_quota_scope();
         self.clear_file_drafts();
         self.detail = None; self.exporting = None; self.picker = None;
         self.workspace_provider=None; self.workspace_key=None;
@@ -1090,12 +1110,18 @@ pub fn show(
     kui: &mut KeysUi,
 ) {
     if kui.local_editor_active() {
+        kui.close_quota_scope();
         kui.key_runtime_accessible=false;
         local_editor(ui,kui);
         return;
     }
     let palette = theme::graphite::palette(ui.ctx());
     kui.key_runtime_accessible = runtime_accessible;
+    let origin=(runtime_accessible && snap.ok).then(||base.to_string());
+    if kui.quota_origin!=origin {
+        kui.close_quota_scope();
+        kui.quota_origin=origin;
+    }
     // Selected gateway only; never read or merge local files into runtime rows.
     let mut all: Vec<ProviderView> = snap.providers.clone();
     all.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1118,6 +1144,13 @@ pub fn show(
         })
         .filter(|(p, keys)| q.is_empty() || !keys.is_empty() || p.name.to_lowercase().contains(&q))
         .collect();
+    // Revalidate on every management snapshot, including duplicate identity
+    // hidden by filters, and retire the modal if its row disappears.
+    if let Some(target)=kui.quota.target().cloned() {
+        let still_visible=visible.iter().any(|(p,keys)|p.name==target.provider() &&
+            keys.iter().any(|k|k.key_id==target.fingerprint()));
+        if !still_visible || !kui.quota_target_current(snap,&target) {kui.quota.close();}
+    }
     let n_prov = visible.len();
     let n_keys: usize = visible.iter().map(|(_, ks)| ks.len()).sum();
 
@@ -1270,6 +1303,7 @@ pub fn show(
                             let picked = segmented_flat(ui, &[i18n::t("分组"), i18n::t("列表")], idx);
                             let want_list = picked == 1;
                             if want_list != kui.list_mode {
+                                kui.quota.close();
                                 kui.list_mode = want_list;
                                 if let Err(e) = crate::kernel::store::settings::save_keys_list_mode(want_list) {
                                     kui.io_error = Some(e.to_string());
@@ -1306,7 +1340,7 @@ pub fn show(
                     ui.add_space(30.0);
                     ui.label(RichText::new(i18n::t("没有匹配的提供方")).color(palette.text_muted));
                 } else if !kui.list_mode {
-                    runtime_workspace(ui,&visible,base,cmd_tx,act_tx,picker_tx,kui,compact);
+                    runtime_workspace(ui,snap,&visible,base,cmd_tx,act_tx,picker_tx,kui,compact);
                 } else {
                     // Preserve the legacy compact grouped fallback for flat
                     // list preference in an exceptionally narrow window.
@@ -1407,9 +1441,11 @@ fn workspace_provider_index(kui:&mut KeysUi, visible:&[(&ProviderView,Vec<&KeyVi
     let selected=kui.workspace_provider.as_deref()
         .and_then(|name|visible.iter().position(|(p,_)|p.name==name)).unwrap_or(0);
     let Some((p,_))=visible.get(selected) else {
+        kui.quota.close();
         kui.workspace_provider=None; kui.workspace_key=None; return 0;
     };
     if kui.workspace_provider.as_deref()!=Some(p.name.as_str()) {
+        kui.quota.close();
         kui.workspace_provider=Some(p.name.clone()); kui.workspace_key=None;
     }
     selected
@@ -1426,7 +1462,9 @@ fn workspace_current_key<'a>(kui:&mut KeysUi,keys:&[&'a KeyView])->Option<&'a Ke
     let selected=kui.workspace_key.as_deref()
         .and_then(|id|keys.iter().copied().find(|k|k.key_id==id&&usable(k)));
     let current=selected.or_else(||keys.iter().copied().find(|k|usable(k)));
-    kui.workspace_key=current.map(|k|k.key_id.clone());
+    let next=current.map(|k|k.key_id.clone());
+    if kui.workspace_key!=next {kui.quota.close();}
+    kui.workspace_key=next;
     current
 }
 
@@ -1508,6 +1546,7 @@ fn workbench_provider_rail(ui:&mut egui::Ui,visible:&[(&ProviderView,Vec<&KeyVie
         }
         let select=|kui:&mut KeysUi,p:&ProviderView|{
             if kui.workspace_provider.as_deref()!=Some(p.name.as_str()) {
+                kui.quota.close();
                 kui.workspace_provider=Some(p.name.clone()); kui.workspace_key=None;
             }
         };
@@ -1849,6 +1888,7 @@ fn workbench_key_choice(ui:&mut egui::Ui,kui:&mut KeysUi,keys:&[&KeyView],p:&Pro
     #[cfg(test)] log_virtual_key_hit(ui,k,"group-choice",&response);
     if response.clicked() {
         if workspace_unique_key(keys,&k.key_id) {
+            if kui.workspace_key.as_deref()!=Some(k.key_id.as_str()){kui.quota.close();}
             kui.workspace_key=Some(k.key_id.clone());
             if compact_detail {show_key_detail(kui,p,k,status);}
         } else {show_key_detail(kui,p,k,status);}
@@ -1901,7 +1941,7 @@ fn quota_axis_tooltip(axis:&str,used:Option<u64>,limit:Option<u64>)->String {
         ctl_text("运行态有效上限","Effective runtime limit"),fmt(limit))
 }
 
-fn workbench_detail(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],kui:&mut KeysUi,max_height:f32) {
+fn workbench_detail(ui:&mut egui::Ui,snap:&Snapshot,p:&ProviderView,keys:&[&KeyView],kui:&mut KeysUi,max_height:f32) {
     let palette=theme::graphite::palette(ui.ctx());
     let Some(k)=workspace_current_key(kui,keys) else { return; };
     // Separate runtime inspector. Never select a local mutation target by
@@ -1942,11 +1982,16 @@ fn workbench_detail(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],kui:&mut K
             });
             ui.add_space(6.0);
             ui.small(ctl_text("配额范围未知：不推断独占或共享池，也不把使用量当上限。","Quota scope unknown: no exclusive/shared pool inference; usage is not a limit."));
-            ui.small(ctl_text("本版本尚无配额编辑入口。","Quota editing is not available in this version."));
+            ui.small(ctl_text("从下方管理接口读取独立配额证据。","Read independent quota evidence from the management endpoint below."));
         });
         ui.separator();
         // Fixed action footer outside the inspector scroll, with explicit local scope.
         ui.horizontal_wrapped(|ui| {
+            let target=kui.quota_target_for(snap,&p.name,&k.key_id);
+            let can_open=target.is_some()&&!kui.quota.busy();
+            if ui.add_enabled_ui(can_open,|ui|outline_button(ui,ctl_text("配额策略","Quota policy"))).inner.clicked(){
+                if let Some(target)=target{let _=kui.quota.open(target,ui.ctx());}
+            }
             if outline_button(ui,ctl_text("管理本机凭据","Manage local credentials")).clicked() {
                 if let Err(e)=kui.enter_local_editor(){kui.note_local(Err(e));}
             }
@@ -1957,7 +2002,7 @@ fn workbench_detail(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],kui:&mut K
 
 
 #[allow(clippy::too_many_arguments)]
-fn runtime_workspace(ui:&mut egui::Ui,visible:&[(&ProviderView,Vec<&KeyView>)],base:&str,
+fn runtime_workspace(ui:&mut egui::Ui,snap:&Snapshot,visible:&[(&ProviderView,Vec<&KeyView>)],base:&str,
     cmd_tx:&Sender<Cmd>,act_tx:&Sender<Result<String,String>>,picker_tx:&Sender<PickerMsg>,kui:&mut KeysUi,compact:bool) {
     if visible.is_empty(){return;}
     workspace_provider_index(kui,visible);
@@ -1999,7 +2044,7 @@ fn runtime_workspace(ui:&mut egui::Ui,visible:&[(&ProviderView,Vec<&KeyView>)],b
                 let idx=workspace_provider_index(kui,visible);
                 let (p,keys)=&visible[idx];
                 if workspace_current_key(kui,keys).is_some() {
-                    workbench_detail(ui,p,keys,kui,rows_h);
+                    workbench_detail(ui,snap,p,keys,kui,rows_h);
                 } else {
                     workbench_card(ui,false,|ui| {
                         ui.strong(i18n::t("密钥详情"));
@@ -2297,12 +2342,19 @@ fn key_detail_button(ui: &mut egui::Ui, k: &KeyView) -> egui::Response {
 }
 
 fn show_key_detail(kui: &mut KeysUi, p: &ProviderView, k: &KeyView, word: &str) {
+    // New detail selection retires any old editor, including in-flight results.
+    kui.quota.close();
+    // Capture the exact runtime identity, never a masked suffix. The full
+    // current snapshot is rechecked when the user clicks Quota policy.
+    let quota_target=if kui.local_editor_active()||!kui.key_runtime_accessible||k.status=="pending_config"{None}
+        else{kui.quota_origin.as_deref().and_then(|base|QuotaTarget::new(base,&p.name,&k.key_id).ok())};
     // The older per-key GET returns plaintext. No request is made here.
     let (disabled,config,in_flight)=kui.key_display(&p.name,k);
     let cooldown_at_open=if p.computed_status=="disabled" || p.status=="disabled" {None} else {
         remaining_cooldown(k,disabled,config,chrono::Utc::now().timestamp().max(0) as u64)
     };
     kui.detail = Some(KeyDetail {
+        quota_target,
         provider: p.name.clone(),
         masked: key_mask_for_display(&k.masked),
         status_word: word.to_string(),
@@ -3064,6 +3116,71 @@ mod runtime_workbench_tests {
         };
         let text = keys_empty_text(&mismatch);
         assert!(text.contains("已返回 2 条") && text.contains("报告共 5 把") && text.contains("不一致"), "{text}");
+    }
+
+    #[test]
+    fn mounted_compact_detail_quota_entry_reads_only_the_exact_runtime_fingerprint() {
+        use crate::kernel::gateway::key_quota::{fixtures::*, ManualLimits, QuotaTarget};
+        use std::{io::{BufRead,BufReader,Write},net::TcpListener,time::Duration,thread};
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base=format!("http://{}",listener.local_addr().unwrap());
+        let target=QuotaTarget::new(&base,"fixture/provider",ID).unwrap();
+        let receipt=body(&target,None,ManualLimits::default(),true,false).to_string();
+        let worker=thread::spawn(move||{
+            let deadline=Instant::now()+Duration::from_secs(5);
+            let mut socket=loop{match listener.accept(){
+                Ok((socket,_))=>break socket,
+                Err(e) if e.kind()==std::io::ErrorKind::WouldBlock && Instant::now()<deadline=>thread::sleep(Duration::from_millis(5)),
+                Err(e)=>panic!("synthetic quota entry: {e}"),
+            }};
+            socket.set_nonblocking(false).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut reader=BufReader::new(&socket);
+            let mut line=String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(),format!("GET /admin/providers/fixture%2Fprovider/keys/{ID}/quota HTTP/1.1"));
+            loop{line.clear();assert!(reader.read_line(&mut line).unwrap()>0);if line=="\r\n"{break;}}
+            drop(reader);
+            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{receipt}",receipt.len()).unwrap();
+            // Opening the modal cannot itself issue a PUT or retry.
+            assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+        });
+        let p=ProviderView{name:"fixture/provider".into(),keys_reported:true,keys:vec![
+            key("key-aaaaaaaaaaaaaaaa","••••SAME",Some(1)),key(ID,"••••SAME",Some(2)),
+        ],..Default::default()};
+        let snap=Snapshot{ok:true,providers:vec![p.clone()],..Default::default()};
+        let mut state=KeysUi{key_runtime_accessible:true,quota_origin:Some(base.clone()),..Default::default()};
+        show_key_detail(&mut state,&p,&p.keys[1],"fixture");
+        assert_eq!(state.detail.as_ref().unwrap().quota_target.as_ref(),Some(&target));
+        let ctx=egui::Context::default();
+        crate::theme::apply_light(&ctx);
+        let (cmd,_cmd_rx)=std::sync::mpsc::channel();
+        let (act,_act_rx)=std::sync::mpsc::channel();
+        let (ex,_ex_rx)=std::sync::mpsc::channel();
+        let (picker,_picker_rx)=std::sync::mpsc::channel();
+        let render=|state:&mut KeysUi,events|ctx.run_ui(egui::RawInput{
+            screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(900.0,560.0))),events,
+            ..Default::default()
+        },|_ui|crate::dialogs::show(&ctx,&snap,&base,&cmd,&act,&ex,&picker,state));
+        render(&mut state,vec![]);
+        let initial=render(&mut state,vec![]);
+        let click=layout::text(&initial.shapes,ctl_text("配额策略","Quota policy")).center();
+        let pointer=|pressed|egui::Event::PointerButton{pos:click,pressed,button:egui::PointerButton::Primary,modifiers:egui::Modifiers::NONE};
+        render(&mut state,vec![egui::Event::PointerMoved(click),pointer(true)]);
+        render(&mut state,vec![pointer(false)]);
+        assert_eq!(state.quota.target(),Some(&target));
+        assert!(state.detail.is_none());
+        worker.join().unwrap();
+        let deadline=Instant::now()+Duration::from_secs(3);
+        while state.quota.busy() && Instant::now()<deadline {
+            thread::sleep(Duration::from_millis(5));
+            render(&mut state,vec![]);
+        }
+        assert!(!state.quota.busy());
+        assert_eq!(state.quota.target(),Some(&target));
+        state.close_quota_scope();
+        assert!(state.quota.target().is_none());
     }
 
     #[test]

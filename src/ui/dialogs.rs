@@ -84,6 +84,7 @@ pub struct DeleteKey {
 /// 行内「详情」弹窗状态
 #[derive(Clone)]
 pub struct KeyDetail {
+    pub(crate) quota_target: Option<crate::kernel::gateway::key_quota::QuotaTarget>,
     pub provider: String,
     pub masked: String,
     pub status_word: String,
@@ -118,7 +119,7 @@ pub const MODAL_FRAME: fn() -> Frame = || {
 
 pub fn show(
     ctx: &egui::Context,
-    _snap: &Snapshot,
+    snap: &Snapshot,
     base: &str,
     cmd_tx: &Sender<crate::gateway::Cmd>,
     act_tx: &Sender<Result<String, String>>,
@@ -126,6 +127,10 @@ pub fn show(
     picker_tx: &Sender<PickerMsg>,
     kui: &mut KeysUi,
 ) {
+    // Revalidate the exact current target before consuming any async result
+    // or rendering an enabled Apply action. No local-file fallback.
+    let selected=kui.quota.target().cloned().filter(|target|kui.quota_target_current(snap,target));
+    kui.quota.synchronize(selected.as_ref());
     // File drafts can never outlive the explicit local editor scope.
     let local_path = kui.local_dir_display().unwrap_or_default();
     if !kui.local_editor_active() || !kui.has_local_draft() {
@@ -502,6 +507,9 @@ pub fn show(
 
     // Render only allowlisted metadata already in the masked provider snapshot.
     if let Some(d) = kui.detail.as_ref() {
+        let target=d.quota_target.clone().filter(|target|kui.quota_target_current(snap,target));
+        let can_open=target.is_some()&&!kui.quota.busy();
+        let mut quota=false;
         let mut close = false;
         let mut manage = false;
         let p=crate::theme::graphite::palette(ctx);
@@ -552,8 +560,8 @@ pub fn show(
                     });
                     });
                 ui.add_space(8.0);
-                ui.small(ctl_text("本版本尚无配额编辑入口。","Quota editing is not available in this version."));
                 ui.horizontal_wrapped(|ui| {
+                    quota=ui.add_enabled_ui(can_open,|ui|outline_button(ui,ctl_text("配额策略","Quota policy"))).inner.clicked();
                     manage = outline_button(ui,ctl_text("编辑 / 删除本机凭据","Edit / delete local credentials")).clicked();
                     close = ui.button(i18n::t("关闭")).clicked();
                 });
@@ -562,6 +570,10 @@ pub fn show(
         else if manage {
             // No remote row selection is carried into the local editor.
             if let Err(e)=kui.enter_local_editor() { kui.note_local(Err(e)); }
+        } else if quota {
+            if let Some(target)=target {
+                if kui.quota.open(target,ctx){kui.detail=None;}
+            }
         }
     }
 
@@ -569,6 +581,9 @@ pub fn show(
     if !kui.local_editor_active() && kui.picker.is_some() {
         dlg_picker(ctx, base, cmd_tx, act_tx, picker_tx, kui);
     }
+    let selected=kui.quota.target().cloned().filter(|target|kui.quota_target_current(snap,target));
+    kui.quota.synchronize(selected.as_ref());
+    kui.quota.show_modal(ctx,cmd_tx);
 }
 
 /// 刷新模型弹窗：多选（含全选）要启用的模型。

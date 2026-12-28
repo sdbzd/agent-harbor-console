@@ -3534,3 +3534,17 @@ mod runtime_workbench_tests {
         }
     }
 }
+
+#[cfg(all(windows, feature = "fixture-frame-export"))]
+pub(crate) fn fixture_workbench_state() -> KeysUi {
+    KeysUi { workspace_provider: Some("fixture-channel-00".into()), workspace_key: Some("synthetic-id-00-00".into()), ..Default::default() }
+}
+
+#[cfg(all(windows, feature = "fixture-frame-export"))]
+pub(crate) fn fixture_local_credentials_state(input: &Path) -> Option<KeysUi> {
+    // The fixture caller verifies its own fresh synthetic sibling and
+    // immutable bytes before entering this real local editor.
+    let mut state=KeysUi {io:ConfigIo::new(input.to_path_buf()),..Default::default()};
+    state.enter_local_editor().ok()?;
+    state.io_error.is_none().then_some(state)
+}

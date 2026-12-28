@@ -14,6 +14,8 @@ use egui::{Align, Frame, Label, Layout, Margin, RichText, Ui};
 use egui::Vec2;
 use egui_extras::Column;
 
+mod overview;
+
 pub struct AnalyticsUi {
     pub tab: usize, // 0 用量 1 任务分布 2 模型失败 3 元数据统计
     pub search: String,
@@ -23,6 +25,7 @@ pub struct AnalyticsUi {
     heat: crate::gateway::HeatRange,
     metadata_error: Option<String>,
     metadata_loaded_at: Option<std::time::Instant>,
+    overview: overview::OverviewUi,
 }
 
 fn context_tab_label() -> &'static str {
@@ -34,11 +37,17 @@ impl Default for AnalyticsUi {
         Self { tab: 0, search: String::new(), model_usage_selection: None,
             model_usage_date: None,
             context: super::context_inspector::ContextInspectorUi::default(),
-            heat: crate::gateway::HeatRange::Month, metadata_error: None, metadata_loaded_at: None }
+            heat: crate::gateway::HeatRange::Month, metadata_error: None, metadata_loaded_at: None, overview: overview::OverviewUi::default() }
     }
 }
 
 impl AnalyticsUi {
+    pub(crate) fn overview_default() -> Self { Self { tab: 5, ..Default::default() } }
+    pub(crate) fn poll_overview(&mut self) { self.overview.poll(); }
+    pub(crate) fn ensure_overview(&mut self, base: &str) { self.overview.ensure(base); }
+    pub(crate) fn force_overview(&mut self, base: &str) { self.overview.force(base); }
+    pub(crate) fn retry_overview(&mut self) { self.overview.retry(); }
+    pub(crate) fn reset_overview(&mut self) { self.overview.reset(); }
     pub(crate) fn reset_context_inspector(&mut self) { self.context.reset(); }
     pub(crate) fn metadata_loaded(&mut self) {
         self.metadata_error = None;
@@ -61,21 +70,36 @@ pub fn show(
     aui: &mut AnalyticsUi,
     base: &str,
 ) -> bool {
+    show_with_overview(ui, _snap, analytics, tasks, history, loading, aui, base, None, None)
+}
+
+pub(crate) fn show_with_overview(
+    ui: &mut Ui, snap: &Snapshot, analytics: Option<&AnalyticsView>, tasks: Option<&Vec<TaskView>>,
+    history: &crate::gateway::UsageHistory, loading: bool, aui: &mut AnalyticsUi, base: &str,
+    circuits: Option<&Vec<crate::gateway::CircuitView>>, live: Option<crate::ui::live_flow_page::LivePreview>,
+) -> bool {
     let mut refresh = false;
     let horizontal_margin = crate::widgets::page_margin_x(ui);
     Frame::new()
         .inner_margin(Margin {
             left: horizontal_margin,
             right: horizontal_margin,
-            top: 14,
-            bottom: 20,
+            top: if aui.tab == 5 { 4 } else { 14 },
+            bottom: if aui.tab == 5 { 4 } else { 20 },
             ..Default::default()
         })
         .show(ui, |ui| {
+            if aui.tab == 5 {
+                refresh |= overview::toolbar(ui, aui, loading);
+                if aui.tab == 5 { overview::show(ui, aui, snap, analytics, circuits, live); }
+                // Detail selection takes effect next frame, preserving a single
+                // row of overview controls and legacy detail tabs exactly.
+                return;
+            }
             page_header(
                 ui,
                 i18n::t("分析"),
-                i18n::t("用量、任务分布、模型失败与元数据统计"),
+                if aui.tab == 5 { "" } else { i18n::t("用量、任务分布、模型失败与元数据统计") },
                 |ui| {
                     if aui.tab != 4 && primary_button(ui, i18n::t("刷新")).clicked() {
                         refresh = true;
@@ -85,9 +109,9 @@ pub fn show(
                     }
                 },
             );
-            ui.add_space(10.0);
-            aui.tab = segmented(ui, &[i18n::t("用量"), i18n::t("任务分布"), i18n::t("模型失败"), i18n::t("元数据统计"), context_tab_label()], aui.tab);
-            ui.add_space(10.0);
+            ui.add_space(if aui.tab == 5 { 2.0 } else { 10.0 });
+            aui.tab = segmented(ui, &[i18n::t("用量"), i18n::t("任务分布"), i18n::t("模型失败"), i18n::t("元数据统计"), context_tab_label(), if i18n::is_zh() { "总览" } else { "Overview" }], aui.tab);
+            ui.add_space(if aui.tab == 5 { 2.0 } else { 10.0 });
             if aui.tab == 0 {
                 if let Some(t) = history.analytics_lifetime.loaded_at {
                     muted(ui, &i18n::tf("上次成功读取：{} 秒前", &[&t.elapsed().as_secs()]));
@@ -115,6 +139,7 @@ pub fn show(
                     ui.add(Label::new(RichText::new(msg).color(skin::color(ui, AMBER))).wrap());
                 }
             }
+            if aui.tab == 5 { return; }
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .scroll_bar_visibility(

@@ -186,6 +186,8 @@ pub struct ModelView {
     pub supports_vision: bool,
     pub supports_reasoning: bool,
     pub error_total: u64,
+    /// Missing/malformed/overflowing error counts are not a known zero.
+    pub reported_error_total: Option<u64>,
     pub error_detail: Vec<(String, u64)>, // 形如 [("402", 3), ("429", 1)]
     pub health_check_model: String,
     /// 近 7 天请求成功率（0.0–1.0）。数据来自 `/admin/metadata/usage?days=7`，

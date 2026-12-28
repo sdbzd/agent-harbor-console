@@ -255,6 +255,36 @@ impl ConfigIo {
         self.commit(&path, &join_lines(&lines, text.ends_with('\n')))
     }
 
+    /// Edit only explicitly allowed connection/control scalars in one file.
+    /// Prove the parsed entire document differs only at the requested fields
+    /// before using the existing single-file atomic writer. No multi-file commit
+    /// or same-user filesystem race guarantee is claimed.
+    pub(crate) fn edit_provider_fields(&self, target: Target, provider: &str, fields: &[(&str, &str)]) -> Result<(), String> {
+        if fields.is_empty() || fields.iter().any(|(k,_)| *k != "base_url" && !(target == Target::Config && *k == "type")) {
+            return Err("Unsupported provider edit".into());
+        }
+        let path = self.path(target);
+        let original = self.read(&path)?;
+        let mut expected: serde_yaml::Value = serde_yaml::from_str(&original).map_err(|_|"Invalid provider document")?;
+        let row = expected.get_mut("providers").and_then(|v|v.get_mut(provider))
+            .and_then(|v|v.as_mapping_mut()).ok_or("Missing provider identity")?;
+        let mut lines = split_lines(&original);
+        let (start,end)=provider_block(&lines,provider).ok_or("Missing provider block")?;
+        let mut edits=Edits { lines:&mut lines, provider,start,end,append:false };
+        for (field,value) in fields {
+            row.insert(serde_yaml::Value::String((*field).into()),serde_yaml::Value::String((*value).into()));
+            edits.set_scalar(field,&yaml_scalar(value))?;
+        }
+        let rendered=join_lines(&lines,original.ends_with('\n'));
+        let parsed: serde_yaml::Value=serde_yaml::from_str(&rendered).map_err(|_|"Invalid edited document")?;
+        if parsed!=expected { return Err("Provider edit would affect unrelated fields".into()); }
+        if lines==split_lines(&original) { return Ok(()); }
+        if self.read(&path)?!=original { return Err("Provider document changed".into()); }
+        self.commit(&path,&rendered)?;
+        if self.read_value(target)?!=expected { return Err("Provider edit readback unconfirmed".into()); }
+        Ok(())
+    }
+
     /// 渠道块不存在时新建，存在时就地编辑。语义与 [`Self::mutate`] 相同，
     /// 只是多一步「块不存在就补一个 `  <name>:` 头」。
     ///

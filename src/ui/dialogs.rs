@@ -92,6 +92,11 @@ pub struct KeyDetail {
     pub rpd_used: Option<u64>,
     pub rpm_used: Option<u64>,
     pub tpm_used: Option<u64>,
+    // Effective runtime limits from the masked snapshot, not local editable config.
+    pub rpm_limit: Option<u64>,
+    pub tpm_limit: Option<u64>,
+    pub rpd_limit: Option<u64>,
+    pub tpd_limit: Option<u64>,
     pub last_error: Option<u16>,
     pub last_success_at: Option<u64>,
     pub in_flight: Option<u64>,
@@ -235,7 +240,7 @@ pub fn show(
         if resp.should_close() {
             cancel = true;
         }
-        if do_add {
+        if do_add && !cancel {
             match add_channel(kui, &add) {
                 Ok(()) => {
                     kui.focus_provider(add.name.trim());
@@ -254,6 +259,62 @@ pub fn show(
         } else if kui.has_local_draft() {
             kui.add_provider = Some(add);
         }
+    }
+
+    // Explicit file-only provider edit; never derive identity from a remote row.
+    if let Some(mut edit)=kui.edit_provider.clone() {
+        let mut save=false;
+        let mut cancel=false;
+        let response=Modal::new(Id::new("dlg_edit_provider")).frame(MODAL_FRAME()).show(ctx,|ui| {
+            ui.set_max_width(dialog_width(ctx.content_rect().width(),540.0));
+            ui.heading(ctl_text("编辑渠道","Edit provider"));
+            ui.label(ctl_text("名称（不可改）","Name (locked)"));
+            ui.monospace(&edit.provider);
+            ui.add(egui::Label::new(&local_path).truncate()).on_hover_text(&local_path);
+            let prior_kind=edit.kind.clone();
+            if edit.target==Target::Config {
+                ui.label(ctl_text("配置文件：协议及备用 Base URL；连接文件中有效地址可能覆盖本地址。",
+                    "Config file: protocol and fallback Base URL. An active connection-file URL may override this address."));
+                egui::ComboBox::from_id_salt("edit_provider_protocol")
+                    .selected_text(edit.kind.as_deref().unwrap_or(ctl_text("不更改协议","Keep protocol")))
+                    .show_ui(ui,|ui| {
+                        ui.selectable_value(&mut edit.kind,None,ctl_text("不更改协议","Keep protocol"));
+                        for kind in EDIT_PROVIDER_KINDS {
+                            ui.selectable_value(&mut edit.kind,Some(kind.to_owned()),kind);
+                        }
+                    });
+            } else {
+                ui.label(ctl_text("连接文件：有密钥且连接地址非空时覆盖配置文件地址；不会改变备用地址。",
+                    "Connection file: a nonempty connection URL overrides config when keys exist. The fallback URL is unchanged."));
+            }
+            ui.label(ctl_text("新 Base URL（留空不改；不回填旧值）","New Base URL (blank keeps current; no old URL readback)"));
+            let changed=ui.add(egui::TextEdit::singleline(&mut edit.base_url).desired_width(ui.available_width())
+                .hint_text("https://api.example.com/v1")).changed();
+            if changed || edit.kind!=prior_kind { edit.acknowledged=false; }
+            ui.label(RichText::new(ctl_text("保存仅写入所选本机文件；网关重载后可能将现有凭据发送到新地址。请核实地址及协议，并确认凭据允许发送到该服务。",
+                "Save writes only the selected local file. After reload, existing credentials may be sent to the new endpoint. Verify the endpoint, protocol and credential authorization.")).color(AMBER).small());
+            ui.checkbox(&mut edit.acknowledged,ctl_text("我已核对，确认保存","Verified; confirm save"));
+            if let Some(error)=&edit.error { ui.colored_label(RED,error); }
+            ui.horizontal(|ui| {
+                if ui.add_enabled(edit.acknowledged && (edit.kind.is_some() || !edit.base_url.trim().is_empty()),Button::new(ctl_text("保存","Save"))).clicked() { save=true; }
+                if ui.button(i18n::t("取消")).clicked() { cancel=true; }
+            });
+        });
+        if response.should_close() { cancel=true; }
+        if cancel { kui.clear_file_drafts(); }
+        else if save {
+            match save_provider_edit(kui,&edit) {
+                Ok(()) => {
+                    kui.clear_file_drafts(); kui.reload();
+                    kui.note_local(Ok(ctl_text("渠道已写入选定本机文件，运行态未确认","Provider edit saved to selected local file; runtime unconfirmed").into()));
+                }
+                Err(e) => {
+                    kui.reload();
+                    if kui.has_local_draft() { edit.error=Some(e.clone()); edit.acknowledged=false; kui.edit_provider=Some(edit); }
+                    kui.note_local(Err(e));
+                }
+            }
+        } else if kui.has_local_draft() { kui.edit_provider=Some(edit); }
     }
 
     // Replace existing Key with a new, masked input. No existing value is loaded into UI state.
@@ -292,7 +353,7 @@ pub fn show(
                 });
             });
         if resp.should_close() { cancel = true; }
-        if save && !ed.draft.trim().is_empty() {
+        if save && !cancel && !ed.draft.trim().is_empty() {
             match replace_credential(kui, &ed) {
                 Ok(clean) => {
                     kui.clear_file_drafts();
@@ -455,6 +516,10 @@ pub fn show(
                     "Redacted snapshot at opening · quota scope unknown")).small()
                     .color(p.text_muted));
                 ui.add_space(4.0);
+                ScrollArea::vertical().id_salt("key-detail-snapshot")
+                    .max_height((ctx.viewport_rect().height()-170.0).max(96.0))
+                    .auto_shrink([false,true]).show(ui,|ui| {
+                ui.small(ctl_text("观测用量 / 运行态有效上限（— 未知）","Observed usage / effective runtime limit (— unknown)"));
                 egui::Grid::new("detail_grid")
                     .num_columns(2)
                     .spacing([16.0, 6.0])
@@ -466,8 +531,11 @@ pub fn show(
                         };
                         cell(ui, i18n::t("状态"), &d.status_word);
                         cell(ui, i18n::t("分级"), d.tier.as_deref().unwrap_or("—"));
-                        for (label, value) in [("RPM", d.rpm_used), ("RPD", d.rpd_used), ("TPM", d.tpm_used), ("TPD", d.tpd_used)] {
-                            cell(ui, label, &value.map(crate::widgets::fmt_num).unwrap_or_else(|| "—".into()));
+                        for (label, used, limit) in [("RPM", d.rpm_used,d.rpm_limit),
+                            ("TPM",d.tpm_used,d.tpm_limit),("RPD",d.rpd_used,d.rpd_limit),("TPD",d.tpd_used,d.tpd_limit)] {
+                            ui.label(RichText::new(label).small().color(p.text_muted));
+                            crate::keys_page::quota_axis_values(ui,used,limit);
+                            ui.end_row();
                         }
                         cell(ui, ctl_text("在途", "In flight"), &d.in_flight.map(|n| n.to_string()).unwrap_or_else(|| "—".into()));
                         cell(ui, i18n::t("最近错误"), &d.last_error.map(|c| format!("HTTP {c}")).unwrap_or_else(|| "—".into()));
@@ -479,6 +547,7 @@ pub fn show(
                             None=>"—".into(),
                         };
                         cell(ui, ctl_text("打开时剩余冷却","Cooldown at opening"), &cooldown);
+                    });
                     });
                 ui.add_space(8.0);
                 close = ui.button(i18n::t("关闭")).clicked();
@@ -1050,6 +1119,52 @@ fn provider_modal(ctx:&egui::Context,local_path:&str,add:&mut AddProvider,
 /// 把「添加渠道」弹窗的输入落盘：`config.yaml` 建块 + 可选 `keys.yaml` 追加 key。
 ///
 /// 失败语义：`keys.yaml` 写失败时回滚刚建的 `config.yaml` 块，避免留下半截渠道。
+// Core ProviderType (Test10 e87fd379): canonical serialized protocol names.
+const EDIT_PROVIDER_KINDS: [&str;8]=["openai_compatible","github_models","nvidia","gemini","huggingface","ollama","cloudflare","anthropic"];
+
+#[derive(Clone)]
+pub struct ProviderEdit {
+    provider:String,
+    target:Target,
+    kind:Option<String>,
+    base_url:String,
+    acknowledged:bool,
+    error:Option<String>,
+}
+
+impl ProviderEdit {
+    pub fn new(provider:String,target:Target)->Self {
+        Self {provider,target,kind:None,base_url:String::new(),acknowledged:false,error:None}
+    }
+}
+
+fn valid_provider_endpoint(value:&str)->bool {
+    if value.chars().any(|c| c.is_whitespace() || c.is_control()) || value.contains('\\') || value.contains('@') { return false; }
+    let Some(authority)=value.strip_prefix("http://").or_else(||value.strip_prefix("https://")) else { return false; };
+    if authority.is_empty() || authority.starts_with('/') { return false; }
+    url::Url::parse(value).is_ok_and(|u|
+        u.host().is_some() && u.username().is_empty() && u.password().is_none() && u.query().is_none() && u.fragment().is_none())
+}
+
+fn save_provider_edit(kui:&mut KeysUi,edit:&ProviderEdit)->Result<(),String> {
+    if !edit.acknowledged { return Err(local_mutation_error()); }
+    let base=edit.base_url.trim();
+    if !base.is_empty() && !valid_provider_endpoint(base) {
+        return Err(ctl_text("请输入无用户凭据、查询参数或片段的 HTTP(S) 地址。","Enter an HTTP(S) URL without user credentials, query parameters or fragments.").into());
+    }
+    let mut fields=Vec::new();
+    if let Some(kind)=edit.kind.as_deref() {
+        if edit.target!=Target::Config || !EDIT_PROVIDER_KINDS.contains(&kind) { return Err(local_mutation_error()); }
+        fields.push(("type",kind));
+    }
+    if !base.is_empty() { fields.push(("base_url",base)); }
+    if fields.is_empty() { return Err(local_mutation_error()); }
+    let io=kui.prepare_local_draft_write()?;
+    // Config identity must exist even when editing the separate connection file.
+    if !io.read_enabled().map_err(|_|local_mutation_error())?.contains_key(&edit.provider) { return Err(local_mutation_error()); }
+    io.edit_provider_fields(edit.target,&edit.provider,&fields).map_err(|_|local_mutation_error())
+}
+
 fn add_channel(kui: &mut KeysUi, add: &AddProvider) -> Result<(), String> {
     let io=kui.prepare_local_draft_write()?;
     let name = add.name.trim();
@@ -1146,6 +1261,40 @@ mod local_file_revision_tests {
         }
     }
     impl Drop for Fixture { fn drop(&mut self) { let _=std::fs::remove_dir_all(&self.0); } }
+
+    #[test]
+    fn provider_edit_keeps_identity_other_fields_and_connection_file_separate() {
+        let fixture=Fixture::new();
+        let config=fixture.0.join("config.yaml");
+        let keys=fixture.0.join("keys.yaml");
+        let original_config="providers:\n  p:\n    enabled: false\n    type: openai_compatible\n    base_url: https://old.invalid/v1\n    timeout_seconds: 31\n";
+        let original_keys="providers:\n  p:\n    base_url: https://override.invalid/v1\n    api_keys:\n      - SYNTHETIC_OLD0\n";
+        std::fs::write(&config,original_config).unwrap();
+        std::fs::write(&keys,original_keys).unwrap();
+        let mut state=KeysUi::default();
+        state.io=crate::config_io::ConfigIo::new(&fixture.0);
+        assert!(state.open_test_local_draft());
+        let mut edit=ProviderEdit::new("p".into(),Target::Config);
+        edit.kind=Some("anthropic".into()); edit.base_url="https://new.invalid/v1".into();
+        assert!(save_provider_edit(&mut state,&edit).is_err()); // confirmation required
+        assert_eq!(std::fs::read_to_string(&config).unwrap(),original_config);
+        edit.acknowledged=true;
+        assert!(save_provider_edit(&mut state,&edit).is_ok());
+        let changed=original_config.replace("openai_compatible","anthropic").replace("old.invalid","new.invalid");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(),changed);
+        assert_eq!(std::fs::read_to_string(&keys).unwrap(),original_keys);
+        assert!(state.open_test_local_draft());
+        let mut connection=ProviderEdit::new("p".into(),Target::Keys);
+        connection.acknowledged=true; connection.base_url="https://new-override.invalid/v1".into();
+        assert!(save_provider_edit(&mut state,&connection).is_ok());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(),changed);
+        assert_eq!(std::fs::read_to_string(&keys).unwrap(),original_keys.replace("override.invalid","new-override.invalid"));
+        // Same identity, stale revision after a separate connection write.
+        assert!(save_provider_edit(&mut state,&connection).is_err());
+        for bad in ["https://user:secret@example.invalid","https://example.invalid/?key=secret","https://example.invalid/#frag","https://","https:///example.invalid","file:///tmp/a"] {
+            assert!(!valid_provider_endpoint(bad),"{bad}");
+        }
+    }
 
     #[test]
     fn inline_disabled_key_delete_fails_closed_without_writes() {

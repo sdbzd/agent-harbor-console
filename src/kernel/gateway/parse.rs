@@ -115,16 +115,16 @@ pub(crate) fn parse_status(v: Value) -> Snapshot {
 /// GET {base}/admin/status — 单个请求包含页面全部数据。
 
 pub(crate) fn parse_model(m: &Value) -> ModelView {
-    let mut error_detail: Vec<(String, u64)> = m["error_counts"]
-        .as_object()
-        .map(|o| {
-            o.iter()
-                .map(|(k, v)| (k.clone(), v.as_u64().unwrap_or(0)))
-                .collect()
-        })
-        .unwrap_or_default();
+    let reported = m["error_counts"].as_object().and_then(|o| {
+        o.iter().map(|(k, v)| Some((k.clone(), v.as_u64()?)))
+            .collect::<Option<Vec<_>>>()
+    });
+    let reported_error_total = reported.as_ref().and_then(|rows| {
+        rows.iter().try_fold(0u64, |sum, (_, n)| sum.checked_add(*n))
+    });
+    let mut error_detail = if reported_error_total.is_some() { reported.unwrap_or_default() } else { Vec::new() };
     error_detail.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let err_total: u64 = error_detail.iter().map(|(_, n)| *n).sum();
+    let err_total = reported_error_total.unwrap_or(0);
     ModelView {
         model: s(&m["model"]),
         provider: s(&m["provider"]),
@@ -139,6 +139,7 @@ pub(crate) fn parse_model(m: &Value) -> ModelView {
         supports_vision: m["supports_vision"].as_bool().unwrap_or(false),
         supports_reasoning: m["supports_reasoning"].as_bool().unwrap_or(false),
         error_total: err_total,
+        reported_error_total,
         error_detail,
         health_check_model: s(&m["health_check_model"]),
         // 由 `fetch_models` 在拿到 usage 后回填；这里先给 0。
@@ -269,6 +270,21 @@ pub fn picker_note(v: &Value, prov: &str) -> String {
 
 #[cfg(test)]
 mod usage_total_tests {
+    #[test]
+    fn model_error_counts_distinguish_empty_missing_invalid_and_overflow() {
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"error_counts":{"429":"bad"}}),
+            serde_json::json!({"error_counts":{"429":u64::MAX,"500":1}}),
+        ] {
+            let row=super::parse_model(&bad);
+            assert!(row.reported_error_total.is_none());
+            assert!(row.error_detail.is_empty());
+        }
+        assert_eq!(super::parse_model(&serde_json::json!({"error_counts":{}})).reported_error_total,Some(0));
+        assert_eq!(super::parse_model(&serde_json::json!({"error_counts":{"429":6,"500":3}})).reported_error_total,Some(9));
+    }
+
     use super::*;
     use serde_json::json;
 

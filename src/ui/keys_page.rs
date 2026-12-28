@@ -53,6 +53,7 @@ pub struct KeysUi {
     pub detail: Option<KeyDetail>,         // 行内「详情」→ 模态详情弹窗
     pub adding: Option<AddKey>,            // 添加密钥弹窗
     pub add_provider: Option<AddProvider>, // 添加自定义渠道弹窗
+    pub edit_provider: Option<crate::dialogs::ProviderEdit>,
     pub editing: Option<EditKey>,          // 编辑密钥弹窗
     pub exporting: Option<ExportState>, // 导出弹窗
     pub picker_applying: bool,
@@ -149,6 +150,7 @@ impl Default for KeysUi {
             detail: None,
             adding: None,
             add_provider: None,
+            edit_provider: None,
             editing: None,
             exporting: None,
             list_mode: false,
@@ -180,7 +182,7 @@ impl KeysUi {
     pub(crate) fn take_local_notice(&mut self) -> Option<Result<String,String>> { self.local_notice.take() }
     pub(crate) fn has_local_draft(&self) -> bool { self.draft_revision.is_some() }
     pub(crate) fn clear_file_drafts(&mut self) {
-        self.adding = None; self.add_provider = None; self.editing = None; self.delete_confirm = None;
+        self.adding = None; self.add_provider = None; self.edit_provider = None; self.editing = None; self.delete_confirm = None;
         self.draft_revision = None;
     }
     fn clear_scoped_dialogs(&mut self) {
@@ -315,10 +317,10 @@ impl KeysUi {
         };
         match read_local_snapshot(&io,&self.revision_seeds) {
             Ok(snapshot)=>self.apply_local_snapshot(snapshot),
-            Err(_)=>{
+            Err(error)=>{
                 self.clear_file_drafts(); self.local_revision=None;
                 self.prov_enabled.clear(); self.key_disabled.clear(); self.configured_keys.clear();
-                self.io_error=Some(local_scope_error()); self.loaded_at=Some(Instant::now());
+                self.io_error=Some(error); self.loaded_at=Some(Instant::now());
             }
         }
     }
@@ -637,10 +639,19 @@ fn read_local_snapshot(io: &ConfigIo, seeds: &[RandomState;2]) -> Result<LocalSn
     // Parse and derive the revision from the same exact in-memory byte
     // buffers. Neither buffer survives this function.
     let config=read(&io.config_path())?;
+    let parsed_config:serde_yaml::Value=serde_yaml::from_slice(&config).map_err(|_|local_scope_error())?;
+    // Core resolves config.keys_file relative to config.yaml after environment
+    // expansion. This editor is authorized only for the literal sibling
+    // keys.yaml. Refuse unsupported pointers before reading even that file,
+    // rather than silently editing credentials for the wrong source.
+    if !parsed_config.is_mapping() || parsed_config.get("keys_file").is_some_and(|v|
+        v.as_str().map(str::trim)!=Some("keys.yaml")) {
+        return Err(ctl_text("连接文件不是默认 keys.yaml，本机编辑已暂停，以免读写错误凭据文件。",
+            "Connection file is not the default keys.yaml. Local editing paused to avoid accessing the wrong credential file.").into());
+    }
     let keys=read(&io.keys_path())?;
     let digest=|bytes: &[u8]| (bytes.len(),seeds[0].hash_one(bytes),seeds[1].hash_one(bytes));
     let revision=LocalRevision {config:digest(&config),keys:digest(&keys)};
-    let parsed_config=serde_yaml::from_slice(&config).map_err(|_|local_scope_error())?;
     let parsed_keys=serde_yaml::from_slice(&keys).map_err(|_|local_scope_error())?;
     let rows=parse_local_rows(&parsed_config,&parsed_keys)?;
     let layout_supported=local_edit_layout_supported(&config,&parsed_config,true)
@@ -751,6 +762,12 @@ fn local_editor(ui: &mut egui::Ui, kui: &mut KeysUi) {
                         } else {
                             ui.label(ctl_text("仅 keys.yaml 有记录；配置渠道未确认","Only keys.yaml entry; config provider unconfirmed"));
                         }
+                        if ui.add_enabled(ready && enabled.is_some(),Button::new(ctl_text("编辑渠道","Edit provider"))).clicked() && kui.begin_local_draft(rendered_revision) {
+                            kui.edit_provider=Some(crate::dialogs::ProviderEdit::new(name.clone(),Target::Config));
+                        }
+                        if ui.add_enabled(ready && enabled.is_some() && kui.configured_keys.contains_key(&name),Button::new(ctl_text("编辑连接地址","Edit connection URL"))).clicked() && kui.begin_local_draft(rendered_revision) {
+                            kui.edit_provider=Some(crate::dialogs::ProviderEdit::new(name.clone(),Target::Keys));
+                        }
                         if ui.add_enabled(ready && enabled.is_some(),Button::new(ctl_text("＋ 添加 / 导入","＋ Add / import"))).clicked() && kui.begin_local_draft(rendered_revision) {
                             kui.adding=Some(AddKey {provider:name.clone(),key:String::new(),tier_paid:false});
                         }
@@ -816,6 +833,35 @@ mod configured_key_tests {
         }
     }
     impl Drop for FileFixture { fn drop(&mut self) { let _=std::fs::remove_dir_all(&self.0); } }
+
+    #[test]
+    fn local_editor_rejects_nondefault_connection_pointer_without_writing() {
+        let fixture=FileFixture::new();
+        let config=fixture.0.join("config.yaml");
+        let keys=fixture.0.join("keys.yaml");
+        let original=std::fs::read(&keys).unwrap();
+        let baseline="providers:\n  local-file-canary:\n    enabled: false\n";
+        for pointer in ["other.yaml", "../outside.yaml", "${OTHER_KEYS}", "null", "''"] {
+            let text=format!("keys_file: {pointer}\n{baseline}");
+            std::fs::write(&config,&text).unwrap();
+            let mut state=KeysUi {io:ConfigIo::new(fixture.0.clone()),..Default::default()};
+            assert!(state.enter_local_editor().is_err(),"{pointer}");
+            assert!(!state.local_editor_active());
+            assert!(state.prepare_local_write(None).is_err());
+            assert_eq!(std::fs::read_to_string(&config).unwrap(),text);
+            assert_eq!(std::fs::read(&keys).unwrap(),original);
+            assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(),2);
+        }
+        std::fs::write(&config,format!("keys_file: keys.yaml\n{baseline}")).unwrap();
+        let mut state=KeysUi {io:ConfigIo::new(fixture.0.clone()),..Default::default()};
+        state.enter_local_editor().unwrap();
+        let revision=state.local_revision;
+        let changed=format!("keys_file: other.yaml\n{baseline}");
+        std::fs::write(&config,&changed).unwrap();
+        assert!(state.set_local_provider_enabled(revision,"local-file-canary",true).is_err());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(),changed);
+        assert_eq!(std::fs::read(&keys).unwrap(),original);
+    }
 
     #[test]
     fn local_key_gate_uses_verified_fingerprint_and_never_changes_credential_or_foreign_scope() {
@@ -1139,7 +1185,8 @@ pub fn show(
                             }
                         });
                     ui.label(
-                        RichText::new(i18n::tf("{} 个提供方 · {} 个密钥", &[&n_prov, &n_keys]))
+                        RichText::new(format!("{} {n_prov} · {} {n_keys}",ctl_text("显示渠道","Visible providers"),
+                            ctl_text("已返回密钥条目","Returned key rows")))
                             .small()
                             .color(palette.text_muted),
                     );
@@ -1446,9 +1493,6 @@ fn workbench_keys(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&str,
                 }
             }
         });
-        if !compact_detail && selected.is_some() {
-            workbench_detail(ui,p,keys,kui);
-        }
         ui.separator();
         if keys.is_empty() {
             ui.label(RichText::new(keys_empty_text(p)).small().color(palette.text_muted));
@@ -1496,9 +1540,11 @@ fn workbench_keys(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&str,
                                 }
                             });
                             ui.horizontal_wrapped(|ui| {
-                                for (label,n) in [("RPM",k.rpm_used),("TPM",k.tpm_used),("RPD",k.rpd_used),("TPD",k.tpd_used)] {
+                                for (label,n,limit) in [("RPM",k.rpm_used,k.rpm_limit),("TPM",k.tpm_used,k.tpm_limit),
+                                    ("RPD",k.rpd_used,k.rpd_limit),("TPD",k.tpd_used,k.tpd_limit)] {
                                     let text=format!("{label} {}",n.map(fmt_num).unwrap_or_else(||"—".into()));
-                                    ui.label(RichText::new(text).monospace().small().color(palette.text_muted));
+                                    ui.label(RichText::new(text).monospace().small().color(palette.text_muted))
+                                        .on_hover_text(quota_axis_tooltip(label,n,limit));
                                 }
                                 // Exact controls in the non-compact row; no duplicate toggles.
                                 if !compact {
@@ -1512,34 +1558,76 @@ fn workbench_keys(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&str,
     });
 }
 
-fn workbench_detail(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],kui:&mut KeysUi) {
+/// Separate observed usage and effective limit; neither missing field is zero.
+pub(crate) fn quota_axis_values(ui:&mut egui::Ui,used:Option<u64>,limit:Option<u64>) {
+    let palette=theme::graphite::palette(ui.ctx());
+    let number=|n:Option<u64>|n.map(fmt_num).unwrap_or_else(||"—".into());
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(number(used)).monospace().small().color(palette.text))
+            .on_hover_text(ctl_text("网关观测用量","Gateway-observed usage"));
+        ui.label(RichText::new("/").small().color(palette.text_muted));
+        ui.label(RichText::new(number(limit)).monospace().small().color(palette.text_muted))
+            .on_hover_text(ctl_text("运行态有效上限；不是本机可编辑配置，— 表示未知。","Effective runtime limit, not editable local configuration; — means unknown."));
+    });
+}
+
+fn quota_axis_tooltip(axis:&str,used:Option<u64>,limit:Option<u64>)->String {
+    let fmt=|n:Option<u64>|n.map(fmt_num).unwrap_or_else(||"—".into());
+    format!("{axis}: {} {} / {} {}",
+        ctl_text("观测用量","Observed usage"),fmt(used),
+        ctl_text("运行态有效上限","Effective runtime limit"),fmt(limit))
+}
+
+fn workbench_detail(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],kui:&mut KeysUi,max_height:f32) {
     let palette=theme::graphite::palette(ui.ctx());
     let Some(k)=workspace_current_key(kui,keys) else { return; };
-    // Integrate the selected credential inspector across the list width
-    // instead of reserving a mostly empty third desktop column.
-    ui.separator();
-    ui.horizontal_wrapped(|ui| {
-        ui.strong(i18n::t("密钥详情"));
-        ui.label(RichText::new(key_mask_for_display(&k.masked)).monospace().strong().color(palette.text));
-        let state=key_state_meta(kui,p,k);
-        draw_key_state(ui,&state);
-        let value=|n:Option<u64>|n.map(fmt_num).unwrap_or_else(||"—".into());
-        for (label,v) in [
-            (i18n::t("分级"),k.tier.as_deref().unwrap_or("—").to_string()),
-            ("RPM",value(k.rpm_used)), ("RPD",value(k.rpd_used)),
-            ("TPM",value(k.tpm_used)), ("TPD",value(k.tpd_used)),
-            (ctl_text("在途","In flight"),value(kui.key_display(&p.name,k).2)),
-            (i18n::t("最近错误"),k.last_error_status.map(|n|format!("HTTP {n}")).unwrap_or_else(||"—".into())),
-            (ctl_text("最近成功","Last success"),crate::widgets::fmt_time(k.last_success_at)),
-            (i18n::t("下次探测"),fmt_time(k.next_probe_at)),
-        ] {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(label).small().color(palette.text_muted));
-                ui.label(RichText::new(v).monospace().small().color(palette.text));
+    // Separate runtime inspector. Never select a local mutation target by
+    // remote provider name, displayed suffix, or even an unverified fingerprint.
+    workbench_card(ui,false,|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(i18n::t("密钥详情"));
+            ui.label(RichText::new(ctl_text("运行态只读","Runtime · read only")).small().color(palette.text_muted));
+        });
+        ui.separator();
+        workbench_scroll(ui,egui::Id::new(("keys-workbench-inspector",&p.name,&k.key_id)),
+            (max_height-66.0).max(100.0),|ui| {
+            ui.label(RichText::new(key_mask_for_display(&k.masked)).monospace().strong().color(palette.text));
+            ui.label(RichText::new(&p.name).small().color(palette.text_muted));
+            let state=key_state_meta(kui,p,k);
+            draw_key_state(ui,&state);
+            ui.small(ctl_text("观测用量 / 运行态有效上限（— 未知）","Observed usage / effective runtime limit (— unknown)"));
+            egui::Grid::new(("keys-runtime-inspector-grid",&p.name,&k.key_id))
+                .num_columns(2).spacing([8.0,7.0]).show(ui,|ui| {
+                for (axis,used,limit) in [("RPM",k.rpm_used,k.rpm_limit),("TPM",k.tpm_used,k.tpm_limit),
+                    ("RPD",k.rpd_used,k.rpd_limit),("TPD",k.tpd_used,k.tpd_limit)] {
+                    ui.label(RichText::new(axis).small().color(palette.text_muted));
+                    quota_axis_values(ui,used,limit); ui.end_row();
+                }
+                let value=|n:Option<u64>|n.map(fmt_num).unwrap_or_else(||"—".into());
+                for (label,text) in [
+                    (i18n::t("分级"),k.tier.as_deref().unwrap_or("—").to_string()),
+                    (ctl_text("在途","In flight"),value(kui.key_display(&p.name,k).2)),
+                    (i18n::t("最近错误"),k.last_error_status.map(|n|format!("HTTP {n}")).unwrap_or_else(||"—".into())),
+                    (ctl_text("最近成功","Last success"),crate::widgets::fmt_time(k.last_success_at)),
+                    (i18n::t("下次探测"),fmt_time(k.next_probe_at)),
+                ] {
+                    ui.label(RichText::new(label).small().color(palette.text_muted));
+                    ui.label(RichText::new(text).monospace().small().color(palette.text));ui.end_row();
+                }
+                ui.label(RichText::new(i18n::t("冷却")).small().color(palette.text_muted));
+                show_cooldown(ui,kui,p,k);ui.end_row();
             });
-        }
-        ui.label(RichText::new(i18n::t("冷却")).small().color(palette.text_muted));
-        show_cooldown(ui,kui,p,k);
+            ui.add_space(6.0);
+            ui.small(ctl_text("配额范围未知：不推断独占或共享池，也不把使用量当上限。","Quota scope unknown: no exclusive/shared pool inference; usage is not a limit."));
+        });
+        ui.separator();
+        // Fixed action footer outside the inspector scroll, with explicit local scope.
+        ui.horizontal_wrapped(|ui| {
+            if outline_button(ui,ctl_text("管理本机凭据","Manage local credentials")).clicked() {
+                if let Err(e)=kui.enter_local_editor(){kui.note_local(Err(e));}
+            }
+        });
+        ui.small(ctl_text("本机保存后仍需确认网关重新加载。","Confirm gateway reload after local save."));
     });
 }
 
@@ -1555,24 +1643,40 @@ fn runtime_workspace(ui:&mut egui::Ui,visible:&[(&ProviderView,Vec<&KeyView>)],b
     // Short headers/rows reclaim 40 logical points of list viewport. This
     // bound depends on clip height, not scroll position, avoiding resize
     // feedback when the outer page scrolls.
-    let desktop_inspector=if width>=1160.0 {64.0}else{0.0};
-    let rows_h=(ui.clip_rect().height()-(if compact{210.0}else{250.0})-desktop_inspector).clamp(180.0,if compact{500.0}else{740.0});
-    let hint=rows_h+(if compact{110.0}else{160.0})+desktop_inspector;
+    let rows_h=(ui.clip_rect().height()-(if compact{210.0}else{250.0})).clamp(180.0,if compact{500.0}else{740.0});
+    let hint=rows_h+(if compact{110.0}else{160.0});
     let middle=|ui:&mut egui::Ui,kui:&mut KeysUi| {
         let idx=workspace_provider_index(kui,visible);
         let (p,keys)=&visible[idx];
         workbench_keys(ui,p,keys,base,cmd_tx,act_tx,picker_tx,kui,rows_h,width<1160.0,compact);
     };
     if width>=1160.0 {
-        let content=(width-gap).max(1.0);
-        let left=(content*0.18).clamp(190.0,250.0);
-        let center=content-left;
+        let content=(width-2.0*gap).max(1.0);
+        let left=(content*0.14).clamp(190.0,208.0);
+        let right=(content*0.22).clamp(270.0,332.0);
+        let center=(content-left-right).max(1.0);
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(egui::vec2(left,hint),egui::Layout::top_down(egui::Align::Min),|ui|{
                 ui.set_width(left); workbench_provider_rail(ui,visible,kui,rows_h,false,compact);
             });
             ui.allocate_ui_with_layout(egui::vec2(center,hint),egui::Layout::top_down(egui::Align::Min),|ui|{
                 ui.set_width(center); middle(ui,kui);
+            });
+            ui.allocate_ui_with_layout(egui::vec2(right,hint),egui::Layout::top_down(egui::Align::Min),|ui|{
+                ui.set_width(right);
+                let idx=workspace_provider_index(kui,visible);
+                let (p,keys)=&visible[idx];
+                if workspace_current_key(kui,keys).is_some() {
+                    workbench_detail(ui,p,keys,kui,rows_h);
+                } else {
+                    workbench_card(ui,false,|ui| {
+                        ui.strong(i18n::t("密钥详情"));
+                        ui.small(ctl_text("暂无已选中的密钥","No selected key"));
+                        if outline_button(ui,ctl_text("管理本机凭据","Manage local credentials")).clicked(){
+                            if let Err(e)=kui.enter_local_editor(){kui.note_local(Err(e));}
+                        }
+                    });
+                }
             });
         });
     } else if width>=740.0 {
@@ -1855,6 +1959,8 @@ fn show_key_detail(kui: &mut KeysUi, p: &ProviderView, k: &KeyView, word: &str) 
         rpd_used: k.rpd_used,
         rpm_used: k.rpm_used,
         tpm_used: k.tpm_used,
+        rpm_limit:k.rpm_limit,tpm_limit:k.tpm_limit,
+        rpd_limit:k.rpd_limit,tpd_limit:k.tpd_limit,
         last_error: k.last_error_status,
         last_success_at: k.last_success_at,
         in_flight,
@@ -2096,10 +2202,11 @@ fn keys_table(
                 if key_detail_button(ui, k).clicked() { show_key_detail(kui, p, k, &state.0); }
             });
             row.col(|ui| { draw_key_state(ui, &state); });
-            for counted in [k.rpm_used, k.rpd_used, k.tpm_used, k.tpd_used] {
+            for (axis,counted,limit) in [("RPM",k.rpm_used,k.rpm_limit),("RPD",k.rpd_used,k.rpd_limit),
+                ("TPM",k.tpm_used,k.tpm_limit),("TPD",k.tpd_used,k.tpd_limit)] {
                 row.col(|ui| {
                     ui.label(RichText::new(counted.map(fmt_num).unwrap_or_else(|| "—".into()))
-                        .monospace().small().color(palette.text));
+                        .monospace().small().color(palette.text)).on_hover_text(quota_axis_tooltip(axis,counted,limit));
                 });
             }
             row.col(|ui| {
@@ -2455,6 +2562,23 @@ mod runtime_workbench_tests {
         KeyView{key_id:id.into(),masked:masked.into(),status:"available".into(),
             operator_disabled:Some(false),disabled_by_config:Some(false),
             rpm_used:n, rpd_used:Some(0),tpm_used:None,tpd_used:Some(0),..Default::default()}
+    }
+
+    #[test]
+    fn quota_observations_preserve_distinct_unknown_limit_and_explicit_zero() {
+        let text=quota_axis_tooltip("RPM",Some(0),None);
+        assert!(text.contains("0")&&text.contains("—"));
+        let text=quota_axis_tooltip("TPM",None,Some(1200));
+        assert!(text.contains("—")&&text.contains("1,200"));
+        let mut k=key("fixture","••••SAFE",Some(0));
+        k.rpm_limit=Some(20);k.tpm_limit=None;k.rpd_limit=Some(0);k.tpd_limit=Some(4000);
+        let provider=ProviderView{name:"p".into(),..Default::default()};
+        let mut ui=KeysUi::default();
+        show_key_detail(&mut ui,&provider,&k,"fixture");
+        let d=ui.detail.as_ref().unwrap();
+        assert_eq!((d.rpm_used,d.rpm_limit,d.tpm_limit,d.rpd_limit,d.tpd_limit),
+            (Some(0),Some(20),None,Some(0),Some(4000)));
+        assert!(d.data.is_none()&&!d.loading);
     }
 
     #[test]

@@ -190,6 +190,21 @@ fn topology_budget(available: f32, graph_only: bool) -> f32 {
 /// viewport-independent ceilings. The list has its own two-line header;
 /// the execution-chain header is inside its scroll area. At narrower
 /// widths the two cards stack and must share, not each claim, the remainder.
+// Narrow overview shares one visible viewport with triage. Reserve body
+// space for the request list and execution chain before assigning the rails;
+// optional measurements/channel chips get their own explicit reserve.
+fn compact_topology_budget(remaining:f32, measurement_open:bool, channel_chips:bool) -> f32 {
+    const DETAIL_RESERVE:f32=160.0; // two list rows + detail / group headers
+    const MEASUREMENT_RESERVE:f32=54.0;
+    const CHIP_RESERVE:f32=70.0;
+    let tail=DETAIL_RESERVE
+        + if measurement_open {MEASUREMENT_RESERVE}else{0.0}
+        + if channel_chips {CHIP_RESERVE}else{0.0};
+    // If a smaller viewport cannot fit the minimum, preserve the detail
+    // reserve rather than growing the canvas past the visible area.
+    (remaining-tail).clamp(32.0,230.0)
+}
+
 fn detail_panel_budget(remaining: f32, short: bool, side_by_side: bool) -> (f32, f32) {
     if side_by_side {
         let detail = (remaining - if short { 16.0 } else { 24.0 }).max(60.0);
@@ -386,6 +401,7 @@ pub struct LiveUi {
     paused: bool,
     graph_only: bool,
     motion: bool,
+    measurement_open: Option<bool>,
     rates: BTreeMap<String, f64>,
     previous_at: Option<Instant>,
     interval: Option<Interval>,
@@ -515,17 +531,26 @@ impl LiveUi {
     pub fn show(&mut self, ui: &mut Ui, base: &str) {
         self.sync_base(base);
         let short = ui.ctx().viewport_rect().height() <= 640.0;
+        if short {
+            ui.spacing_mut().item_spacing.y=3.0;
+            ui.spacing_mut().interact_size.y=22.0;
+        }
+        let mut measurements=self.measurement_open.unwrap_or(!short && ui.ctx().viewport_rect().height()>=900.0);
         ui.add_space(if short {2.0} else {8.0});
-        ui.heading("实时双向流");
+        if !short {ui.heading("实时双向流");}
         ui.horizontal_wrapped(|ui| {
+            if short {ui.heading("实时双向流");}
             ui.checkbox(&mut self.paused, "暂停");
             ui.checkbox(&mut self.graph_only, "拓扑专注");
             ui.checkbox(&mut self.motion, "流动效果")
                 .on_hover_text("关闭后仍显示方向、活动和异常；只在新鲜的有效流上动。");
+            ui.checkbox(&mut measurements,"测量细节")
+                .on_hover_text("显示或折叠采样定义、首包、速率和有效输出证据。");
             if self.provider.is_some() && ui.button("全部渠道").clicked() {
                 self.provider = None;
             }
         });
+        self.measurement_open=Some(measurements);
         self.poll(ui.ctx(), base);
         let received_age_ms = self.received.map(|t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX));
         let fresh = !self.paused && !self.awaiting_resumed_snapshot && self.error.is_none()
@@ -566,26 +591,32 @@ impl LiveUi {
             ui.columns(column_count,|cols|{
                 for (i,col) in cols.iter_mut().enumerate(){
                     for (label,value) in metrics.iter().skip(i).step_by(column_count){
-                        let label_resp=col.small(*label);
-                        if *label=="首包P95*" {
-                            label_resp.on_hover_text("采样首包P95（实时样本观测，非历史 P50）");
-                        }
-                        col.label(egui::RichText::new(value).monospace().size(if short {16.0} else {18.0}).strong());
+                        let render_metric=|ui:&mut Ui| {
+                            let label_resp=ui.small(*label);
+                            if *label=="首包P95*" || *label=="采样首包P95" {
+                                label_resp.on_hover_text("采样首包P95（实时样本观测，非历史 P50）；成功事件无源，不列。");
+                            }
+                            ui.label(egui::RichText::new(value).monospace().size(if short {15.0} else {18.0}).strong());
+                        };
+                        if short && column_count==6 {
+                            col.horizontal_wrapped(render_metric);
+                        } else {render_metric(col);}
                     }
                 }
             });
-            ui.small("首包为实时样本观测，非历史 P50；成功事件无源，不列。");
+            if !short {ui.small("首包为实时样本观测，非历史 P50；成功事件无源，不列。");}
         }
         { let ui=&mut *ui;
             ui.add_space(if short {3.0} else {8.0});
             egui::Frame::group(ui.style()).inner_margin(if short {6.0} else {12.0}).show(ui, |ui| {
-                ui.strong("流向总览");
+                if !short {ui.strong("流向总览");}
                 ui.horizontal_wrapped(|ui| {
+                    if short {ui.strong("流向总览");}
                     ui.small(if fresh { "实时采样" } else { "最后快照" });
                     ui.small(format!("活跃 {active} · 保留失败请求 {failed}"));
                     if s.dropped > 0 { ui.colored_label(palette.amber, format!("采集丢弃 {}", s.dropped)); }
                 });
-                ui.add_space(4.0);
+                if !short {ui.add_space(4.0);}
                 let up_rate = sample.map(|v| v.upstream_bps);
                 let down_rate = sample.map(|v| v.downstream_bps);
                 if visible_width(ui) >= 640.0 {
@@ -600,10 +631,7 @@ impl LiveUi {
                     });
                     let remaining = visible_height(ui);
                     let budget = if short && !self.graph_only {
-                        // Leave real space for measurement, both detail headers
-                        // and at least one visible request row after the canvas.
-                        // One full rail is 102 points; more are reachable inside.
-                        (remaining - 156.0).clamp(102.0, 130.0)
+                        compact_topology_budget(remaining,measurements,groups.len()>RAIL_LIMIT)
                     } else { topology_budget(remaining, self.graph_only) };
                     let mut picked = None;
                     egui::ScrollArea::vertical().id_salt("live_topology")
@@ -649,9 +677,7 @@ impl LiveUi {
                     });
                 }
             });
-            egui::CollapsingHeader::new("测量细节")
-                .default_open(ui.ctx().viewport_rect().height() >= 900.0)
-                .show(ui, |ui| {
+            if measurements {
                 egui::ScrollArea::vertical().id_salt("live_measurement")
                     .max_height(if short {48.0} else {160.0}).auto_shrink([false,true]).show(ui,|ui| {
                 let first_data = p95_ms(s.requests.iter().filter_map(|r| r.first_data_ms).collect());
@@ -672,10 +698,11 @@ impl LiveUi {
                         ui.label(format!("区间取消 {}", v.cancelled));
                     });
                 }
+                ui.small("首包为实时样本观测，非历史 P50；成功事件无源，不列。");
                 ui.small("全局字节速率是内核归一化的上游 SSE 数据帧和下游 SSE 入队计数差值，不随渠道筛选。渠道速率仅在活跃样本均可归因时显示。");
                 ui.small("SSE 字节和有效输出不是总流量、客户端收包或 Token 计量。未观测不代表未发送。请求速率是短区间折算，成功率不含取消。");
                 });
-            });
+            }
             if self.graph_only { self.exact = ExactSelection::default(); return; }
             ui.add_space(if short {3.0} else {8.0});
             let rows: Vec<_> = s.requests.iter().rev().filter(|r| {
@@ -1511,6 +1538,57 @@ mod tests {
         let mut visible = Vec::new();
         for clipped in &frame.shapes { rows(&clipped.shape, clipped.clip_rect, &mut visible); }
         assert!(visible.len() >= 8, "tall triage still clipped to old small list: {visible:?}");
+    }
+
+    #[test]
+    fn compact_liveflow_densifies_rails_without_hiding_real_triage() {
+        use crate::ui::dashboard_page::compact_layout_test_support as layout;
+        for dark in [false,true] {
+            for (width,height) in [(900.0,560.0),(1600.0,1000.0)] {
+                let base="http://127.0.0.1:1";
+                let now=Instant::now();
+                let requests=(0..12).map(|i|request_with(serde_json::json!({
+                    "id":format!("flow-{i:02}"),"status":"responding",
+                    "last_response_ms":10,"last_upstream_ms":10,
+                    "attempts":[{"provider":format!("rail-{i:02}"),"model":"m","status":"upstream_ready","index":1}]
+                }))).collect();
+                let mut view=LiveUi {base:base.into(),started:Some(now),received:Some(now),paused:true,
+                    snapshot:Some(Snapshot {available:true,counters:None,dropped:0,requests}),
+                    ..Default::default()};
+                let ctx=egui::Context::default();
+                crate::theme::apply_light(&ctx);
+                crate::theme::set_graphite(&ctx,dark);
+                let mut render=||ctx.run_ui(egui::RawInput {
+                    screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(width,height))),
+                    ..Default::default()
+                },|ui| {
+                    egui::CentralPanel::default().show_inside(ui,|ui| {
+                        ui.add_space(60.0);
+                        crate::theme::graphite::page(ui,|ui| {
+                            egui::Frame::new().inner_margin(egui::Margin::symmetric(20,12))
+                                .show(ui,|ui|view.show(ui,base));
+                        });
+                    });
+                });
+                let _=render();
+                let frame=render();
+                let title=layout::text(&frame.shapes,"实时双向流");
+                let measurement=layout::text(&frame.shapes,"测量细节");
+                let overview=layout::text(&frame.shapes,"流向总览");
+                let rail0=layout::text(&frame.shapes,"rail-00");
+                let rail1=layout::text(&frame.shapes,"rail-01");
+                let list=layout::text(&frame.shapes,"并发与近期请求");
+                let detail=layout::text(&frame.shapes,"单请求实际执行链");
+                assert!(title.bottom()<=overview.top()+1.0 && measurement.bottom()<=overview.top()+1.0);
+                assert!(overview.bottom()<=rail0.top() && rail0.bottom()<rail1.top());
+                assert!(rail1.bottom()<=list.top() && rail1.bottom()<=detail.top());
+                assert!(detail.bottom()<height && list.bottom()<height);
+                // Last request is independently visible in triage, not just
+                // a header; the right-hand body exposes the selected request.
+                let request_id=layout::text(&frame.shapes,"flow-11");
+                assert!(request_id.bottom()<height && request_id.top()>detail.bottom());
+            }
+        }
     }
 
     #[test]

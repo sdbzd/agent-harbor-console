@@ -1133,7 +1133,8 @@ pub fn show(
                 spacing.button_padding.y=2.0;
             }
             // Outer page scroll remains available; dense rows have their own native scrollbar.
-            egui::ScrollArea::vertical()
+            let scroll_source=key_scroll_source(ui,compact);
+            egui::ScrollArea::vertical().scroll_source(scroll_source)
                 .scroll_bar_visibility(ScrollBarVisibility::AlwaysVisible)
                 .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -1292,7 +1293,7 @@ pub fn show(
                         // narrower content pane; the horizontal scrollbar
                         // is separate from the existing sticky vertical body.
                         egui::ScrollArea::horizontal().id_salt("keys-table-horizontal")
-                            .auto_shrink([false,true])
+                            .scroll_source(key_scroll_source(ui,compact)).auto_shrink([false,true])
                             .scroll_bar_visibility(ScrollBarVisibility::AlwaysVisible)
                             .show(ui,|ui|{
                                 ui.set_width(NARROW_KEY_TABLE_MIN);
@@ -1453,6 +1454,17 @@ fn compact_body_height(ui:&egui::Ui,row_height:f32,count:usize,reserve:f32)->f32
 fn whole_row_visible(rect:egui::Rect,clip:egui::Rect)->bool {
     rect.top()>=clip.top()-0.5 && rect.bottom()<=clip.bottom()+0.5
 }
+// Compact Windows data grids have interactive row controls. Real RawInput
+// revealed that a content-pan background won the hit test even while the
+// exact visible control reported pointer-down. On mouse-only contexts keep
+// wheel and draggable scrollbars, not a competing content drag target.
+// A context with an observed touch device keeps native content panning.
+fn key_scroll_source(ui:&egui::Ui,compact:bool)->egui::containers::scroll_area::ScrollSource {
+    use egui::containers::scroll_area::ScrollSource;
+    if compact&&!ui.input(|i|i.has_touch_screen()) {ScrollSource::SCROLL_BAR|ScrollSource::MOUSE_WHEEL}
+    else {ScrollSource::ALL}
+}
+
 // Synthetic-only diagnostics for failing actual-pointer regressions. No
 // production logs, config values, provider secrets or real fingerprints.
 #[cfg(test)]
@@ -1464,6 +1476,9 @@ fn log_virtual_key_hit(ui:&egui::Ui,k:&KeyView,kind:&str,r:&egui::Response) {
     eprintln!("key-hit fixture={} kind={} widget={:?} rect={:?} interact={:?} ui_clip={:?} pointer={:?} hovered={} contains={} down={} clicked={} hit={:?} drag={:?}",
         k.key_id,kind,r.id,r.rect,r.interact_rect,ui.clip_rect(),ui.ctx().pointer_interact_pos(),
         r.hovered(),r.contains_pointer(),r.is_pointer_button_down_on(),r.clicked(),clicked,dragged);
+    if ui.input(|i|i.pointer.any_pressed())&&ui.ctx().pointer_interact_pos().is_some_and(|p|r.interact_rect.contains(p)) {
+        assert!(dragged.is_none(),"a scroll drag still intercepts an exact fixture key control: {} {kind}",k.key_id);
+    }
 }
 
 
@@ -1746,6 +1761,7 @@ fn compact_group_rows(ui:&mut egui::Ui,p:&ProviderView,keys:&[&KeyView],base:&st
             egui::pos2(ui.clip_rect().left(),ui.cursor().top()),
             egui::pos2(ui.clip_rect().right(),ui.cursor().top()+body_h));
         egui::ScrollArea::vertical().id_salt("compact-complete-rows")
+            .scroll_source(key_scroll_source(ui,true))
             .max_height(body_h).min_scrolled_height(0.0).auto_shrink([false,true])
             .scroll_bar_visibility(ScrollBarVisibility::VisibleWhenNeeded)
             .show_rows(ui,ROW_H,keys.len(),|ui,range| {
@@ -2523,7 +2539,9 @@ fn keys_table(
     let row_h=if compact {23.0}else{30.0};
     let table=if compact {
         let body_h=compact_body_height(ui,row_h,rows.len(),header_h+15.0+horizontal_footer);
+        let drag_to_scroll=key_scroll_source(ui,true).drag;
         crate::widgets::compact_data_table(ui,"keys_table",&cols_w,row_h,rows.len(),body_h)
+            .drag_to_scroll(drag_to_scroll)
     } else {
         let max_h=ui.available_height().max(160.0);
         crate::widgets::data_table(ui,"keys_table",&cols_w,max_h)
@@ -3226,6 +3244,23 @@ mod runtime_workbench_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn compact_key_scroll_source_keeps_native_wheel_scrollbars_and_observed_touch_pan() {
+        use egui::containers::scroll_area::ScrollSource;
+        let ctx=egui::Context::default();
+        let _=ctx.run_ui(egui::RawInput::default(),|ui|{
+            assert_eq!(key_scroll_source(ui,true),ScrollSource::SCROLL_BAR|ScrollSource::MOUSE_WHEEL);
+            assert_eq!(key_scroll_source(ui,false),ScrollSource::ALL);
+        });
+        let _=ctx.run_ui(egui::RawInput{events:vec![egui::Event::Touch {
+            device_id:egui::TouchDeviceId(1),id:egui::TouchId(1),
+            phase:egui::TouchPhase::Start,pos:egui::pos2(10.0,10.0),force:None,
+        }],..Default::default()},|ui|{
+            assert!(ui.input(|i|i.has_touch_screen()));
+            assert_eq!(key_scroll_source(ui,true),ScrollSource::ALL);
+        });
     }
 
     #[test]

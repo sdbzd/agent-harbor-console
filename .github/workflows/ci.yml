@@ -18,26 +18,26 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $head = (git rev-parse HEAD).Trim()
-          $product = 'da4ac9fdada69ca7275535f9be148fd170996431'
-          $prior = 'e27dda3c70176f7e5298b1c05d187f785c73c72e'
+          $product = '52c93246e3c54daffd70f5aeac5c0e4752eae0b8'
+          $prior = 'f0202c1b23a5e2666596432f296873dc6ced3e7a'
           if ($head -cne '${{ github.event.pull_request.head.sha }}' -or $env:GITHUB_REPOSITORY -cne 'sdbzd/agent-harbor-console' -or '${{ github.event.pull_request.number }}' -cne '36' -or '${{ github.event.pull_request.base.ref }}' -cne 'stage/daily-usage-console-test-011-1' -or '${{ github.event.pull_request.base.sha }}' -cne '0e2d681c3e6776332e45ff17ffed5d4c646c2383') { throw 'Wrong PR' }
           if ((git rev-list --parents -n 1 HEAD).Trim() -cne "$head $prior $product") { throw 'Wrong wrapper lineage' }
-          if ((git rev-parse "$product^{tree}").Trim() -cne 'bad56700f3968800bfc339906e802127bd9cc6ab' -or (git rev-parse "$product^").Trim() -cne '0a46066062f45b999954b65bbd837683c25206fe') { throw 'Wrong candidate lineage' }
-          $only = @(git diff --name-only 0a46066062f45b999954b65bbd837683c25206fe $product)
+          if ((git rev-parse "$product^{tree}").Trim() -cne 'f7ecf7401502f400510c9a8cbee095295d94c7f4' -or (git rev-parse "$product^").Trim() -cne 'da4ac9fdada69ca7275535f9be148fd170996431') { throw 'Wrong candidate lineage' }
+          $only = @(git diff --name-only da4ac9fdada69ca7275535f9be148fd170996431 $product)
           if ($only.Count -ne 1 -or $only[0] -cne 'src/ui/keys_page.rs') { throw 'Unexpected source change' }
-          if ((git rev-parse "$product`:src/ui/keys_page.rs").Trim() -cne '84c5ccab819b0ab31fe3e35567900d666bf4b32a') { throw 'Wrong Key blob' }
+          if ((git rev-parse "$product`:src/ui/keys_page.rs").Trim() -cne 'c331e9db72cc1633960e6466954093279d7af4bd') { throw 'Wrong Key blob' }
           $only = @(git diff --name-only $product HEAD)
           if ($only.Count -ne 1 -or $only[0] -cne '.github/workflows/ci.yml') { throw 'Unexpected wrapper scope' }
           git checkout --detach $product
           if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD).Trim() -cne $product -or @(git status --porcelain=v1 --untracked-files=no).Count -ne 0) { throw 'Wrong candidate checkout' }
       - run: rustup update stable
-      - name: Run both exact real egui pointer regressions (no release)
+      - name: Run three exact real egui pointer and touch regressions (no release)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $env:CARGO_TERM_COLOR = 'never'
           $failed = $false
-          foreach ($name in @('ui::keys_page::runtime_workbench_tests::short_runtime_workbench_shows_four_complete_rows_and_scrolls_to_exact_detail','ui::keys_page::runtime_workbench_tests::narrow_key_views_show_complete_dense_rows_and_scroll_to_last_key_without_partial_evidence')) {
+          foreach ($name in @('ui::keys_page::runtime_workbench_tests::short_runtime_workbench_shows_four_complete_rows_and_scrolls_to_exact_detail','ui::keys_page::runtime_workbench_tests::narrow_key_views_show_complete_dense_rows_and_scroll_to_last_key_without_partial_evidence','ui::keys_page::runtime_workbench_tests::compact_key_scroll_source_keeps_native_wheel_scrollbars_and_observed_touch_pan')) {
             $log = Join-Path $env:RUNNER_TEMP (($name -replace ':','-')+'.log')
             cargo +stable test --locked --bin fag-console $name -- --exact --nocapture 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -FilePath $log
             if ($LASTEXITCODE -ne 0 -or @(Get-Content -LiteralPath $log | Where-Object { $_ -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;' }).Count -ne 1) { $failed = $true }

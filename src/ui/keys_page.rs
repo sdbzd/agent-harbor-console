@@ -1453,6 +1453,19 @@ fn compact_body_height(ui:&egui::Ui,row_height:f32,count:usize,reserve:f32)->f32
 fn whole_row_visible(rect:egui::Rect,clip:egui::Rect)->bool {
     rect.top()>=clip.top()-0.5 && rect.bottom()<=clip.bottom()+0.5
 }
+// Synthetic-only diagnostics for failing actual-pointer regressions. No
+// production logs, config values, provider secrets or real fingerprints.
+#[cfg(test)]
+fn log_virtual_key_hit(ui:&egui::Ui,k:&KeyView,kind:&str,r:&egui::Response) {
+    if !matches!(k.key_id.as_str(),"fp-dense-14"|"fp-dense-020") {return;}
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("key-hit-probe",kind,&k.key_id)),r.interact_rect));
+    if !ui.input(|i|i.pointer.any_pressed()||i.pointer.any_released()) {return;}
+    let (clicked,dragged)=ui.ctx().interaction_snapshot(|s|(s.clicked,s.dragged));
+    eprintln!("key-hit fixture={} kind={} widget={:?} rect={:?} interact={:?} ui_clip={:?} pointer={:?} hovered={} contains={} down={} clicked={} hit={:?} drag={:?}",
+        k.key_id,kind,r.id,r.rect,r.interact_rect,ui.clip_rect(),ui.ctx().pointer_interact_pos(),
+        r.hovered(),r.contains_pointer(),r.is_pointer_button_down_on(),r.clicked(),clicked,dragged);
+}
+
 
 fn workbench_scroll(ui:&mut egui::Ui,id:egui::Id,max_height:f32,add:impl FnOnce(&mut egui::Ui)) {
     ui.scope_builder(egui::UiBuilder::new().id(id),|ui| {
@@ -1815,8 +1828,10 @@ fn key_group_cell(ui:&mut egui::Ui,width:f32,add:impl FnOnce(&mut egui::Ui)) {
 fn workbench_key_choice(ui:&mut egui::Ui,kui:&mut KeysUi,keys:&[&KeyView],p:&ProviderView,
     k:&KeyView,status:&str,selected:bool,compact_detail:bool) {
     let palette=theme::graphite::palette(ui.ctx());
-    if ui.selectable_label(selected,RichText::new(key_mask_for_display(&k.masked))
-        .monospace().color(palette.text)).on_hover_text(i18n::t("密钥详情")).clicked() {
+    let response=ui.selectable_label(selected,RichText::new(key_mask_for_display(&k.masked))
+        .monospace().color(palette.text)).on_hover_text(i18n::t("密钥详情"));
+    #[cfg(test)] log_virtual_key_hit(ui,k,"group-choice",&response);
+    if response.clicked() {
         if workspace_unique_key(keys,&k.key_id) {
             kui.workspace_key=Some(k.key_id.clone());
             if compact_detail {show_key_detail(kui,p,k,status);}
@@ -2335,8 +2350,10 @@ fn draw_key_controls(
             if kui.key_switch.as_ref().is_some_and(|pending| pending.provider == p.name && pending.fingerprint == k.key_id) {
                 ui.spinner().on_hover_text(i18n::t("密钥启停状态正在确认…"));
             }
-            ui.menu_button("···", |ui| {
-                if ui.button(i18n::t("详情")).clicked() {
+            let menu=ui.menu_button("···", |ui| {
+                let detail=ui.button(i18n::t("详情"));
+                #[cfg(test)] log_virtual_key_hit(ui,k,"detail-menu-item",&detail);
+                if detail.clicked() {
                     ui.close();
                     show_key_detail(kui, p, k, word);
                 }
@@ -2390,6 +2407,8 @@ fn draw_key_controls(
                     if let Err(e)=kui.enter_local_editor() { kui.note_local(Err(e)); }
                 }
             });
+            #[cfg(test)] log_virtual_key_hit(ui,k,"row-menu",&menu.response);
+            #[cfg(not(test))] let _=menu;
         });
     });
 }
@@ -3307,15 +3326,23 @@ mod runtime_workbench_tests {
                 let reached=assert_rows(&last.shapes);
                 assert_eq!(reached.last().map(|(n,_)|*n),Some(20),"last row must scroll into view completely");
                 let mask=reached.last().unwrap().1;
-                let menu=evidence(&last.shapes,"···").into_iter().find(|menu|
+                let menu_text=evidence(&last.shapes,"···").into_iter().find(|menu|
                     (menu.center().y-mask.center().y).abs()<12.0&&menu.left()>mask.right())
-                    .expect("last row action menu").center();
+                    .expect("last row action menu");
+                let menu_rect=ctx.data(|d|d.get_temp::<Rect>(egui::Id::new(("key-hit-probe","row-menu","fp-dense-020"))))
+                    .expect("last key real menu Response not registered");
+                assert!(menu_rect.expand(0.5).contains_rect(menu_text),"painted last menu outside actual hit target: {menu_text:?} vs {menu_rect:?}");
+                let menu=menu_rect.center();
                 let pointer=|pos,pressed|egui::Event::PointerButton{pos,pressed,
                     button:egui::PointerButton::Primary,modifiers:egui::Modifiers::NONE};
                 render(&mut state,vec![egui::Event::PointerMoved(menu),pointer(menu,true)]);
                 render(&mut state,vec![pointer(menu,false)]);
                 let popup=render(&mut state,Vec::new());
-                let action=layout::text(&popup.shapes,i18n::t("详情")).center();
+                let action_text=layout::text(&popup.shapes,i18n::t("详情"));
+                let action_rect=ctx.data(|d|d.get_temp::<Rect>(egui::Id::new(("key-hit-probe","detail-menu-item","fp-dense-020"))))
+                    .expect("actual last-row detail menu response not registered");
+                assert!(action_rect.expand(0.5).contains_rect(action_text),"detail menu text outside actual target");
+                let action=action_rect.center();
                 render(&mut state,vec![egui::Event::PointerMoved(action),pointer(action,true)]);
                 render(&mut state,vec![pointer(action,false)]);
                 let detail=state.detail.as_ref().expect("actual last-row action opens details");
@@ -3454,7 +3481,10 @@ mod runtime_workbench_tests {
             layout::text(&last.shapes,"TPD 14,000");
             let after=layout::text(&last.shapes,ctl_text("所选密钥详情","Selected key details"));
             assert!((fixed.top()-after.top()).abs()<=2.0,"inner scrolling moved the workbench header");
-            let pos=mask.center();
+            let choice_rect=ctx.data(|d|d.get_temp::<Rect>(egui::Id::new(("key-hit-probe","group-choice","fp-dense-14"))))
+                .expect("actual last key choice Response not registered");
+            assert!(choice_rect.expand(0.5).contains_rect(mask),"painted key outside actual hit target: {mask:?} vs {choice_rect:?}");
+            let pos=choice_rect.center();
             let pointer=|pressed|egui::Event::PointerButton{pos,pressed,
                 button:egui::PointerButton::Primary,modifiers:egui::Modifiers::NONE};
             render(&mut state,vec![egui::Event::PointerMoved(pos),pointer(true)]);

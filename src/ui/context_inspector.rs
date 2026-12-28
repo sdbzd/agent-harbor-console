@@ -397,26 +397,3 @@ mod tests {
         assert!(tx.send((std::time::Instant::now(), Ok(ContextInspectorData::default()))).is_err());
     }
 }
-
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-pub(crate) fn fixture_context_page(ui: &mut Ui) {
-    // Fixed, content-free DTO only. The state has no refresh worker.
-    let before = ContextRoleShape { message_count:128, plain_utf8_bytes:100_000,
-        system_developer_bytes:10_000,user_bytes:20_000,assistant_bytes:30_000,
-        tool_bytes:40_000,other_role_bytes:0,non_string_content:2,
-        tool_call_messages:3,declared_tools:None };
-    let after = ContextRoleShape { tool_bytes:5_000,plain_utf8_bytes:65_000,
-        declared_tools:Some(0),..before.clone() };
-    let id = "flow-01234567-89ab-cdef-0123-456789abcdef".to_owned();
-    let mut state=ContextInspectorUi {
-        data:Some(ContextInspectorData {
-            observations:vec![ContextObservation {observation_id:id.clone(),
-                time_utc:"2026-12-24T00:00:00Z".into(),before,after,
-                rtk_enabled:true,attempts:vec![gateway::ContextAttempt {
-                    index:1,normalized_pair:Some((100_000,80_000)),verified_upstream_terminal:true
-                }]}],unmatched_attempts:1,capped:false
-        }),
-        selected:Some(id),..Default::default()
-    };
-    state.show(ui, "fixture-only");
-}

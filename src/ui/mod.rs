@@ -9,6 +9,8 @@ pub mod context_inspector;
 pub mod dashboard_page;
 pub mod dialogs;
 pub mod keys_page;
+pub(crate) mod key_quota_editor;
+pub(crate) mod key_quota_workspace;
 pub mod logs_page;
 pub mod metadata_page;
 pub mod models_page;

@@ -8,10 +8,6 @@ mod ready_marker;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod update_paint;
-#[cfg(all(not(windows), feature = "fixture-frame-export"))]
-compile_error!("fixture-frame-export is a Windows-only synthetic diagnostic");
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-mod fixture_capture;
 
 // 内核层（纯逻辑，零 egui）。用 `pub use` 把旧路径原样保留，
 // 让 UI 文件在 Phase 1 一行都不用改：
@@ -993,6 +989,7 @@ impl App {
 
     fn sync_auto_catalog_owner(&mut self) {
         if self.auto_catalog_gate.sync_owner(self.svc.auto_file_owner_generation()) {
+            self.kui.close_quota_scope();
             self.kui.leave_local_editor();
             self.rtu.leave_local_editor();
             self.reset_auto_catalog();
@@ -1182,6 +1179,7 @@ impl App {
     /// Revalidate visible data after an interruption, without losing cached
     /// values, pending mutations, or the user's paused log/trace selections.
     fn refresh_after_reconnect(&mut self) {
+        self.kui.close_quota_scope();
         self.kui.leave_local_editor();
         self.rtu.leave_local_editor();
         self.aui.reset_context_inspector();
@@ -1254,7 +1252,13 @@ impl App {
         self.sui.rules_loading = false;
         self.sui.rules_failed = false;
         self.kui = {
+            // Retire all previous endpoint scopes, but keep the exact pending
+            // quota worker until it settles. A new endpoint must not race it
+            // or receive its completion.
+            let mut quota=std::mem::take(&mut self.kui.quota);
+            quota.close();
             let mut keys = KeysUi::default();
+            keys.quota=quota;
             keys.io = self.io.clone();
             keys.list_mode = self.kui.list_mode;
             keys
@@ -1908,6 +1912,7 @@ impl eframe::App for App {
             keys_page::offline_banner(ui, label, self.conn_err.as_deref().unwrap_or(i18n::t("等待首次响应")), age);
         }
         // File-only drafts never survive leaving the explicit Keys editor.
+        if self.page != Page::Keys || !self.conn_ok { self.kui.close_quota_scope(); }
         if self.page != Page::Keys { self.kui.leave_local_editor(); }
         if self.page != Page::Routes { self.rtu.leave_local_editor(); }
         if self.page != Page::Settings { self.sui.leave_agent_editor(); }
@@ -2470,6 +2475,9 @@ impl eframe::App for App {
             }
         }
 
+        // A same-frame page or connection transition invalidates quota
+        // scope before any modal control can emit a write ticket.
+        if self.page!=Page::Keys || !self.conn_ok {self.kui.close_quota_scope();}
         // ── 弹窗（密钥页） ──
         if !self.conn_ok {
             if let Some(pk) = &mut self.kui.picker {
@@ -2972,6 +2980,7 @@ impl App {
                 }
             }
             A::Start | A::Stop | A::Restart => {
+                self.kui.close_quota_scope();
                 self.kui.leave_local_editor();
                 self.rtu.leave_local_editor();
                 match self.svc.begin(a) {
@@ -3184,10 +3193,6 @@ mod connection_notice_tests {
     }
 }
 
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-fn main() -> Result<(), eframe::Error> { fixture_capture::run() }
-
-#[cfg(not(all(windows, feature = "fixture-frame-export")))]
 fn main() -> Result<(), eframe::Error> {
     // 诊断开关：打印控制台实际会读写的那份配置目录，然后退出。
     // 用来核对「写的是哪份 config.yaml」—— 部署目录和仓库目录不是一回事，

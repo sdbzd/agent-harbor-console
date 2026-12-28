@@ -26,8 +26,19 @@ pub(crate) fn u(v: &Value) -> u64 {
 
 pub(crate) fn parse_key(k: &Value) -> KeyView {
     let ru = &k["rate_usage"];
-    // 配额数字优先取顶层字段（harbor 0.3.0：rpm_count/rpd_count/tpm_total/tpd_total），
-    // 旧网关没有时回落 rate_usage.axes.*（0.2.0 形态）。
+    // Core e87fd379 admin/state.rs::key_rate_usage_json normalizes stale
+    // counters to zero when their minute/day is inactive. Top-level counts
+    // are raw counter storage and can refer to the previous window.
+    // If the gateway supplied axes, that block is authoritative; missing,
+    // invalid or null fields remain unknown (never fall back to stale raw
+    // counters). Older responses with no axes may use the explicit top-level
+    // fields. These are observations, not editable configured limits.
+    let observed=|axis:&str,field:&str,legacy:&str| {
+        match ru.get("axes") {
+            Some(axes)=>axes.get(axis).and_then(|row|row.get(field)).and_then(Value::as_u64),
+            None=>k[legacy].as_u64(),
+        }
+    };
     KeyView {
         key_id: s(&k["key_id"]),
         masked: s(&k["key"]),
@@ -38,19 +49,19 @@ pub(crate) fn parse_key(k: &Value) -> KeyView {
         success_count: u(&k["success_count"]),
         fail_count: u(&k["fail_count"]),
         display_percent: ru["display_percent"].as_f64(),
-        rpd_used: k["rpd_count"].as_u64().or(ru["axes"]["rpd"]["used"].as_u64()),
-        rpd_limit: k["rpd_limit"].as_u64().or(ru["axes"]["rpd"]["limit"].as_u64()),
+        rpd_used: observed("rpd","used","rpd_count"),
+        rpd_limit: observed("rpd","limit","rpd_limit"),
         models_count: k["models"].as_array().map(|a| a.len()).unwrap_or(0),
         last_error_status: k["last_error_status"].as_u64().map(|x| x as u16),
         last_success_at: k["last_success_at"].as_u64(),
         availability_reason: k["availability_reason"].as_str().map(|s| s.to_string()),
         cooldown_until: k["cooldown_until"].as_u64(),
-        rpm_used: k["rpm_count"].as_u64().or(ru["axes"]["rpm"]["used"].as_u64()),
-        rpm_limit: k["rpm_limit"].as_u64().or(ru["axes"]["rpm"]["limit"].as_u64()),
-        tpm_used: k["tpm_total"].as_u64().or(ru["axes"]["tpm"]["used"].as_u64()),
-        tpm_limit: k["tpm_limit"].as_u64().or(ru["axes"]["tpm"]["limit"].as_u64()),
-        tpd_used: k["tpd_total"].as_u64().or(ru["axes"]["tpd"]["used"].as_u64()),
-        tpd_limit: k["tpd_limit"].as_u64().or(ru["axes"]["tpd"]["limit"].as_u64()),
+        rpm_used: observed("rpm","used","rpm_count"),
+        rpm_limit: observed("rpm","limit","rpm_limit"),
+        tpm_used: observed("tpm","used","tpm_total"),
+        tpm_limit: observed("tpm","limit","tpm_limit"),
+        tpd_used: observed("tpd","used","tpd_total"),
+        tpd_limit: observed("tpd","limit","tpd_limit"),
         tier: k["tier"].as_str().map(|s| s.to_string()),
         next_probe_at: k["next_probe_at"].as_u64(),
     }
@@ -270,6 +281,29 @@ pub fn picker_note(v: &Value, prov: &str) -> String {
 
 #[cfg(test)]
 mod usage_total_tests {
+    #[test]
+    fn key_quota_axes_prefer_current_window_and_never_fill_unknown_from_raw_fields() {
+        let current=super::parse_key(&serde_json::json!({
+            "rpm_count":99,"rpd_count":88,"tpm_total":77,"tpd_total":66,
+            "rpm_limit":100,"rpd_limit":200,"tpm_limit":300,"tpd_limit":400,
+            "rate_usage":{"axes":{
+                "rpm":{"used":0,"limit":10},
+                "rpd":{"used":2,"limit":null},
+                "tpm":{"used":"bad","limit":0},
+                "tpd":{}
+            }}
+        }));
+        assert_eq!((current.rpm_used,current.rpm_limit),(Some(0),Some(10)));
+        assert_eq!((current.rpd_used,current.rpd_limit),(Some(2),None));
+        assert_eq!((current.tpm_used,current.tpm_limit),(None,Some(0)));
+        assert_eq!((current.tpd_used,current.tpd_limit),(None,None));
+        let invalid=super::parse_key(&serde_json::json!({"rpm_count":99,"rpm_limit":100,"rate_usage":{"axes":null}}));
+        assert_eq!((invalid.rpm_used,invalid.rpm_limit),(None,None));
+        let legacy=super::parse_key(&serde_json::json!({"rpm_count":0,"rpm_limit":12,"tpd_total":42}));
+        assert_eq!((legacy.rpm_used,legacy.rpm_limit),(Some(0),Some(12)));
+        assert_eq!((legacy.tpd_used,legacy.tpd_limit),(Some(42),None));
+    }
+
     #[test]
     fn model_error_counts_distinguish_empty_missing_invalid_and_overflow() {
         for bad in [

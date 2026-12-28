@@ -8,10 +8,6 @@ mod ready_marker;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod update_paint;
-#[cfg(all(not(windows), feature = "fixture-frame-export"))]
-compile_error!("fixture-frame-export is a Windows-only synthetic diagnostic");
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-mod fixture_capture;
 
 // 内核层（纯逻辑，零 egui）。用 `pub use` 把旧路径原样保留，
 // 让 UI 文件在 Phase 1 一行都不用改：
@@ -1935,9 +1931,9 @@ impl eframe::App for App {
                         self.kui.filter = 0;
                         self.page = Page::Keys;
                         self.toast = Some((if i18n::is_zh() {
-                            "请点击“编辑本地配置文件”，核对目录后重新选择渠道。".into()
+                            "请点击“凭据管理 / 添加导入”，核对本机存储目标后重新选择渠道。".into()
                         } else {
-                            "Open Edit local configuration files, verify the directory and reselect the provider.".into()
+                            "Open Credentials / add & import, verify the local storage target and reselect the provider.".into()
                         }, theme::AMBER, Instant::now()));
                     }
                     R::ManageKeys(name) => {
@@ -1946,9 +1942,7 @@ impl eframe::App for App {
                         self.page = Page::Keys;
                     }
                     R::ManageModels(name) if self.conn_ok && self.radar.data.err.is_none() && !self.radar.data.loading => {
-                        self.mui.provider = Some(name.clone());
-                        self.mui.search = name;
-                        self.mui.filter = 0;
+                        self.mui.focus_provider_deployments(name);
                         self.page = Page::Models;
                         self.spawn_models();
                     }
@@ -3174,10 +3168,6 @@ mod connection_notice_tests {
     }
 }
 
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-fn main() -> Result<(), eframe::Error> { fixture_capture::run() }
-
-#[cfg(not(all(windows, feature = "fixture-frame-export")))]
 fn main() -> Result<(), eframe::Error> {
     // 诊断开关：打印控制台实际会读写的那份配置目录，然后退出。
     // 用来核对「写的是哪份 config.yaml」—— 部署目录和仓库目录不是一回事，

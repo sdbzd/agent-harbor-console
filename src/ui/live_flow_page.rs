@@ -186,6 +186,21 @@ fn topology_budget(available: f32, graph_only: bool) -> f32 {
     else { (available * 0.38).clamp(130.0, 380.0) }
 }
 
+/// Use the real viewport remainder for triage, not the old 240/310pt
+/// viewport-independent ceilings. The list has its own two-line header;
+/// the execution-chain header is inside its scroll area. At narrower
+/// widths the two cards stack and must share, not each claim, the remainder.
+fn detail_panel_budget(remaining: f32, short: bool, side_by_side: bool) -> (f32, f32) {
+    if side_by_side {
+        let detail = (remaining - if short { 16.0 } else { 24.0 }).max(60.0);
+        let list = (detail - if short { 31.0 } else { 52.0 }).max(36.0);
+        (list, detail)
+    } else {
+        let each = ((remaining - 106.0) * 0.5).max(32.0);
+        (each, each)
+    }
+}
+
 #[derive(Clone, Deserialize)]
 pub struct Counters {
     instance: String,
@@ -634,7 +649,9 @@ impl LiveUi {
                     });
                 }
             });
-            ui.collapsing("测量细节", |ui| {
+            egui::CollapsingHeader::new("测量细节")
+                .default_open(ui.ctx().viewport_rect().height() >= 900.0)
+                .show(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt("live_measurement")
                     .max_height(if short {48.0} else {160.0}).auto_shrink([false,true]).show(ui,|ui| {
                 let first_data = p95_ms(s.requests.iter().filter_map(|r| r.first_data_ms).collect());
@@ -669,16 +686,23 @@ impl LiveUi {
             let (red, orange, green) = (palette.failure, palette.amber, palette.response);
             if self.selected.is_none() || !rows.iter().any(|r|self.selected.as_ref()==Some(&r.id)) { self.selected=rows.first().map(|r|r.id.clone()); }
             let remaining = visible_height(ui);
-            let list_h = if short {(remaining - 47.0).clamp(36.0, 160.0)}
-                else {(remaining - 90.0).clamp(90.0, 240.0)};
-            let detail_h = if short {(remaining - 16.0).clamp(60.0, 200.0)} else {list_h+70.0};
+            let side_by_side = visible_width(ui) >= 670.0;
+            let (list_h, detail_h) = detail_panel_budget(remaining, short, side_by_side);
+            // Side-by-side triage cards own the remaining height together;
+            // sparse data stays sparse, but more real records can be seen at
+            // once instead of the page ending halfway down a tall viewport.
             let list = |ui:&mut Ui, selected:&mut Option<String>| {
                 ui.strong("并发与近期请求");
                 ui.small(self.provider.as_ref().map_or_else(
                     || format!("{} 条保留记录", rows.len()),
                     |name| format!("渠道 {name} · {} 条保留记录", rows.len()),
                 ));
-                egui::ScrollArea::vertical().id_salt("live_requests").max_height(list_h).show(ui,|ui| {
+                egui::ScrollArea::vertical().id_salt("live_requests").max_height(list_h)
+                    .auto_shrink([false, !side_by_side]).show(ui,|ui| {
+                    if rows.is_empty() {
+                        ui.small(if self.provider.is_some() { "筛选内无保留请求" }
+                            else if fresh { "采样内无保留请求" } else { "快照内无保留请求" });
+                    }
                     for r in &rows {
                         let color=if r.status=="failed" {red} else if r.returning(since_snapshot_ms) {green} else if r.active() {orange} else {ui.visuals().text_color()};
                         let short=r.id.strip_prefix("flow-").unwrap_or(&r.id).chars().take(12).collect::<String>();
@@ -768,12 +792,12 @@ impl LiveUi {
                 }
                 if !r.attempts.iter().any(|a| a.index > 0) { ui.small("暂无已记录的上游派发"); }
             };
-            if visible_width(ui)>=670.0 {
+            if side_by_side {
                 ui.columns(2,|cols| {
                     egui::Frame::group(cols[0].style()).inner_margin(if short {5.0} else {10.0}).show(&mut cols[0],|ui|list(ui,&mut self.selected));
                     egui::Frame::group(cols[1].style()).inner_margin(if short {5.0} else {10.0}).show(&mut cols[1],|ui|{
                         egui::ScrollArea::vertical().id_salt("live_detail").max_height(detail_h)
-                            .auto_shrink([false,true]).show(ui,|ui|detail(ui,&self.selected,&mut self.exact));
+                            .auto_shrink([false,false]).show(ui,|ui|detail(ui,&self.selected,&mut self.exact));
                     });
                 });
             } else {
@@ -1436,6 +1460,60 @@ mod tests {
     }
 
     #[test]
+    fn detail_panels_consume_tall_viewport_and_share_narrow_remainder() {
+        let (list, detail) = detail_panel_budget(640.0, false, true);
+        assert!(list > 240.0 && detail > 310.0, "regression: old fixed panel caps");
+        assert_eq!(detail + 24.0, 640.0);
+        assert_eq!(list + 52.0, detail);
+        let (list, detail) = detail_panel_budget(200.0, true, true);
+        assert_eq!((list, detail), (153.0, 184.0));
+        let (list, detail) = detail_panel_budget(440.0, false, false);
+        assert_eq!(list + detail + 106.0, 440.0);
+    }
+
+    #[test]
+    fn tall_window_dense_request_triage_shows_more_than_old_fixed_cap() {
+        fn rows(shape: &egui::Shape, clip: Rect, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let bounds = t.galley.rect.translate(t.pos.to_vec2());
+                    let text = t.galley.text();
+                    if text.starts_with('#') && text.contains(" · ")
+                        && !t.galley.elided && clip.expand(1.0).contains_rect(bounds) {
+                        out.push(text.to_owned());
+                    }
+                }
+                egui::Shape::Vec(inner) => inner.iter().for_each(|s| rows(s, clip, out)),
+                _ => {}
+            }
+        }
+        let base = "http://127.0.0.1:1";
+        let now = Instant::now();
+        let requests = (0..36).map(|i| request_with(serde_json::json!({
+            "id": format!("flow-{i:02}"), "status": "responding",
+            "last_response_ms": 10, "last_upstream_ms": 10,
+            "attempts": [{"provider": "one-provider", "model": "m",
+                "status": "upstream_ready", "index": 1}]
+        }))).collect();
+        let mut view = LiveUi { base: base.into(), started: Some(now), received: Some(now), paused: true,
+            snapshot: Some(Snapshot { available: true, counters: None, dropped: 0, requests }),
+            ..Default::default() };
+        let ctx = egui::Context::default();
+        let mut render = || ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(
+            Pos2::ZERO, egui::vec2(1600.0, 1000.0))), ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
+                ui.add_space(60.0);
+                view.show(ui, base);
+            });
+        });
+        let _ = render();
+        let frame = render();
+        let mut visible = Vec::new();
+        for clipped in &frame.shapes { rows(&clipped.shape, clipped.clip_rect, &mut visible); }
+        assert!(visible.len() >= 8, "tall triage still clipped to old small list: {visible:?}");
+    }
+
+    #[test]
     fn short_window_detail_reachable_with_0_12_24_channels() {
         fn texts(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, f32)>) {
             match shape {
@@ -1840,34 +1918,4 @@ mod tests {
             assert!(!row.upstream_returning(0));
         }
     }
-}
-
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-pub(crate) fn fixture_live_frozen(ui: &mut Ui) {
-    // Paused and isolated: no polling, exact-trace fetch or live freshness claim.
-    // The fixture's raw-input guard prevents the pause control being toggled.
-    let snapshot: Snapshot=serde_json::from_value(serde_json::json!({
-        "available":true,"dropped":0,
-        "requests":[
-            {"id":"synthetic-flow-wait","elapsed_ms":880,"last_response_ms":null,
-             "chunks":0,"bytes":0,"status":"waiting","attempts":[
-                {"provider":"fixture-primary","model":"fixture/text-model","status":"waiting","index":1}]},
-            {"id":"synthetic-flow-return","elapsed_ms":1800,"first_data_ms":400,
-             "first_useful_output_ms":410,"max_useful_output_gap_ms":200,"useful_output_events":4,
-             "last_response_ms":100,"last_upstream_ms":80,"upstream_bytes":18000,
-             "chunks":4,"bytes":12000,"status":"responding","attempts":[
-                {"provider":"fixture-backup","model":"fixture/reasoning-model","status":"upstream_ready","index":1}]},
-            {"id":"synthetic-flow-limited","elapsed_ms":520,"last_response_ms":null,
-             "chunks":0,"bytes":0,"status":"failed","attempts":[
-                {"provider":"fixture-limited","model":"fixture/text-model","status":"failed","index":1,
-                 "upstream_response_status":429}]},
-            {"id":"synthetic-flow-dispatch","elapsed_ms":900,"last_response_ms":null,
-             "chunks":0,"bytes":0,"status":"failed","attempts":[
-                {"provider":"fixture-offline","model":"fixture/text-model","status":"failed","index":1}]}
-        ]
-    })).expect("fixed synthetic LiveFlow DTO");
-    let mut state=LiveUi {snapshot:Some(snapshot),paused:true,
-        base:"fixture-only".into(),motion:false,selected:Some("synthetic-flow-limited".into()),
-        ..Default::default()};
-    state.show(ui,"fixture-only");
 }

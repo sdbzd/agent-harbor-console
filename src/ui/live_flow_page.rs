@@ -1997,3 +1997,49 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(windows, feature = "fixture-frame-export"))]
+pub(crate) fn fixture_live_frozen(ui: &mut Ui, dense: bool) {
+    // Paused and isolated: no polling, exact-trace fetch or live freshness claim.
+    // The fixture's raw-input guard prevents the pause control being toggled.
+    let mut snapshot: Snapshot=serde_json::from_value(serde_json::json!({
+        "available":true,"dropped":0,
+        "requests":[
+            {"id":"synthetic-flow-wait","elapsed_ms":880,"last_response_ms":null,
+             "chunks":0,"bytes":0,"status":"waiting","attempts":[
+                {"provider":"fixture-primary","model":"fixture/text-model","status":"waiting","index":1}]},
+            {"id":"synthetic-flow-return","elapsed_ms":1800,"first_data_ms":400,
+             "first_useful_output_ms":410,"max_useful_output_gap_ms":200,"useful_output_events":4,
+             "last_response_ms":100,"last_upstream_ms":80,"upstream_bytes":18000,
+             "chunks":4,"bytes":12000,"status":"responding","attempts":[
+                {"provider":"fixture-backup","model":"fixture/reasoning-model","status":"upstream_ready","index":1}]},
+            {"id":"synthetic-flow-limited","elapsed_ms":520,"last_response_ms":null,
+             "chunks":0,"bytes":0,"status":"failed","attempts":[
+                {"provider":"fixture-limited","model":"fixture/text-model","status":"failed","index":1,
+                 "upstream_response_status":429}]},
+            {"id":"synthetic-flow-dispatch","elapsed_ms":900,"last_response_ms":null,
+             "chunks":0,"bytes":0,"status":"failed","attempts":[
+                {"provider":"fixture-offline","model":"fixture/text-model","status":"failed","index":1}]}
+        ]
+    })).expect("fixed synthetic LiveFlow DTO");
+    if dense {
+        for i in 0..32 {
+            let status=if i%4==0 {"failed"}else if i%4==1 {"waiting"}else {"responding"};
+            let attempt=if status=="failed" {"failed"}else if status=="waiting" {"waiting"}else {"upstream_ready"};
+            let provider=if i%2==0 {"fixture-primary"}else {"fixture-backup"};
+            let row=serde_json::from_value(serde_json::json!({
+                "id":format!("synthetic-flow-dense-{i:02}"),"elapsed_ms":1000+i*200,
+                "status":status,"first_data_ms":if status=="responding"{Some(200)}else{None},
+                "chunks":if status=="responding"{3}else{0},"bytes":if status=="responding"{1200}else{0},
+                "useful_output_events":if status=="responding"{Some(3)}else{None},
+                "last_response_ms":if status=="responding"{Some(80)}else{None},
+                "attempts":[{"provider":provider,"model":"fixture/text-model","status":attempt,"index":1}]
+            })).expect("fixed synthetic dense LiveFlow DTO");
+            snapshot.requests.push(row);
+        }
+    }
+    let mut state=LiveUi {snapshot:Some(snapshot),paused:true,
+        base:"fixture-only".into(),motion:false,selected:Some("synthetic-flow-limited".into()),
+        ..Default::default()};
+    state.show(ui,"fixture-only");
+}

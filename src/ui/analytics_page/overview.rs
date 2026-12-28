@@ -589,3 +589,76 @@ mod tests {
         }
     }
 }
+
+// Strictly synthetic native diagnostic input. This code is absent in every
+// normal product executable. Both payloads pass the actual production parsers;
+// no HTTP worker, local credentials or configuration is involved.
+#[cfg(all(windows,feature="fixture-frame-export"))]
+fn fixture_overview_payload(n:usize,missing:bool)->Value {
+    let end=NaiveDate::from_ymd_opt(2026,12,28).expect("fixed fixture date");
+    let mut days=Vec::new();let mut models=Vec::new();
+    for offset in (0..n).rev(){
+        if missing && matches!(offset,3|5) {continue;}
+        let date=end.checked_sub_days(Days::new(offset as u64)).expect("fixed fixture window").to_string();
+        let mut req=0u64;let mut success=0u64;let mut errors=0u64;let mut input=0u64;let mut output=0u64;let mut reported_input=0u64;let mut reported_output=0u64;let mut reported_requests=0u64;
+        // Dense ledger days include known zero days, exactly like Core.
+        if offset%6!=4 {
+            for i in 0..14u64 {
+                let r=(890-i*41)*(1+offset as u64%4);let e=(i+offset as u64)%9;let ok=r-e;
+                let p=r*2700;let c=r*810;let rep_p=p*9/10;let rep_c=c*7/10;
+                req+=r;success+=ok;errors+=e;input+=p;output+=c;reported_input+=rep_p;reported_output+=rep_c;reported_requests+=r*9/10;
+                models.push(serde_json::json!({"date":date,"provider":format!("fixture-ch-{i:02}"),"model_id":format!("fixture-m-{i:02}"),
+                    "total_requests":r,"total_success":ok,"total_errors":e,"total_prompt_tokens":p,"total_completion_tokens":c,
+                    "reported_prompt_tokens":rep_p,"reported_completion_tokens":rep_c,"estimated_prompt_tokens":p-rep_p,"estimated_completion_tokens":c-rep_c,
+                    "token_reported_requests":r*9/10}));
+            }
+        }
+        // Daily directions and attribution exactly sum the returned model rows,
+        // matching Core's single-ledger snapshot (not independent fake totals).
+        days.push(serde_json::json!({"date":date,"total_requests":req,"total_success":success,"total_errors":errors,
+            "total_prompt_tokens":input,"total_completion_tokens":output,"reported_prompt_tokens":reported_input,"reported_completion_tokens":reported_output,
+            "estimated_prompt_tokens":input-reported_input,"estimated_completion_tokens":output-reported_output,
+            "token_reported_requests":reported_requests}));
+    }
+    serde_json::json!({"date_basis":"gateway_local","window_days":n,"total":days.len(),"days":days,"models":models})
+}
+#[cfg(all(windows,feature="fixture-frame-export"))]
+fn fixture_resource_payload(now:u64,missing:bool)->Value {
+    let mut providers=serde_json::Map::new();
+    for i in 0..14u64 {
+        let mut row=serde_json::json!({"key_id":format!("synthetic-analytics-key-{i:02}"),"key":format!("••••K{i:03}"),
+            "rate_limits":{"rpd":{"used":(900-i*31)*3},"tpd":{"used":(900-i*31)*1700}},
+            "cooldown_until":if i%5==0{Some(now+600+i*15)}else{None::<u64>},
+            "next_probe_at":if i%4==0{Some(now+90+i*15)}else{None::<u64>}});
+        if missing && i%3==0{row.as_object_mut().expect("synthetic row").remove("cooldown_until");row["rate_limits"]["tpd"].as_object_mut().unwrap().remove("used");}
+        providers.insert(format!("fixture-ch-{i:02}"),serde_json::json!([row]));
+    }
+    serde_json::json!({"providers":providers,"rtk_enabled":true,
+        "rtk_totals":if missing{serde_json::Value::Null}else{serde_json::json!({"attempted":12_540,"replaced":10_120,"unchanged_or_failed":2_420,
+            "before_chars":2_850_000_000u64,"after_chars":760_000_000u64,"saved_chars":2_090_000_000u64})}})
+}
+#[cfg(all(windows,feature="fixture-frame-export"))]
+pub(super) fn fixture_state(requests:bool,missing:bool)->Option<AnalyticsUi>{
+    let mut state=AnalyticsUi::overview_default();state.overview.requests=requests;
+    let loaded_at=std::time::Instant::now();
+    state.overview.month.value=Some(parse(&fixture_overview_payload(30,missing),30).ok()?);state.overview.month.loaded_at=Some(loaded_at);
+    let now=chrono::Utc::now().timestamp().max(0) as u64;
+    state.overview.rtk.value=Some(parse_resources(&fixture_resource_payload(now,missing)));state.overview.rtk.loaded_at=Some(loaded_at);
+    Some(state)
+}
+#[cfg(all(test,windows,feature="fixture-frame-export"))]
+mod fixture_tests {
+    use super::*;
+    #[test]
+    fn fixture_overview_payloads_bind_dense_period_and_runtime_resources(){
+        let p=parse(&fixture_overview_payload(30,false),30).unwrap();
+        assert_eq!(p.days.len(),30);assert!(p.total(30,Day::tokens).is_some());assert!(p.days.values().any(|d|d.requests==0));
+        assert_eq!(ranks(Some(&p),false,false).unwrap().len(),14);assert_eq!(ranks(Some(&p),true,true).unwrap().len(),14);
+        let r=parse_resources(&fixture_resource_payload(1000,false));
+        assert_eq!(r.saved,Some(2_090_000_000));let k=r.keys.as_deref();assert_eq!(key_ranks(k,false).unwrap().len(),14);assert_eq!(key_ranks(k,true).unwrap().len(),14);
+        assert_eq!(cooldown(k,1000).0,"3");assert_eq!(cooldown(k,1000).1,Some(1090));
+        let p=parse(&fixture_overview_payload(30,true),30).unwrap();assert_eq!(p.days.len(),28);assert!(p.total(30,Day::tokens).is_none());
+        let r=parse_resources(&fixture_resource_payload(1000,true));assert!(r.saved.is_none());assert_eq!(key_ranks(r.keys.as_deref(),false).unwrap().len(),9);
+        assert_eq!(cooldown(r.keys.as_deref(),1000).0,"2+");
+    }
+}

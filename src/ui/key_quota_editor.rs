@@ -103,6 +103,8 @@ impl QuotaEditorState {
     pub(crate) fn confirm_zero(&mut self, checked:bool) {
         self.zero_confirmation=if checked {self.confirmation()}else{None};
     }
+    #[cfg(test)]
+    pub(crate) fn zero_confirmed_for_test(&self)->bool{self.zero_confirmed()}
     fn zero_confirmed(&self) -> bool { self.confirmation().is_some_and(|current|self.zero_confirmation.as_ref()==Some(&current)) }
     #[cfg(test)]
     pub(crate) fn apply_for_test(&mut self)->Result<WriteTicket,QuotaError>{self.apply()}
@@ -226,13 +228,21 @@ pub(crate) struct QuotaEditorFrame {
     confirm_bounds:Option<egui::Rect>,
     apply:Option<egui::Rect>,
     apply_bounds:Option<egui::Rect>,
+    #[cfg(test)]
+    used_bounds:[Option<egui::Rect>;4],
+    #[cfg(test)]
+    required_digit_widths:[f32;2],
 }
 #[cfg(test)]
 impl QuotaEditorFrame {
     pub(crate) fn apply_for_test_rect(&self)->Option<egui::Rect>{self.apply}
+    pub(crate) fn geometry_for_test(&self)->([Option<egui::Rect>;4],Option<egui::Rect>,Option<egui::Rect>,Option<egui::Rect>,[Option<egui::Rect>;4],[f32;2]){
+        (self.field_bounds,self.scroll_view,self.confirm_bounds,self.apply_bounds,self.used_bounds,self.required_digit_widths)
+    }
 }
 impl Default for QuotaEditorFrame {
-    fn default()->Self {Self {write:None,fields:[None;4],field_bounds:[None;4],scroll_view:None,evidence_toggle:[None;4],confirm:None,confirm_bounds:None,apply:None,apply_bounds:None}}
+    fn default()->Self {Self {write:None,fields:[None;4],field_bounds:[None;4],scroll_view:None,evidence_toggle:[None;4],confirm:None,confirm_bounds:None,apply:None,apply_bounds:None,
+        #[cfg(test)] used_bounds:[None;4],#[cfg(test)] required_digit_widths:[0.0;2]}}
 }
 pub(crate) fn render(ui:&mut egui::Ui,state:&mut QuotaEditorState,access:QuotaEditorAccess)->QuotaEditorFrame {
     let mut frame=QuotaEditorFrame::default();
@@ -242,123 +252,157 @@ pub(crate) fn render(ui:&mut egui::Ui,state:&mut QuotaEditorState,access:QuotaEd
         state.close();
         return frame;
     }
-    ui.heading(tr("Key 配额策略","Key quota policy"));
-    // No secret, edit token, raw backend error, or credential is painted.
-    if let Some(scope)=&state.scope {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(scope.target.provider());
-            ui.monospace(scope.target.fingerprint());
-        });
-    }
-    if !access.verified() {
-        ui.label(tr("管理接口尚未验证，编辑未启用","Management endpoint not verified; editing disabled"));
-    }
-    if let Some(outcome)=state.outcome() {ui.label(outcome_text(outcome));}
-    if let Some(error)=state.write_error {ui.label(error_text(error));}
-    if let Some(error)=state.error() {ui.label(error_text(error));}
-    let Some(policy)=state.policy().cloned() else {
-        ui.label(if state.stage==Stage::Loading {tr("正在读取","Reading")} else if state.stage==Stage::Saving {
-            tr("正在保存并独立回读","Saving and independently reading back")
-        } else {tr("配额证据未知","Quota evidence unknown")});
-        return frame;
-    };
-    if let Some(reason)=policy.hold_reason() {ui.label(hold_text(reason));}
-    ui.label(tr("留空 = 继承；0 = 硬上限。— = 无已报告证据，不等于零。","Blank = inherit; 0 = hard cap. — = no reported evidence, not zero."));
     let editable=access.verified()&&state.editable();
-    let axes=policy.axes();
-    let narrow=ui.available_width()<720.0;
-    if narrow {
-        // C60 workbench detail rail (262/332 logical px), not full viewport.
-        // Reserve the footer outside the scroll area so explicit Apply and
-        // the zero confirmation never disappear below the first viewport.
-        let footer=if editable {120.0}else{45.0};
-        let body_height=(ui.available_height()-footer).max(24.0);
-        // Match C60 compact controls: mouse retains wheel + real scrollbar;
-        // a detected touchscreen keeps its native content pan.
-        use egui::containers::scroll_area::ScrollSource;
-        let scroll_source=if ui.input(|i|i.has_touch_screen()){ScrollSource::ALL}
-            else{ScrollSource::SCROLL_BAR|ScrollSource::MOUSE_WHEEL};
-        let scroll=egui::ScrollArea::vertical().id_salt("quota_editor_narrow_body")
-            .max_height(body_height).min_scrolled_height(0.0).auto_shrink([false,false])
-            .scroll_source(scroll_source)
-            .show(ui,|ui| {
-                for (i,name) in ["RPM","TPM","RPD","TPD"].into_iter().enumerate() {
-                    ui.push_id(("quota_axis",i),|ui| {
-                        ui.strong(name);
-                        let mut value=state.fields()[i].clone();
-                        let width=(ui.available_width()-14.0).max(20.0);
-                        let resp=ui.add_enabled(editable,egui::TextEdit::singleline(&mut value)
-                            .id_salt("quota_manual").desired_width(width).hint_text(tr("继承","Inherit")).char_limit(32));
-                        frame.fields[i]=Some(resp.interact_rect);
-                        frame.field_bounds[i]=Some(resp.rect);
-                        if resp.changed(){state.set_field(i,value);}
-                        let a=axes[i];
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(tr("当前手动","Current manual"));ui.monospace(manual_text(a.manual_limit));
-                            ui.label(tr("有效上限","Effective cap"));ui.monospace(limit_text(a.effective_limit));
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(tr("已用量","Used"));ui.monospace(limit_text(a.used));
-                        });
-                        let detail=egui::CollapsingHeader::new(tr("来源证据","Source evidence")).id_salt("quota_source_details").default_open(false)
-                            .show(ui,|ui| {
-                                for (label,value) in [
-                                    (tr("原配置","YAML configured"),limit_text(a.yaml_configured_limit)),
-                                    (tr("生效配置","Configured"),limit_text(a.configured_limit)),
-                                    (tr("官方上限","Official"),limit_text(a.official_limit)),
-                                    (tr("响应头上限","Header"),limit_text(a.header_limit)),
-                                    (tr("渠道默认","Provider default"),limit_text(a.provider_default_limit)),
-                                    (tr("有效来源","Effective source"),source_text(a.effective_source).into()),
-                                ] {
-                                    ui.horizontal_wrapped(|ui|{ui.label(label);ui.monospace(value);});
-                                }
-                            });
-                        frame.evidence_toggle[i]=Some(detail.header_response.interact_rect);
-                        ui.separator();
+    // Reserve enough for both potential validation and zero confirmation,
+    // even when a keystroke inside the body changes the draft this frame.
+    // Measure wrapped labels with the actual current font and width.
+    let body_font=egui::TextStyle::Body.resolve(ui.style());
+    let gap=ui.spacing().item_spacing.y;
+    let button_h=ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Button));
+    let measure=|s:&str,indent:f32|ui.painter().layout(s.to_owned(),body_font.clone(),
+        ui.visuals().text_color(),(ui.available_width()-indent).max(20.0)).size().y;
+    let footer=if editable {
+        button_h + 4.0*gap + 8.0
+            + measure(error_text(QuotaError::InvalidDraft),0.0)
+            + measure(tr("确认此草稿含零上限，将阻止新的派发","Confirm this draft has a zero cap that blocks new dispatches"),
+                ui.spacing().icon_width+ui.spacing().icon_spacing+8.0).max(button_h)
+    } else {button_h+gap*2.0+8.0};
+    let body_height=(ui.available_height()-footer).max(24.0);
+    use egui::containers::scroll_area::ScrollSource;
+    let scroll_source=if ui.input(|i|i.has_touch_screen()){ScrollSource::ALL}
+        else{ScrollSource::SCROLL_BAR|ScrollSource::MOUSE_WHEEL};
+    // Header, status and every evidence row share this one clipped viewport.
+    // Never place a second unbounded grid underneath the fixed Apply footer.
+    let scroll=egui::ScrollArea::vertical().id_salt("quota_editor_body")
+        .max_height(body_height).min_scrolled_height(0.0).auto_shrink([false,false])
+        .scroll_source(scroll_source).show(ui,|ui| {
+        ui.heading(tr("Key 配额策略","Key quota policy"));
+        // No secret, edit token, raw backend error, or credential is painted.
+        if let Some(scope)=&state.scope {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(scope.target.provider());
+                ui.monospace(scope.target.fingerprint());
+            });
+        }
+        if !access.verified() {
+            ui.label(tr("管理接口尚未验证，编辑未启用","Management endpoint not verified; editing disabled"));
+        }
+        if let Some(outcome)=state.outcome() {ui.label(outcome_text(outcome));}
+        if let Some(error)=state.write_error {ui.label(error_text(error));}
+        if let Some(error)=state.error() {ui.label(error_text(error));}
+        let Some(policy)=state.policy().cloned() else {
+            ui.label(if state.stage==Stage::Loading {tr("正在读取","Reading")} else if state.stage==Stage::Saving {
+                tr("正在保存并独立回读","Saving and independently reading back")
+            } else {tr("配额证据未知","Quota evidence unknown")});
+            return;
+        };
+        if let Some(reason)=policy.hold_reason() {ui.label(hold_text(reason));}
+        ui.label(tr("留空 = 继承；0 = 硬上限。— = 无已报告证据，不等于零。","Blank = inherit; 0 = hard cap. — = no reported evidence, not zero."));
+        if state.stage==Stage::Saving {ui.label(tr("正在保存并独立回读","Saving and independently reading back"));}
+        let axes=policy.axes();
+        let digit_w=ui.painter().layout_no_wrap(u64::MAX.to_string(),egui::FontId::monospace(12.0),ui.visuals().text_color()).size().x;
+        if ui.available_width()<760.0_f32.max(136.0+4.0*(digit_w+2.0)+40.0) {
+        for (i,name) in ["RPM","TPM","RPD","TPD"].into_iter().enumerate() {
+            ui.push_id(("quota_axis",i),|ui| {
+                ui.strong(name);
+                let mut value=state.fields()[i].clone();
+                let width=(ui.available_width()-14.0).max(20.0);
+                let resp=ui.add_enabled(editable,egui::TextEdit::singleline(&mut value)
+                    .id_salt("quota_manual").desired_width(width).hint_text(tr("继承","Inherit")).char_limit(32));
+                frame.fields[i]=Some(resp.interact_rect);
+                frame.field_bounds[i]=Some(resp.rect);
+                if resp.changed(){state.set_field(i,value);}
+                let a=axes[i];
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr("当前手动","Current manual"));ui.monospace(manual_text(a.manual_limit));
+                    ui.label(tr("有效上限","Effective cap"));ui.monospace(limit_text(a.effective_limit));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr("已用量","Used"));ui.monospace(limit_text(a.used));
+                });
+                let detail=egui::CollapsingHeader::new(tr("来源证据","Source evidence")).id_salt("quota_source_details").default_open(false)
+                    .show(ui,|ui| {
+                        for (label,value) in [
+                            (tr("原配置","YAML configured"),limit_text(a.yaml_configured_limit)),
+                            (tr("生效配置","Configured"),limit_text(a.configured_limit)),
+                            (tr("官方上限","Official"),limit_text(a.official_limit)),
+                            (tr("响应头上限","Header"),limit_text(a.header_limit)),
+                            (tr("渠道默认","Provider default"),limit_text(a.provider_default_limit)),
+                            (tr("有效来源","Effective source"),source_text(a.effective_source).into()),
+                        ] {
+                            ui.horizontal_wrapped(|ui|{ui.label(label);ui.monospace(value);});
+                        }
                     });
+                frame.evidence_toggle[i]=Some(detail.header_response.interact_rect);
+                ui.separator();
+            });
+        }
+        } else {
+            // Explicit cell widths, independent of egui::Grid's prior-frame
+            // measurements. Spend the available modal width, not a fixed
+            // 40 px input or capped columns leaving the inspector half empty.
+            let label_w=136.0;
+            let spacing=8.0;
+            let value_w=((ui.available_width()-label_w-4.0*spacing-8.0)/4.0).max(40.0);
+            fn cell<R>(ui:&mut egui::Ui,w:f32,add:impl FnOnce(&mut egui::Ui)->R)->R {
+                ui.allocate_ui_with_layout(egui::vec2(w,ui.spacing().interact_size.y),
+                    egui::Layout::top_down(egui::Align::Min),|ui|{
+                        ui.set_width(w);
+                        add(ui)
+                    }).inner
+            }
+            fn row(ui:&mut egui::Ui,label:&str,values:[String;4],label_w:f32,value_w:f32)->[egui::Rect;4] {
+                ui.horizontal(|ui|{
+                    ui.spacing_mut().item_spacing.x=8.0;
+                    cell(ui,label_w,|ui|{ui.label(label);});
+                    values.map(|value|cell(ui,value_w,|ui|ui.label(egui::RichText::new(value).monospace().size(12.0)).rect))
+                }).inner
+            }
+            row(ui,tr("配额轴","Quota axis"),["RPM","TPM","RPD","TPD"].map(str::to_owned),label_w,value_w);
+            ui.horizontal(|ui|{
+                ui.spacing_mut().item_spacing.x=spacing;
+                cell(ui,label_w,|ui|{ui.label(tr("手动草稿","Manual draft"));});
+                for i in 0..4 {
+                    let mut value=state.fields()[i].clone();
+                    let resp=cell(ui,value_w,|ui|ui.add_enabled_ui(editable,|ui|{
+                        ui.add_sized(egui::vec2(value_w,ui.spacing().interact_size.y),
+                            egui::TextEdit::singleline(&mut value).id_salt(("quota_manual",i))
+                            .font(egui::FontId::monospace(12.0))
+                            .desired_width((value_w-14.0).max(20.0))
+                            .hint_text(tr("继承","Inherit")).char_limit(32))
+                    }).inner);
+                    frame.fields[i]=Some(resp.interact_rect);
+                    frame.field_bounds[i]=Some(resp.rect);
+                    if resp.changed() {state.set_field(i,value);}
                 }
             });
-        frame.scroll_view=Some(scroll.inner_rect);
-    } else {
-    let width=((ui.available_width()-170.0)/4.0-12.0).clamp(80.0,155.0);
-    // Only draft fields accept input. Every other cell is authoritative
-    // readback, and remains unchanged during typing.
-    egui::Grid::new("quota_editor_evidence_grid").num_columns(5).spacing([12.0,6.0]).striped(true).show(ui,|ui|{
-        ui.label(tr("配额轴","Quota axis"));
-        for name in ["RPM","TPM","RPD","TPD"] {ui.strong(name);}
-        ui.end_row();
-        ui.label(tr("手动草稿","Manual draft"));
-        for i in 0..4 {
-            let mut value=state.fields()[i].clone();
-            let resp=ui.add_enabled(editable,egui::TextEdit::singleline(&mut value).id_salt(("quota_manual",i))
-                .desired_width(width).hint_text(tr("继承","Inherit")).char_limit(32));
-            frame.fields[i]=Some(resp.interact_rect);
-            frame.field_bounds[i]=Some(resp.rect);
-            if resp.changed() { state.set_field(i,value); }
+            row(ui,tr("当前手动值","Current manual"),axes.map(|a|manual_text(a.manual_limit)),label_w,value_w);
+            let evidence=[
+                (tr("原配置","YAML configured"),axes.map(|a|a.yaml_configured_limit)),
+                (tr("生效配置","Configured"),axes.map(|a|a.configured_limit)),
+                (tr("官方上限","Official"),axes.map(|a|a.official_limit)),
+                (tr("响应头上限","Header"),axes.map(|a|a.header_limit)),
+                (tr("渠道默认","Provider default"),axes.map(|a|a.provider_default_limit)),
+                (tr("有效上限","Effective cap"),axes.map(|a|a.effective_limit)),
+            ];
+            for (label,values) in evidence {
+                row(ui,label,values.map(limit_text),label_w,value_w);
+            }
+            row(ui,tr("有效来源","Effective source"),axes.map(|a|source_text(a.effective_source).to_owned()),label_w,value_w);
+            let _used=row(ui,tr("已用量","Used"),axes.map(|a|limit_text(a.used)),label_w,value_w);
+            #[cfg(test)]
+            {
+                frame.used_bounds=_used.map(Some);
+                frame.required_digit_widths=[u32::MAX.to_string(),u64::MAX.to_string()].map(|value|{
+                    ui.painter().layout_no_wrap(value,egui::FontId::monospace(12.0),ui.visuals().text_color()).size().x
+                });
+            }
         }
-        ui.end_row();
-        ui.label(tr("当前手动值","Current manual"));
-        for a in axes {ui.label(manual_text(a.manual_limit));}
-        ui.end_row();
-        let evidence=[
-            (tr("原配置","YAML configured"),axes.map(|a|a.yaml_configured_limit)),
-            (tr("生效配置","Configured"),axes.map(|a|a.configured_limit)),
-            (tr("官方上限","Official"),axes.map(|a|a.official_limit)),
-            (tr("响应头上限","Header"),axes.map(|a|a.header_limit)),
-            (tr("渠道默认","Provider default"),axes.map(|a|a.provider_default_limit)),
-            (tr("有效上限","Effective cap"),axes.map(|a|a.effective_limit)),
-        ];
-        for (label,values) in evidence {
-            ui.label(label); for limit in values {ui.label(limit_text(limit));} ui.end_row();
-        }
-        ui.label(tr("有效来源","Effective source"));
-        for a in axes {ui.label(source_text(a.effective_source));}
-        ui.end_row();
-        ui.label(tr("已用量","Used"));
-        for a in axes {ui.label(limit_text(a.used));}
-        ui.end_row();
     });
-    }
+    frame.scroll_view=Some(scroll.inner_rect);
+    // A loading/unavailable body has no policy and therefore no Apply;
+    // the shell's Reload and Close remain reachable.
+    if state.policy().is_none(){return frame;}
     if editable && state.draft().is_err() {ui.label(error_text(QuotaError::InvalidDraft));}
     let needs_zero=state.confirmation().is_some();
     if needs_zero {

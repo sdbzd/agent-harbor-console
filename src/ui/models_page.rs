@@ -2162,24 +2162,3 @@ mod auto_file_row_tests {
     }
 }
 
-
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-pub(crate) fn fixture_catalog_inspection(ui: &mut Ui, models: &[ModelView], inspected: Option<&str>) {
-    // A fixed synthetic selection, not a simulated click or live deployment.
-    // The real catalog renderer retains its own production theme boundary.
-    let mut mui=ModelsUi { deployments_view:false, filter:0, inspected_id:inspected.map(str::to_owned), ..Default::default() };
-    let _=show(ui,models,None,None,None,false,false,None,false,false,None,"",&mut mui);
-}
-
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-pub(crate) fn fixture_enabled_default(ui: &mut Ui, models: &[ModelView]) -> bool {
-    // Synthetic fresh catalog/allowlist evidence is passed to the same default
-    // product view. This makes the real 48/678 counters visible; no external
-    // dispatch exists. Driver suppresses all input, and rejects any returned
-    // action instead of executing it. Local Auto write permission stays false.
-    let mut state=ModelsUi::default();
-    let enabled=models.iter().filter(|m|m.reported_enabled==Some(true)).map(|m|m.model.clone()).collect::<Vec<_>>();
-    if enabled.len()!=48 || models.len()!=678 {return false;}
-    let action=show(ui,models,Some(&enabled),None,None,false,true,None,false,false,None,"",&mut state);
-    matches!(action,ModelsAction::None) && state.deployments_view && state.filter==1
-}

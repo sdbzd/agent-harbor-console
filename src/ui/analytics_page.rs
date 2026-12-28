@@ -1500,22 +1500,3 @@ fn metadata_and_failure_tabs_keep_unknown_distinct_and_omit_duplicate_gateway_ca
         }
     }
 }
-
-
-#[cfg(all(windows, feature = "fixture-frame-export"))]
-pub(crate) fn fixture_week_request_overview(ui: &mut Ui, history: &crate::gateway::UsageHistory) {
-    // Capture a lower, normally scrolled production block by its exact renderer.
-    // The caller applies the same theme boundary as the Analytics page.
-    week_request_overview(ui, history);
-}
-
-#[cfg(all(windows,feature="fixture-frame-export"))]
-pub(crate) fn fixture_native_overview(ui:&mut Ui,snap:&Snapshot,analytics:Option<&AnalyticsView>,
-    circuits:Option<&Vec<crate::gateway::CircuitView>>,live:Option<crate::ui::live_flow_page::LivePreview>,requests:bool,missing:bool)->bool {
-    let Some(mut state)=overview::fixture_state(requests,missing) else{return false;};
-    if analytics.is_some(){state.metadata_loaded();}
-    let history=crate::gateway::UsageHistory::new(crate::kernel::repaint::repaint_fn(||{}));
-    // Actual product entrypoint. No network/polling of any Fetcher, no fake
-    // visual surface or alternate renderer. The diagnostic driver filters input.
-    !show_with_overview(ui,snap,analytics,None,&history,false,&mut state,"fixture-only",circuits,live) && state.tab==5
-}

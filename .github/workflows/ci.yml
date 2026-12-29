@@ -1,130 +1,129 @@
-name: Windows C62 quota layout and isolated F62 diagnostic
+name: Windows C63 deployment and service target regression
 on:
   pull_request:
 permissions:
   contents: read
 jobs:
-  native-fixture:
+  check:
     if: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' }}
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - name: Bind exact diagnostic-only source, never publish
+      - name: Bind exact clean product source, never publish
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $head = (git rev-parse HEAD).Trim()
-          $p = '2af3cb1a7f9328c8a2b35ab98fa53b7a3a0ebf99'
-          $f = '7e7fd6ffe8fb4fb5d3e0ab407ec014b2ad292dce'
+          $p = '62060d55f51cfc51eb12f4ff4358715375e231a5'
+          $old = '2af3cb1a7f9328c8a2b35ab98fa53b7a3a0ebf99'
           if ($env:GITHUB_REPOSITORY -cne 'sdbzd/agent-harbor-console' -or '${{ github.event.pull_request.number }}' -cne '36' -or '${{ github.event.pull_request.base.ref }}' -cne 'stage/daily-usage-console-test-011-1' -or '${{ github.event.pull_request.base.sha }}' -cne '0e2d681c3e6776332e45ff17ffed5d4c646c2383') { throw 'Unexpected PR' }
-          if ((git rev-list --parents -n 1 HEAD).Trim() -cne "$head c9a8c4461beafd4a570aaf8c36365a52b84cd223 $f") { throw 'Wrapper lineage' }
-          if ((git rev-parse "$f^").Trim() -cne $p -or (git rev-parse "$f^{tree}").Trim() -cne '448a0a1cc43be6565e432da730a4fc9e7678b7e1' -or (git rev-parse "$p^{tree}").Trim() -cne '04be05ca7bf3b55919e4a677bad21fb6c86b458f') { throw 'Fixture lineage' }
-          $wrapper = @(git diff --name-only --no-renames $f $head)
+          if ((git rev-list --parents -n 1 HEAD).Trim() -cne "$head f9c9e5964cf89ddbc362940fdddcce203e15578e $p") { throw 'Wrapper lineage' }
+          if ((git rev-parse "$p^").Trim() -cne $old -or (git rev-parse "$p^{tree}").Trim() -cne '9a1ecc6d4f7cd21ad438df1187575ca1e2bcf0c0') { throw 'Clean product lineage' }
+          $wrapper = @(git diff --name-only --no-renames $p $head)
           if ($wrapper.Count -ne 1 -or $wrapper[0] -cne '.github/workflows/ci.yml') { throw 'Wrapper scope' }
           $expected = @{
-            'Cargo.lock' = 'a959999222e0e0b774fa4c8d3c691d8aa03f4673'
-            'Cargo.toml' = 'a9e013c9cace9f6d160826d63787b4e745a8c641'
-            'src/main.rs' = '345405faab8c16bd46d49f4842e9a984241f0db4'
-            'src/ui/key_quota_workspace.rs' = 'dec83f000f3725ed1efadb62ad5f8a0ee00bef74'
-            'src/fixture_capture.rs' = 'b7ff30d7e3283886b47af0d4e38f57c4c4710ca0'
+            'src/main.rs' = '4c5c504e40cc7a37835f638eb1f1c91ff5e6fee9'
+            'src/kernel/config_io/mod.rs' = '9af94148245f62c6fe92cdb427e3982923f40477'
+            'src/kernel/i18n.rs' = 'dfb3e3104f85a9d1ce56e9467f49a884ed45dea1'
+            'src/kernel/service.rs' = '19d872e42f89aa90fe2ad8000cc3afef5ec00433'
           }
-          $changed = @(git diff --name-only --no-renames $p $f)
-          if ($changed.Count -ne $expected.Count -or (Compare-Object $changed @($expected.Keys) -CaseSensitive)) { throw 'Diagnostic scope' }
-          git checkout --detach $f
-          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD).Trim() -cne $f) { throw 'Checkout failed' }
+          $changed = @(git diff --name-only --no-renames $old $p)
+          if ($changed.Count -ne $expected.Count -or (Compare-Object $changed @($expected.Keys) -CaseSensitive)) { throw 'Clean scope' }
+          git checkout --detach $p
+          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD).Trim() -cne $p) { throw 'Checkout failed' }
           foreach ($v in $expected.GetEnumerator()) {
             if ((git rev-parse "HEAD:$($v.Key)").Trim() -cne $v.Value) { throw "Unexpected blob $($v.Key)" }
           }
-          if ((git rev-parse 'HEAD:src/ui/keys_page.rs').Trim() -cne 'c4be5abfc1787adb8196be28b8b471b1a3a2f81a') { throw 'Key product mismatch' }
-          "HARBOR_FIXTURE_SOURCE=$f" | Add-Content -LiteralPath $env:GITHUB_ENV
+          "HARBOR_PRODUCT_SOURCE=$p" | Add-Content -LiteralPath $env:GITHUB_ENV
       - run: rustup update stable
-      - name: Clean product locked regression and candidate build (no publish)
+      - name: Locked regression and candidate build
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $p = '2af3cb1a7f9328c8a2b35ab98fa53b7a3a0ebf99'
-          $old = '4586e977c86f1fe5755609cc219e9e27c213024c'
-          if ((git rev-parse "$p^").Trim() -cne $old) { throw 'Clean product parent' }
-          $delta = @(git diff --name-only --no-renames $old $p)
-          if ($delta.Count -ne 2 -or (Compare-Object $delta @('src/ui/key_quota_editor.rs','src/ui/key_quota_workspace.rs') -CaseSensitive)) { throw 'Clean product delta' }
-          git checkout --detach $p
-          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD).Trim() -cne $p) { throw 'Clean checkout' }
-          if ((git rev-parse 'HEAD:src/ui/key_quota_editor.rs').Trim() -cne '65f64bb5e5ac97e67f076529985ff2434b75a15a' -or (git rev-parse 'HEAD:src/ui/key_quota_workspace.rs').Trim() -cne 'd9e9c758f492975a613b6ed7dbc3965da36e2d89') { throw 'Product blob mismatch' }
-          $env:GITHUB_SHA = $p
+          $env:GITHUB_SHA = $env:HARBOR_PRODUCT_SOURCE
           $env:CARGO_TERM_COLOR = 'never'
           cargo +stable check --locked --all-targets
           if ($LASTEXITCODE -ne 0) { throw 'Product check failed' }
           $lines = @(& cargo +stable test --locked --all-targets 2>&1 | ForEach-Object { $_.ToString() })
           $lines | Write-Host
           if ($LASTEXITCODE -ne 0) { throw 'Product regression failed' }
-          $test = 'ui::key_quota_workspace::tests::mounted_c61_quota_layout_keeps_evidence_and_footer_disjoint_at_native_sizes'
-          if (@($lines | Where-Object { $_ -cmatch ('^test ' + [regex]::Escape($test) + ' \.\.\. ok$') }).Count -ne 1) { throw 'Missing exact geometry regression' }
+          foreach ($test in @('deployment_dir_tests::diagnostic_and_app_share_positional_env_saved_precedence','kernel::service::tests::service_target_matches_http_url_port_and_fails_closed_for_ambiguous_hosts','ui::key_quota_workspace::tests::mounted_c61_quota_layout_keeps_evidence_and_footer_disjoint_at_native_sizes')) {
+            if (@($lines | Where-Object { $_ -cmatch ('^test ' + [regex]::Escape($test) + ' \.\.\. ok$') }).Count -ne 1) { throw "Missing exact regression: $test" }
+          }
           cargo +stable build --locked --release
-          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD).Trim() -cne $p) { throw 'Product build failed' }
-          $dest = New-Item -ItemType Directory -Path product-dist
-          $exe = Join-Path $dest.FullName 'fag-console.exe'
-          Copy-Item -LiteralPath target/release/fag-console.exe -Destination $exe
-          (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content -LiteralPath (Join-Path $dest.FullName 'SHA256.txt') -Encoding ascii
-          $p | Set-Content -LiteralPath (Join-Path $dest.FullName 'SOURCE.txt') -Encoding ascii
-          git checkout --detach $env:HARBOR_FIXTURE_SOURCE
-          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD).Trim() -cne $env:HARBOR_FIXTURE_SOURCE) { throw 'Diagnostic checkout failed' }
-      - uses: actions/upload-artifact@v4
-        with:
-          name: harbor-console-c62-product-${{ github.run_id }}-windows-x64-internal
-          path: product-dist/
-          if-no-files-found: error
-          retention-days: 7
-      - name: Locked fixture check, exact regression and release-mode diagnostic build
+          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD).Trim() -cne $env:HARBOR_PRODUCT_SOURCE) { throw 'Product build failed' }
+      - name: Actual isolated Windows CLI directory precedence
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $env:CARGO_TERM_COLOR = 'never'
-          $env:GITHUB_SHA = $env:HARBOR_FIXTURE_SOURCE
-          if ($env:HARBOR_BUILD_TAG -or $env:HARBOR_PACKAGE_SOURCE) { throw 'Release identity prohibited' }
-          cargo +stable check --locked --features fixture-frame-export
-          if ($LASTEXITCODE -ne 0) { throw 'Check failed' }
-          foreach ($test in @('fixture_capture::tests::quota_fixture_is_closed_case_and_width_set','fixture_capture::tests::foreground_focus_never_qualifies_as_valid_geometry','ui::key_quota_workspace::tests::fixture_mount_uses_strict_policy_and_distinguishes_drafts_and_hold','ui::key_quota_workspace::tests::mounted_c61_quota_layout_keeps_evidence_and_footer_disjoint_at_native_sizes')) {
-            $lines = @(& cargo +stable test --locked --features fixture-frame-export --bin fag-console $test -- --exact 2>&1 | ForEach-Object { $_.ToString() })
-            $lines | Write-Host
-            if ($LASTEXITCODE -ne 0 -or @($lines | Where-Object { $_ -cmatch ('^test ' + [regex]::Escape($test) + ' \.\.\. ok$') }).Count -ne 1) { throw "Missing exact regression: $test" }
-          }
-          cargo +stable build --locked --release --features fixture-frame-export
-          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD).Trim() -cne $env:HARBOR_FIXTURE_SOURCE -or @(git status --porcelain=v1 --untracked-files=no).Count -ne 0) { throw 'Build/source mismatch' }
-          $dest = New-Item -ItemType Directory -Path fixture-dist
-          $exe = Join-Path $dest.FullName 'fag-console-fixture.exe'
+          $root = Join-Path $env:RUNNER_TEMP ('C63-dir-' + [guid]::NewGuid().ToString('N'))
+          $app = Join-Path $root 'exe'
+          $positional = Join-Path $root 'positional'
+          $override = Join-Path $root 'override'
+          $saved = Join-Path $root 'saved'
+          $profile = Join-Path $root 'profile'
+          $appdata = Join-Path $root 'appdata'
+          $settings = Join-Path $appdata 'fag-console'
+          foreach ($d in @($app,$positional,$override,$saved,$profile,$settings)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+          $exe = Join-Path $app 'fag-console.exe'
           Copy-Item -LiteralPath target/release/fag-console.exe -Destination $exe
-          $bytes = [IO.File]::ReadAllBytes($exe)
-          if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4d -or $bytes[1] -ne 0x5a) { throw 'Not PE' }
-          $pe = [BitConverter]::ToInt32($bytes,60)
-          if ($pe -lt 64 -or $pe -gt ($bytes.Length-26) -or [BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes,$pe+4) -ne 0x8664 -or [BitConverter]::ToUInt16($bytes,$pe+24) -ne 0x20b) { throw 'Not x64 PE32+' }
-          $start = [Diagnostics.ProcessStartInfo]::new()
-          $start.FileName = $exe
-          $start.ArgumentList.Add('--fixture-build-identity')
-          $start.WorkingDirectory = $dest.FullName
-          $start.UseShellExecute = $false
-          $start.RedirectStandardOutput = $true
-          $child = [Diagnostics.Process]::Start($start)
-          try {
-            if (!$child.WaitForExit(5000)) { if (!$child.HasExited) { $child.Kill() }; throw 'Identity timed out' }
-            if ($child.ExitCode -ne 0) { throw 'Identity failed' }
-            $seen = $child.StandardOutput.ReadToEnd()
-          } finally { $child.Dispose() }
-          $v = ConvertFrom-Json -InputObject $seen -AsHashtable -ErrorAction Stop
-          if ($v.Count -ne 7 -or !$v.synthetic_only -or $v.schema -cne 'harbor-console-fixture-build-v1' -or $v.build_sha -cne $env:HARBOR_FIXTURE_SOURCE -or $v.production_base -cne '2af3cb1a7f9328c8a2b35ab98fa53b7a3a0ebf99' -or $v.scope -cne 'actual_component_frame_not_full_application' -or $v.fixture_command -cne '--fixture-frame-export') { throw 'Wrong diagnostic identity' }
-          $seen | Set-Content -LiteralPath (Join-Path $dest.FullName 'identity.json') -Encoding utf8
-          (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content -LiteralPath (Join-Path $dest.FullName 'SHA256.txt') -Encoding ascii
-          $proc = Start-Process -FilePath $exe -WorkingDirectory $dest.FullName -WindowStyle Hidden -PassThru
-          try {
-            if (!$proc.WaitForExit(5000)) { if (!$proc.HasExited) { $proc.Kill() }; throw 'No-argument fixture did not exit' }
-            if ($proc.ExitCode -ne 2) { throw 'No-argument fixture failed closed' }
-          } finally { $proc.Dispose() }
+          foreach ($d in @($app,$positional,$override,$saved)) {
+            '{}' | Set-Content -LiteralPath (Join-Path $d 'config.yaml') -Encoding ascii
+            '{}' | Set-Content -LiteralPath (Join-Path $d 'keys.yaml') -Encoding ascii
+          }
+          $pref = Join-Path $settings 'settings.json'
+          @{svc_dir=$saved} | ConvertTo-Json | Set-Content -LiteralPath $pref -Encoding utf8
+          function Assert-Directory($name,$expected,$envValue,$argValue) {
+            $hash = (Get-FileHash -LiteralPath $pref).Hash
+            $start = [Diagnostics.ProcessStartInfo]::new()
+            $start.FileName = $exe
+            $start.WorkingDirectory = $root
+            $start.UseShellExecute = $false
+            $start.CreateNoWindow = $true
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            $start.ArgumentList.Add('--print-config-dir')
+            if ($null -ne $argValue) { $start.ArgumentList.Add($argValue) }
+            $start.Environment['APPDATA'] = $appdata
+            $start.Environment['USERPROFILE'] = $profile
+            $start.Environment['LOCALAPPDATA'] = $appdata
+            $start.Environment.Remove('FAG_GATEWAY_DIR') | Out-Null
+            if ($null -ne $envValue) { $start.Environment['FAG_GATEWAY_DIR'] = $envValue }
+            $proc = [Diagnostics.Process]::Start($start)
+            try {
+              $stdout = $proc.StandardOutput.ReadToEndAsync()
+              $stderr = $proc.StandardError.ReadToEndAsync()
+              if (!$proc.WaitForExit(10000)) { if (!$proc.HasExited) { $proc.Kill() }; throw "$name timed out" }
+              if ($proc.ExitCode -ne 0) { throw "$name failed: $($stderr.Result)" }
+              $out = @($stdout.Result -split '\r?\n' | Where-Object { $_ -ne '' })
+              if ($out.Count -ne 3 -or $out[0] -cne $expected -or $out[1] -cne ('config.yaml: ' + (Join-Path $expected 'config.yaml')) -or $out[2] -cne ('keys.yaml:   ' + (Join-Path $expected 'keys.yaml'))) { throw "$name unexpected output: $($out -join '|')" }
+              if ((Get-FileHash -LiteralPath $pref).Hash -cne $hash) { throw "$name changed settings" }
+              Write-Host "$name PASS"
+            } finally { $proc.Dispose() }
+          }
+          Assert-Directory positional-wins $positional $override $positional
+          Assert-Directory env-wins $override $override $null
+          Assert-Directory invalid-positional $override $override (Join-Path $root 'absent')
+          Assert-Directory blank-env-uses-saved $saved '  ' $null
+          Assert-Directory unset-env-uses-saved $saved $null $null
+          @{svc_dir=(Join-Path $root 'missing')} | ConvertTo-Json | Set-Content -LiteralPath $pref -Encoding utf8
+          Assert-Directory blank-env-falls-back $app '  ' $null
+          Assert-Directory unset-env-falls-back $app $null $null
+          foreach ($d in @($app,$positional,$override,$saved)) {
+            foreach ($f in @('config.yaml','keys.yaml')) { if ((Get-Content -LiteralPath (Join-Path $d $f) -Raw).Trim() -cne '{}') { throw 'Synthetic configuration changed' } }
+          }
+          $dest = New-Item -ItemType Directory -Path product-dist
+          $file = Join-Path $dest.FullName 'fag-console.exe'
+          Copy-Item -LiteralPath $exe -Destination $file
+          (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content -LiteralPath (Join-Path $dest.FullName 'SHA256.txt') -Encoding ascii
+          $env:HARBOR_PRODUCT_SOURCE | Set-Content -LiteralPath (Join-Path $dest.FullName 'SOURCE.txt') -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: harbor-console-f62-quota-fixture-${{ github.run_id }}-windows-x64-internal
-          path: fixture-dist/
+          name: harbor-console-c63-product-${{ github.run_id }}-windows-x64-internal
+          path: product-dist/
           if-no-files-found: error
           retention-days: 7

@@ -248,6 +248,7 @@ pub static EN: &[(&str, &str)] = &[
     ("停止和重启使用强制结束；外部启动的进程须匹配所选程序路径及监听端口。", "Stop and restart force termination; externally launched processes must match the selected executable and listening port."),
     ("服务操作进行中，请稍后修改地址", "Service operation in progress; address cannot be changed yet"),
     ("请先停止当前服务，再修改部署目录", "Stop the current service before changing the deployment directory"),
+    ("启动参数或 FAG_GATEWAY_DIR 已锁定部署目录；请移除启动覆盖后重新打开控制台", "The deployment directory is locked by a startup argument or FAG_GATEWAY_DIR; remove the override and reopen the console."),
     ("所选目录缺少 config.yaml", "Selected directory does not contain config.yaml"),
     ("正在执行本机服务操作…", "Local service operation in progress…"),
     ("正在确认模型放行状态…", "Confirming model gate state…"),

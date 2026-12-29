@@ -57,9 +57,6 @@ impl QuotaWorkspace {
             self.defer_modal=true;ctx.request_repaint();true
         } else {false}
     }
-    #[cfg(all(windows, feature = "fixture-frame-export", not(test)))]
-    fn start_read(&mut self,_target:QuotaTarget,_ctx:&egui::Context)->bool { false }
-    #[cfg(not(all(windows, feature = "fixture-frame-export", not(test))))]
     fn start_read(&mut self,target:QuotaTarget,ctx:&egui::Context)->bool {
         if self.busy(){return false;}
         let Some(ticket)=self.state.open(target.clone()) else {self.close();return false;};
@@ -75,9 +72,6 @@ impl QuotaWorkspace {
         } else {self.pending=Some(Pending::Read{ticket,rx});}
         true
     }
-    #[cfg(all(windows, feature = "fixture-frame-export", not(test)))]
-    fn dispatch_write(&mut self,_ticket:WriteTicket,_ctx:&egui::Context) { self.close(); }
-    #[cfg(not(all(windows, feature = "fixture-frame-export", not(test))))]
     fn dispatch_write(&mut self,ticket:WriteTicket,ctx:&egui::Context) {
         if self.busy() || self.target.is_none(){return;}
         let completion=ticket.completion();
@@ -109,49 +103,6 @@ impl QuotaWorkspace {
                 result=>self.state.finish_write(&completion,result.unwrap_or(Err(QuotaError::Transport))),
             },
         }
-    }
-    // Fixed synthetic visual states. All values pass the production strict
-    // HTTP-response decoder; no real request and no editable secret is used.
-    #[cfg(all(windows, feature = "fixture-frame-export"))]
-    pub(crate) fn mount_synthetic_fixture(&mut self,target:QuotaTarget,mode:&str)->bool {
-        use crate::kernel::gateway::key_quota::parse_quota_read;
-        if target.provider()!="fixture-quota-channel" || target.fingerprint()!="key-0123456789abcdef" {
-            return false;
-        }
-        let editable=matches!(mode,"quota-editable"|"quota-zero");
-        if !editable && mode!="quota-readonly" {return false;}
-        let axis=|yaml:Option<u32>,manual:Option<u32>,official:Option<u32>,header:Option<u32>,
-                  default:Option<u32>,used:Option<u64>| {
-            let configured=manual.or(yaml);
-            let bounded=[configured,official,header].into_iter().flatten().min();
-            let effective=bounded.or(default);
-            let src=effective.map(|limit| if configured==Some(limit) {"configured"}
-                else if official==Some(limit) {"official"} else if header==Some(limit) {"header"} else {"provider_default"});
-            serde_json::json!({"yaml_configured_limit":yaml,"manual_limit":manual,
-                "configured_limit":configured,"official_limit":official,"header_limit":header,
-                "provider_default_limit":default,"effective_limit":effective,"effective_source":src,"used":used})
-        };
-        let body=serde_json::json!({
-            "contract":"harbor.key-quota.v1","provider":target.provider(),"fingerprint":target.fingerprint(),
-            "revision":"9db620f4-6a99-4be8-8e5a-c88eea31ea51",
-            "edit_token":editable.then_some("synthetic-only-no-network"),
-            "editable":editable,"hold_reason":(!editable).then_some("accounting restore pending"),
-            "axes":{
-                "rpm":axis(Some(80),Some(37),None,None,None,editable.then_some(12)),
-                "tpm":axis(Some(50_000),None,Some(20_000),None,None,editable.then_some(2_345)),
-                "rpd":axis(None,None,None,None,Some(1000),editable.then_some(237)),
-                "tpd":axis(None,None,None,None,None,None)
-            }
-        });
-        let Ok(bytes)=serde_json::to_vec(&body) else {return false;};
-        let Ok(snapshot)=parse_quota_read(&target,&bytes) else {return false;};
-        let Some(ticket)=self.state.open(target.clone()) else {return false;};
-        self.target=Some(target);self.defer_modal=false;
-        if !self.state.finish_read(&ticket,Ok(snapshot)) {return false;}
-        // Show an unconfirmed explicit-zero draft, not a fabricated committed cap.
-        if mode=="quota-zero" && !self.state.set_field(0,"0".into()) {return false;}
-        if mode=="quota-editable" && !self.state.set_field(1,"18000".into()) {return false;}
-        self.state.editable()==editable && self.target.is_some()
     }
     pub(crate) fn show_modal(&mut self,ctx:&egui::Context,cmd:&Sender<Cmd>) {
         let was_busy=self.busy();
@@ -214,22 +165,6 @@ mod tests {
     use super::*;
     use crate::gateway::{KeyView,ProviderView};
     use crate::kernel::gateway::key_quota::{fixtures::*,ManualLimits,QuotaOutcome};
-
-    #[cfg(all(windows, feature = "fixture-frame-export"))]
-    #[test]
-    fn fixture_mount_uses_strict_policy_and_distinguishes_drafts_and_hold() {
-        let target=QuotaTarget::new("http://127.0.0.1:1","fixture-quota-channel","key-0123456789abcdef").unwrap();
-        let mut w=QuotaWorkspace::default();
-        assert!(w.mount_synthetic_fixture(target.clone(),"quota-editable"));
-        assert_eq!(w.state.draft().unwrap().0,[Some(37),Some(18000),None,None]);
-        assert!(w.state.editable()&&w.state.can_apply()&&!w.busy());
-        assert!(w.mount_synthetic_fixture(target.clone(),"quota-zero"));
-        assert_eq!(w.state.draft().unwrap().0,[Some(0),None,None,None]);
-        assert!(matches!(w.state.apply_for_test(),Err(QuotaError::ZeroConfirmation)));
-        assert!(w.mount_synthetic_fixture(target,"quota-readonly"));
-        assert!(!w.state.editable()&&!w.state.can_apply()&&!w.busy());
-        assert!(w.state.policy().unwrap().axes().iter().all(|axis|axis.used.is_none()));
-    }
 
     fn target(base:&str,provider:&str,id:&str)->QuotaTarget {
         QuotaTarget::new(base,provider,id).unwrap()

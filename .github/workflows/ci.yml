@@ -1,36 +1,129 @@
-name: Windows CI
+name: Windows C63 deployment and service target regression
 on:
-  push:
-    branches: [main]
   pull_request:
-  workflow_dispatch:
 permissions:
   contents: read
 jobs:
   check:
+    if: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/windows-integration-20261218' }}
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - run: rustup update stable
-      - run: cargo +stable check --locked --all-targets
-      - run: cargo +stable test --locked --all-targets
-      - name: Build Windows portable executable
-        run: cargo +stable build --locked --release
-      - name: Stage portable package
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - name: Bind exact clean product source, never publish
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Path dist -Force | Out-Null
-          Copy-Item target/release/fag-console.exe dist/
-          Copy-Item README.md dist/
-          if (Test-Path CHANGELOG.md) { Copy-Item CHANGELOG.md dist/ }
-          if (Test-Path LICENSE) { Copy-Item LICENSE dist/ }
-          Get-FileHash dist/fag-console.exe -Algorithm SHA256 |
-            ForEach-Object { "$($_.Hash.ToLowerInvariant())  fag-console.exe" } |
-            Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          $head = (git rev-parse HEAD).Trim()
+          $p = '62060d55f51cfc51eb12f4ff4358715375e231a5'
+          $old = '2af3cb1a7f9328c8a2b35ab98fa53b7a3a0ebf99'
+          if ($env:GITHUB_REPOSITORY -cne 'sdbzd/agent-harbor-console' -or '${{ github.event.pull_request.number }}' -cne '36' -or '${{ github.event.pull_request.base.ref }}' -cne 'stage/daily-usage-console-test-011-1' -or '${{ github.event.pull_request.base.sha }}' -cne '0e2d681c3e6776332e45ff17ffed5d4c646c2383') { throw 'Unexpected PR' }
+          if ((git rev-list --parents -n 1 HEAD).Trim() -cne "$head f9c9e5964cf89ddbc362940fdddcce203e15578e $p") { throw 'Wrapper lineage' }
+          if ((git rev-parse "$p^").Trim() -cne $old -or (git rev-parse "$p^{tree}").Trim() -cne '9a1ecc6d4f7cd21ad438df1187575ca1e2bcf0c0') { throw 'Clean product lineage' }
+          $wrapper = @(git diff --name-only --no-renames $p $head)
+          if ($wrapper.Count -ne 1 -or $wrapper[0] -cne '.github/workflows/ci.yml') { throw 'Wrapper scope' }
+          $expected = @{
+            'src/main.rs' = '4c5c504e40cc7a37835f638eb1f1c91ff5e6fee9'
+            'src/kernel/config_io/mod.rs' = '9af94148245f62c6fe92cdb427e3982923f40477'
+            'src/kernel/i18n.rs' = 'dfb3e3104f85a9d1ce56e9467f49a884ed45dea1'
+            'src/kernel/service.rs' = '19d872e42f89aa90fe2ad8000cc3afef5ec00433'
+          }
+          $changed = @(git diff --name-only --no-renames $old $p)
+          if ($changed.Count -ne $expected.Count -or (Compare-Object $changed @($expected.Keys) -CaseSensitive)) { throw 'Clean scope' }
+          git checkout --detach $p
+          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD).Trim() -cne $p) { throw 'Checkout failed' }
+          foreach ($v in $expected.GetEnumerator()) {
+            if ((git rev-parse "HEAD:$($v.Key)").Trim() -cne $v.Value) { throw "Unexpected blob $($v.Key)" }
+          }
+          "HARBOR_PRODUCT_SOURCE=$p" | Add-Content -LiteralPath $env:GITHUB_ENV
+      - run: rustup update stable
+      - name: Locked regression and candidate build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:GITHUB_SHA = $env:HARBOR_PRODUCT_SOURCE
+          $env:CARGO_TERM_COLOR = 'never'
+          cargo +stable check --locked --all-targets
+          if ($LASTEXITCODE -ne 0) { throw 'Product check failed' }
+          $lines = @(& cargo +stable test --locked --all-targets 2>&1 | ForEach-Object { $_.ToString() })
+          $lines | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw 'Product regression failed' }
+          foreach ($test in @('deployment_dir_tests::diagnostic_and_app_share_positional_env_saved_precedence','kernel::service::tests::service_target_matches_http_url_port_and_fails_closed_for_ambiguous_hosts','ui::key_quota_workspace::tests::mounted_c61_quota_layout_keeps_evidence_and_footer_disjoint_at_native_sizes')) {
+            if (@($lines | Where-Object { $_ -cmatch ('^test ' + [regex]::Escape($test) + ' \.\.\. ok$') }).Count -ne 1) { throw "Missing exact regression: $test" }
+          }
+          cargo +stable build --locked --release
+          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD).Trim() -cne $env:HARBOR_PRODUCT_SOURCE) { throw 'Product build failed' }
+      - name: Actual isolated Windows CLI directory precedence
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP ('C63-dir-' + [guid]::NewGuid().ToString('N'))
+          $app = Join-Path $root 'exe'
+          $positional = Join-Path $root 'positional'
+          $override = Join-Path $root 'override'
+          $saved = Join-Path $root 'saved'
+          $profile = Join-Path $root 'profile'
+          $appdata = Join-Path $root 'appdata'
+          $settings = Join-Path $appdata 'fag-console'
+          foreach ($d in @($app,$positional,$override,$saved,$profile,$settings)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+          $exe = Join-Path $app 'fag-console.exe'
+          Copy-Item -LiteralPath target/release/fag-console.exe -Destination $exe
+          foreach ($d in @($app,$positional,$override,$saved)) {
+            '{}' | Set-Content -LiteralPath (Join-Path $d 'config.yaml') -Encoding ascii
+            '{}' | Set-Content -LiteralPath (Join-Path $d 'keys.yaml') -Encoding ascii
+          }
+          $pref = Join-Path $settings 'settings.json'
+          @{svc_dir=$saved} | ConvertTo-Json | Set-Content -LiteralPath $pref -Encoding utf8
+          function Assert-Directory($name,$expected,$envValue,$argValue) {
+            $hash = (Get-FileHash -LiteralPath $pref).Hash
+            $start = [Diagnostics.ProcessStartInfo]::new()
+            $start.FileName = $exe
+            $start.WorkingDirectory = $root
+            $start.UseShellExecute = $false
+            $start.CreateNoWindow = $true
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            $start.ArgumentList.Add('--print-config-dir')
+            if ($null -ne $argValue) { $start.ArgumentList.Add($argValue) }
+            $start.Environment['APPDATA'] = $appdata
+            $start.Environment['USERPROFILE'] = $profile
+            $start.Environment['LOCALAPPDATA'] = $appdata
+            $start.Environment.Remove('FAG_GATEWAY_DIR') | Out-Null
+            if ($null -ne $envValue) { $start.Environment['FAG_GATEWAY_DIR'] = $envValue }
+            $proc = [Diagnostics.Process]::Start($start)
+            try {
+              $stdout = $proc.StandardOutput.ReadToEndAsync()
+              $stderr = $proc.StandardError.ReadToEndAsync()
+              if (!$proc.WaitForExit(10000)) { if (!$proc.HasExited) { $proc.Kill() }; throw "$name timed out" }
+              if ($proc.ExitCode -ne 0) { throw "$name failed: $($stderr.Result)" }
+              $out = @($stdout.Result -split '\r?\n' | Where-Object { $_ -ne '' })
+              if ($out.Count -ne 3 -or $out[0] -cne $expected -or $out[1] -cne ('config.yaml: ' + (Join-Path $expected 'config.yaml')) -or $out[2] -cne ('keys.yaml:   ' + (Join-Path $expected 'keys.yaml'))) { throw "$name unexpected output: $($out -join '|')" }
+              if ((Get-FileHash -LiteralPath $pref).Hash -cne $hash) { throw "$name changed settings" }
+              Write-Host "$name PASS"
+            } finally { $proc.Dispose() }
+          }
+          Assert-Directory positional-wins $positional $override $positional
+          Assert-Directory env-wins $override $override $null
+          Assert-Directory invalid-positional $override $override (Join-Path $root 'absent')
+          Assert-Directory blank-env-uses-saved $saved '  ' $null
+          Assert-Directory unset-env-uses-saved $saved $null $null
+          @{svc_dir=(Join-Path $root 'missing')} | ConvertTo-Json | Set-Content -LiteralPath $pref -Encoding utf8
+          Assert-Directory blank-env-falls-back $app '  ' $null
+          Assert-Directory unset-env-falls-back $app $null $null
+          foreach ($d in @($app,$positional,$override,$saved)) {
+            foreach ($f in @('config.yaml','keys.yaml')) { if ((Get-Content -LiteralPath (Join-Path $d $f) -Raw).Trim() -cne '{}') { throw 'Synthetic configuration changed' } }
+          }
+          $dest = New-Item -ItemType Directory -Path product-dist
+          $file = Join-Path $dest.FullName 'fag-console.exe'
+          Copy-Item -LiteralPath $exe -Destination $file
+          (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content -LiteralPath (Join-Path $dest.FullName 'SHA256.txt') -Encoding ascii
+          $env:HARBOR_PRODUCT_SOURCE | Set-Content -LiteralPath (Join-Path $dest.FullName 'SOURCE.txt') -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: agent-harbor-console-windows-x64
-          path: dist/
+          name: harbor-console-c63-product-${{ github.run_id }}-windows-x64-internal
+          path: product-dist/
           if-no-files-found: error
+          retention-days: 7

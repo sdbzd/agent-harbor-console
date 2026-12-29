@@ -25,9 +25,16 @@ pub struct Settings {
     /// 用户 2026-12-02 要求两种模式自由切换，偏好记住。
     #[serde(default)]
     pub keys_list_mode: Option<bool>,
+    /// Console appearance; missing or unfamiliar values retain the legacy light style.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appearance: Option<String>,
 }
 
 impl Settings {
+    pub fn graphite(&self) -> bool {
+        matches!(self.appearance.as_deref(), Some("graphite" | "dark"))
+    }
+
     pub fn lang(&self) -> Lang {
         Lang::parse(&self.lang).unwrap_or(Lang::Zh)
     }
@@ -113,4 +120,28 @@ pub fn save_keys_list_mode(v: bool) -> std::io::Result<()> {
     let mut s = load();
     s.keys_list_mode = Some(v);
     save(&s)
+}
+
+pub fn save_graphite(enabled: bool) -> std::io::Result<()> {
+    let mut s = load();
+    s.appearance = Some(if enabled { "graphite" } else { "light" }.into());
+    save(&s)
+}
+
+#[cfg(test)]
+#[test]
+fn appearance_keeps_legacy_default_and_round_trips_both_choices() {
+    for (raw, expected) in [
+        (r#"{ "lang": "zh", "poll_secs": 3 }"#, false),
+        (r#"{ "appearance": "light" }"#, false),
+        (r#"{ "appearance": "graphite" }"#, true),
+        (r#"{ "appearance": "dark" }"#, true),
+        (r#"{ "appearance": "unrecognized" }"#, false),
+    ] {
+        let original: Settings = serde_json::from_str(raw).unwrap();
+        let reopened: Settings = serde_json::from_str(&serde_json::to_string(&original).unwrap()).unwrap();
+        assert_eq!(reopened.graphite(), expected);
+        assert_eq!(reopened.poll_secs, original.poll_secs);
+        assert_eq!(reopened.lang, original.lang);
+    }
 }

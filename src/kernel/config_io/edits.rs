@@ -27,6 +27,15 @@ impl Edits<'_> {
 
     /// 列表里加一项（幂等）。
     pub fn list_add(&mut self, field: &str, item: &str) -> Result<(), String> {
+        self.list_add_impl(field,item,false)
+    }
+
+    /// Verified local Key edits may expand an explicitly empty sequence.
+    pub fn list_add_allow_empty(&mut self, field: &str, item: &str) -> Result<(), String> {
+        self.list_add_impl(field,item,true)
+    }
+
+    fn list_add_impl(&mut self, field: &str, item: &str, allow_empty: bool) -> Result<(), String> {
         let item = item.trim();
         if item.is_empty() {
             return Err("列表项不能为空".into());
@@ -38,7 +47,13 @@ impl Edits<'_> {
         match find_field(self.lines, self.start, self.end, 4, field) {
             Some(f) => match list_range(self.lines, f, self.end, 6) {
                 Some((_, last)) => self.lines.insert(last + 1, line),
-                None => self.lines.insert(f + 1, line),
+                None => {
+                    // Canonical empty sequences are valid local edit targets.
+                    if allow_empty && self.lines[f].trim()==format!("{field}: []") {
+                        self.lines[f]=format!("    {field}:");
+                    }
+                    self.lines.insert(f + 1, line);
+                }
             },
             None => {
                 let at = if self.append { self.block_tail() } else { self.anchor() };
@@ -51,6 +66,16 @@ impl Edits<'_> {
 
     /// 列表里删一项（幂等）。列表空了就把字段一起删掉，不留空 `field:`。
     pub fn list_remove(&mut self, field: &str, item: &str) -> Result<(), String> {
+        self.list_remove_impl(field,item,false)
+    }
+
+    /// For verified local Key edits only. Keep an empty sequence so removing
+    /// the final field cannot turn a typed provider mapping into YAML null.
+    pub fn list_remove_keep_empty(&mut self, field: &str, item: &str) -> Result<(), String> {
+        self.list_remove_impl(field,item,true)
+    }
+
+    fn list_remove_impl(&mut self, field: &str, item: &str, keep_empty: bool) -> Result<(), String> {
         let Some(f) = find_field(self.lines, self.start, self.end, 4, field) else {
             return Ok(());
         };
@@ -69,7 +94,8 @@ impl Edits<'_> {
         }
         self.refresh()?;
         if list_range(self.lines, f, self.end, 6).is_none() {
-            self.lines.remove(f);
+            if keep_empty { self.lines[f]=format!("    {field}: []"); }
+            else { self.lines.remove(f); }
         }
         self.refresh()
     }

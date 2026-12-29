@@ -193,6 +193,9 @@ pub struct Fetcher<T> {
     pending: Option<(String, fn(&str) -> Result<T, String>)>,
     repaint: Option<Repaint>,
     last_finished: Option<Instant>,
+    /// A request already running when management connectivity recovered is
+    /// not evidence of a post-recovery reading.
+    discard_inflight_on_retry: bool,
     pub value: Option<T>,
     pub loading: bool,
     pub err: Option<String>,
@@ -202,8 +205,8 @@ pub struct Fetcher<T> {
 impl<T> Default for Fetcher<T> {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { tx, rx, pending: None, repaint: None, last_finished: None, value: None,
-            loading: false, err: None, loaded_at: None }
+        Self { tx, rx, pending: None, repaint: None, last_finished: None, discard_inflight_on_retry: false,
+            value: None, loading: false, err: None, loaded_at: None }
     }
 }
 
@@ -262,12 +265,22 @@ impl<T: Send + 'static> Fetcher<T> {
     pub fn poll(&mut self) -> bool {
         let Ok(result) = self.rx.try_recv() else { return false; };
         self.loading = false;
-        self.last_finished = Some(Instant::now());
+        let superseded = std::mem::take(&mut self.discard_inflight_on_retry);
         if let Some((base, f)) = self.pending.take() {
             // A newer explicit request supersedes the older result.
+            // It starts after recovery if a retry was also requested.
+            self.last_finished = Some(Instant::now());
             self.load(&base, f);
             return true;
         }
+        if superseded {
+            // Preserve the last successful data, age and error as-is.  Do
+            // not attest freshness or restart backoff from a pre-recovery
+            // response. The next visible ensure will start one fresh read.
+            self.last_finished = None;
+            return true;
+        }
+        self.last_finished = Some(Instant::now());
         match result {
             Ok(v) => {
                 self.value = Some(v);
@@ -281,7 +294,11 @@ impl<T: Send + 'static> Fetcher<T> {
 
     /// Allow the next visible page to refresh immediately after reconnection,
     /// without throwing away the last good data or duplicating active workers.
-    pub fn retry_now(&mut self) { self.last_finished = None; }
+    /// A pre-recovery in-flight result must not restart the interval.
+    pub fn retry_now(&mut self) {
+        self.last_finished = None;
+        self.discard_inflight_on_retry |= self.loading;
+    }
 
     pub fn clear(&mut self) {
         // Disconnect in-flight senders rather than just resetting the visible fields.
@@ -293,6 +310,7 @@ impl<T: Send + 'static> Fetcher<T> {
 
 /// Separate history caches: one failed or slow endpoint cannot block the summary.
 pub struct UsageHistory {
+    pub analytics_lifetime: Fetcher<LifeView>,
     pub week: Fetcher<Vec<DayView>>,
     pub model_week: Fetcher<ModelUsageWeek>,
     pub year: Fetcher<Vec<DayView>>,
@@ -302,6 +320,7 @@ pub struct UsageHistory {
 impl UsageHistory {
     pub fn new(repaint: Repaint) -> Self {
         Self {
+            analytics_lifetime: Fetcher::with_repaint(repaint.clone()),
             week: Fetcher::with_repaint(repaint.clone()),
             model_week: Fetcher::with_repaint(repaint.clone()),
             year: Fetcher::with_repaint(repaint.clone()),
@@ -309,18 +328,21 @@ impl UsageHistory {
         }
     }
     pub fn poll(&mut self) {
+        self.analytics_lifetime.poll();
         self.week.poll();
         self.model_week.poll();
         self.year.poll();
         self.hours.poll();
     }
     pub fn clear(&mut self) {
+        self.analytics_lifetime.clear();
         self.week.clear();
         self.model_week.clear();
         self.year.clear();
         self.hours.clear();
     }
     pub fn retry_now(&mut self) {
+        self.analytics_lifetime.retry_now();
         self.week.retry_now();
         self.model_week.retry_now();
         self.year.retry_now();
@@ -343,11 +365,18 @@ impl UsageHistory {
         }
     }
     pub fn ensure_analytics(&mut self, base: &str) {
+        // Month/Year activity reads the shared year cache; entering
+        // Analytics directly must populate it too (same 300s TTL as
+        // the dashboard, no duplicate polling).
+        self.year.ensure_every(base, super::api::fetch_usage_year, Duration::from_secs(300));
+        self.analytics_lifetime.ensure(base, super::api::fetch_analytics_lifetime);
         self.model_week.ensure_every(base, super::api::fetch_model_usage_week, Duration::from_secs(60));
         self.week.ensure(base, super::api::fetch_usage_week);
         self.hours.ensure(base, super::api::fetch_usage_hours);
     }
     pub fn force_analytics(&mut self, base: &str) {
+        self.year.force(base, super::api::fetch_usage_year);
+        self.analytics_lifetime.force(base, super::api::fetch_analytics_lifetime);
         self.model_week.force(base, super::api::fetch_model_usage_week);
         self.week.force(base, super::api::fetch_usage_week);
         self.hours.force(base, super::api::fetch_usage_hours);
@@ -374,6 +403,61 @@ mod tests {
         assert!(!f.ensure_every("test", sample, Duration::from_secs(300)));
         assert_eq!(f.value, Some(1));
         assert!(f.ensure_every("test", sample, Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn analytics_lifetime_cache_is_independent_and_cleared_on_target_change() {
+        let mut h = UsageHistory::new(crate::kernel::repaint::repaint_fn(|| {}));
+        let mut dashboard = Fetcher::<UsageView>::default();
+        dashboard.tx.send(Ok(UsageView { range: DashboardRange::Day, ..Default::default() })).unwrap();
+        assert!(dashboard.poll());
+        h.analytics_lifetime.tx.send(Ok(LifeView { requests: 100, ..Default::default() })).unwrap();
+        h.poll();
+        let loaded_at = h.analytics_lifetime.loaded_at;
+        // Dashboard range changes neither replace nor refresh the lifetime cache.
+        dashboard.tx.send(Ok(UsageView { range: DashboardRange::Month, ..Default::default() })).unwrap();
+        assert!(dashboard.poll());
+        assert_eq!(h.analytics_lifetime.value.as_ref().unwrap().requests, 100);
+        assert_eq!(h.analytics_lifetime.loaded_at, loaded_at);
+        // A refresh failure preserves the last good value with its real age.
+        h.analytics_lifetime.tx.send(Err("offline".into())).unwrap();
+        h.poll();
+        assert_eq!(h.analytics_lifetime.err.as_deref(), Some("offline"));
+        assert_eq!(h.analytics_lifetime.loaded_at, loaded_at);
+        h.retry_now();
+        assert!(h.analytics_lifetime.last_finished.is_none());
+        assert_eq!(h.analytics_lifetime.value.as_ref().unwrap().requests, 100);
+        let old_target = h.analytics_lifetime.tx.clone();
+        h.clear();
+        assert!(old_target.send(Ok(LifeView::default())).is_err());
+        h.poll();
+        assert!(h.analytics_lifetime.value.is_none());
+        assert!(h.analytics_lifetime.loaded_at.is_none());
+        assert!(h.analytics_lifetime.err.is_none());
+        assert!(!h.analytics_lifetime.loading);
+    }
+
+    #[test]
+    fn analytics_entry_populates_shared_year_cache_within_ttl() {
+        let mut h = UsageHistory::new(crate::kernel::repaint::repaint_fn(|| {}));
+        // Direct entry into Analytics starts the shared year fetch.
+        h.ensure_analytics("http://127.0.0.1:9");
+        assert!(h.year.loading, "direct analytics entry must fetch year");
+        // Manual refresh coalesces behind the in-flight year read.
+        h.force_analytics("http://127.0.0.1:9");
+        assert!(h.year.pending.is_some(), "refresh must queue one year reload");
+        // Month -> Year within the 300s TTL reuses the cache, no refetch.
+        h.year.loading = false;
+        h.year.pending = None;
+        h.year.last_finished = Some(Instant::now() - Duration::from_secs(60));
+        h.ensure_analytics("http://127.0.0.1:9");
+        assert!(!h.year.loading, "fresh year cache must be reused");
+        // Past the TTL the next ensure refetches exactly once.
+        h.year.last_finished = Some(Instant::now() - Duration::from_secs(301));
+        h.ensure_analytics("http://127.0.0.1:9");
+        assert!(h.year.loading, "stale year cache must refetch");
+        h.ensure_analytics("http://127.0.0.1:9");
+        assert!(h.year.pending.is_none(), "ensure must not duplicate polling");
     }
 
     #[test]
@@ -422,6 +506,8 @@ mod tests {
     fn old_generation_cannot_overwrite_new_target() {
         let mut f = Fetcher::<u32>::default();
         let old = f.tx.clone();
+        f.loading = true;
+        f.retry_now();
         f.clear();
         assert!(old.send(Ok(99)).is_err());
         assert!(!f.poll());
@@ -440,6 +526,66 @@ mod tests {
         assert_eq!(f.loaded_at, loaded_at);
         assert_eq!(f.err.as_deref(), Some("offline"));
         assert!(!f.ensure("test", sample));
+    }
+
+    #[test]
+    fn reconnect_discards_pre_recovery_receipts_without_refreshing_their_age() {
+        for stale_result in [Ok(99), Err("pre-recovery error".to_owned())] {
+            let mut f = Fetcher::<u32>::default();
+            f.tx.send(Ok(1)).unwrap();
+            assert!(f.poll());
+            let old_age = f.loaded_at;
+            f.err = Some("last real error".into());
+            f.loading = true;
+            f.retry_now();
+            // Repeated recovery observations still discard just one result.
+            f.retry_now();
+            assert!(!f.ensure_every("isolated", sample, Duration::from_secs(300)));
+            f.tx.send(stale_result).unwrap();
+            assert!(f.poll());
+            assert_eq!(f.value, Some(1));
+            assert_eq!(f.loaded_at, old_age);
+            assert_eq!(f.err.as_deref(), Some("last real error"));
+            assert!(f.last_finished.is_none());
+            assert!(!f.loading); // hidden page does not start a worker by itself
+            assert!(f.ensure_every("isolated", sample, Duration::from_secs(300)));
+            assert!(!f.ensure_every("isolated", sample, Duration::from_secs(300)));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !f.poll() {
+                assert!(Instant::now() < deadline, "fresh isolated response not received");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(f.value, Some(7));
+            assert!(f.loaded_at >= old_age);
+            assert!(f.err.is_none());
+        }
+    }
+
+    #[test]
+    fn reconnect_with_pending_force_starts_only_the_post_recovery_read() {
+        let mut f = Fetcher::<u32>::default();
+        f.tx.send(Ok(1)).unwrap();
+        assert!(f.poll());
+        let old_age = f.loaded_at;
+        f.loading = true;
+        f.force("isolated", sample);
+        f.retry_now();
+        f.tx.send(Ok(99)).unwrap();
+        assert!(f.poll());
+        // The queued explicit read now owns the sole worker; no duplicate
+        // automatic read or discard of its eventual valid result.
+        assert!(f.pending.is_none());
+        assert_eq!(f.value, Some(1));
+        assert_eq!(f.loaded_at, old_age);
+        assert!(!f.ensure_every("isolated", sample, Duration::from_secs(300)));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !f.poll() {
+            assert!(Instant::now() < deadline, "queued isolated response not received");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(f.value, Some(7));
+        assert!(f.err.is_none());
+        assert!(!f.ensure_every("isolated", sample, Duration::from_secs(300)));
     }
 
     #[test]

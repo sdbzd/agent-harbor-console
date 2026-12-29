@@ -145,7 +145,7 @@ pub fn show(ui: &mut Ui, models: &[ModelView], pui: &mut PlaygroundUi, base: &st
         ensure_provider(&ctx, pui, &cur_provider, base);
     }
 
-    page_frame().show(ui, |ui| {
+    page_frame(ui).show(ui, |ui| {
         let streaming = pui.is_streaming();
         page_header(
             ui,

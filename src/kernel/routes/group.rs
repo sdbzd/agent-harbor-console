@@ -248,9 +248,10 @@ pub fn delete_group(io: &ConfigIo, kind: GroupKind, name: &str) -> Result<(), St
 }
 
 pub fn load_groups(io: &ConfigIo) -> Vec<RouteGroup> {
-    let Ok(v) = io.read_value(Target::Config) else {
-        return Vec::new();
-    };
+    let Ok(v) = io.read_value(Target::Config) else { return Vec::new(); };
+    load_groups_from_value(&v)
+}
+pub(crate) fn load_groups_from_value(v: &Value) -> Vec<RouteGroup> {
     let Some(m) = v["adaptive_routing"]["routing_groups"].as_mapping() else {
         return Vec::new();
     };
@@ -374,9 +375,10 @@ pub struct AgentGroup {
 }
 
 pub fn load_agent_groups(io: &ConfigIo) -> Vec<AgentGroup> {
-    let Ok(v) = io.read_value(Target::Config) else {
-        return Vec::new();
-    };
+    let Ok(v) = io.read_value(Target::Config) else { return Vec::new(); };
+    load_agent_groups_from_value(&v)
+}
+pub(crate) fn load_agent_groups_from_value(v: &Value) -> Vec<AgentGroup> {
     let Some(m) = v["adaptive_routing"]["agent_profiles"].as_mapping() else {
         return Vec::new();
     };
@@ -459,6 +461,9 @@ pub fn save_agent_groups(
 /// 按网关 `/admin/routing-groups` 的同一规则，从 config.yaml 推导分组表
 pub fn file_groups(io: &ConfigIo) -> Vec<RouteGroupView> {
     let v = io.read_value(Target::Config).unwrap_or(Value::Null);
+    file_groups_from_value(&v)
+}
+pub(crate) fn file_groups_from_value(v: &Value) -> Vec<RouteGroupView> {
     let ar = &v["adaptive_routing"];
     let declared: Vec<String> = match v["providers"].as_mapping() {
         Some(m) => m

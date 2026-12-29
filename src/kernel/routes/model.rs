@@ -39,7 +39,7 @@ impl RouteCfg {
             }
         };
         let r = &v["routing"];
-        c.strategy = dr_str(&r["strategy"], "scored");
+        c.strategy = dr_str(&r["strategy"], "least_rate");
         c.fail_threshold = r["fail_threshold"].as_i64().unwrap_or(3);
         c.cooldown_seconds = r["cooldown_seconds"].as_i64().unwrap_or(600);
         c.auto_discover = r["auto_discover"].as_bool().unwrap_or(true);
@@ -50,7 +50,7 @@ impl RouteCfg {
         c.w_spd = sc["weight_speed"].as_f64().unwrap_or(25.0);
         c.w_int = sc["weight_intelligence"].as_f64().unwrap_or(25.0);
         let a = &v["adaptive_routing"];
-        c.adaptive_enabled = a["enabled"].as_bool().unwrap_or(true);
+        c.adaptive_enabled = a["enabled"].as_bool().unwrap_or(false);
         c.allow_paid = a["allow_paid"].as_bool().unwrap_or(false);
         c.candidate_limit = a["candidate_limit"].as_i64().unwrap_or(20);
         c.learning_window_days = a["learning_window_days"].as_i64().unwrap_or(7);
@@ -193,11 +193,20 @@ pub fn save_rules(io: &ConfigIo, cur: &[RouteRule], orig: &[RouteRule]) -> Resul
 /// 每张卡自己那个 enabled 键的真值 —— 与写入器严格同一条路径，一点不差：
 ///   auto → adaptive_routing.enabled
 ///   agent → adaptive_routing.agent_profiles.<名>.enabled（缺省 true）
-///   provider → providers.<名>.enabled（缺省 false）
+///   provider → providers.<名>.enabled（缺省 true，与 Core ProviderConfig 一致）
 /// 这里**不叠加总闸**：开关只管自己那条路径，叠加后的「生效值」由网关快照给，
 /// 两者不一致时卡片上标「待生效」，不偷偷合并语义。
+fn provider_enabled(row: &Value) -> Option<bool> {
+    if !row.is_mapping() { return None; }
+    match row.get("enabled") { None => Some(true), Some(value) => value.as_bool() }
+}
+
 pub fn file_enabled(io: &ConfigIo) -> std::collections::HashMap<(String, String), bool> {
     let v = io.read_value(Target::Config).unwrap_or(Value::Null);
+    file_enabled_from_value(&v)
+}
+
+pub(crate) fn file_enabled_from_value(v: &Value) -> std::collections::HashMap<(String, String), bool> {
     let ar = &v["adaptive_routing"];
     let mut out: std::collections::HashMap<(String, String), bool> =
         std::collections::HashMap::new();
@@ -218,10 +227,9 @@ pub fn file_enabled(io: &ConfigIo) -> std::collections::HashMap<(String, String)
     if let Some(m) = v["providers"].as_mapping() {
         for (k, pv) in m {
             if let Some(k) = k.as_str() {
-                out.insert(
-                    ("provider".into(), k.to_string()),
-                    pv["enabled"].as_bool().unwrap_or(false),
-                );
+                if let Some(on) = provider_enabled(pv) {
+                    out.insert(("provider".into(),k.to_string()),on);
+                }
             }
         }
     }
@@ -249,6 +257,10 @@ const RESERVED_PREFIXES: &[&str] = &[
 /// config.yaml 里声明的全部渠道名（含 disabled 的 —— 离线时这是唯一真值）
 pub fn provider_names(io: &ConfigIo) -> Vec<String> {
     let v = io.read_value(Target::Config).unwrap_or(Value::Null);
+    provider_names_from_value(&v)
+}
+
+pub(crate) fn provider_names_from_value(v: &Value) -> Vec<String> {
     let mut out: Vec<String> = match v["providers"].as_mapping() {
         Some(m) => m
             .iter()
@@ -315,6 +327,10 @@ pub(crate) fn chip_names(io: &ConfigIo, snap: &Snapshot) -> Vec<String> {
 /// 按网关 `routing_routes_summary` 的同一规则，从 config.yaml 推导路由表
 pub fn file_routes(io: &ConfigIo) -> Vec<RouteView> {
     let v = io.read_value(Target::Config).unwrap_or(Value::Null);
+    file_routes_from_value(&v)
+}
+
+pub(crate) fn file_routes_from_value(v: &Value) -> Vec<RouteView> {
     let ar = &v["adaptive_routing"];
     let adaptive_on = ar["enabled"].as_bool().unwrap_or(false);
     let groups = &ar["routing_groups"];
@@ -334,7 +350,7 @@ pub fn file_routes(io: &ConfigIo) -> Vec<RouteView> {
     let enabled_providers: Vec<String> = match v["providers"].as_mapping() {
         Some(m) => m
             .iter()
-            .filter(|(_, pv)| pv["enabled"].as_bool().unwrap_or(false))
+            .filter(|(_, pv)| provider_enabled(pv)==Some(true))
             .filter_map(|(k, _)| k.as_str().map(str::to_string))
             .filter(|n| !RESERVED_PREFIXES.iter().any(|r| n.eq_ignore_ascii_case(r)))
             .collect(),
@@ -347,6 +363,7 @@ pub fn file_routes(io: &ConfigIo) -> Vec<RouteView> {
         models_route: "/auto/v1/models".into(),
         chat_route: "/auto/v1/chat/completions".into(),
         enabled: adaptive_on,
+        reported_enabled: None,
         providers: enabled_providers.clone(),
         agents: Vec::new(),
     }];
@@ -389,6 +406,7 @@ pub fn file_routes(io: &ConfigIo) -> Vec<RouteView> {
             chat_route: format!("{prefix}/chat/completions"),
             // 网关的 agent_profiles.enabled 缺省为 true（旧配置不带这个键）
             enabled: adaptive_on && pf["enabled"].as_bool().unwrap_or(true),
+            reported_enabled: None,
             providers,
             agents: vec![a],
         });
@@ -405,7 +423,8 @@ pub fn file_routes(io: &ConfigIo) -> Vec<RouteView> {
             models_route: format!("{prefix}/models"),
             chat_route: format!("{prefix}/chat/completions"),
             enabled: adaptive_on
-                && v["providers"][&p]["enabled"].as_bool().unwrap_or(false),
+                && provider_enabled(&v["providers"][&p])==Some(true),
+            reported_enabled: None,
             providers: vec![p],
             agents: Vec::new(),
         });

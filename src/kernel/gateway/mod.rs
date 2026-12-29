@@ -12,13 +12,16 @@
 #![allow(dead_code)]
 
 pub mod api;
+pub mod context_inspector;
 pub mod auth;
+pub(crate) mod key_quota;
 pub mod radar;
 pub mod dto;
 pub mod fetcher;
 pub mod parse;
 
 pub use api::*;
+pub use context_inspector::*;
 pub use radar::*;
 pub use dto::*;
 pub use fetcher::*;

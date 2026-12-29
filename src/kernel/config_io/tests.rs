@@ -41,11 +41,11 @@ providers:
         let dir = std::env::temp_dir().join(format!("cfg_auto_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let src = "# 注释：别删\nadaptive_routing:\n  enabled: true\n  candidate_limit: 6\n  exclude_models: []\n  max_total_ms: 180000\n\nrouting:\n  fail_threshold: 3\n";
+        let src = "# 注释：别删\nserver:\n  port: 9000\nadaptive_routing:\n  enabled: true\n  candidate_limit: 6\n  exclude_models: []\n  max_total_ms: 180000\n\nrouting:\n  fail_threshold: 3\n";
         std::fs::write(dir.join("config.yaml"), src).unwrap();
         let io = ConfigIo::new(&dir);
 
-        assert!(io.toggle_auto_exclude("nvidia", "z-ai/glm-5.3-flash").unwrap());
+        assert!(io.toggle_auto_exclude("http://127.0.0.1:9000", "nvidia", "z-ai/glm-5.3-flash", false).unwrap());
         let text = std::fs::read_to_string(dir.join("config.yaml")).unwrap();
         assert!(text.contains("# 注释：别删"), "注释不能丢");
         assert!(text.contains("candidate_limit: 6"), "相邻标量不能动");
@@ -63,14 +63,14 @@ providers:
         // 它必须与 `toggle_auto_exclude` 写进去的完全一致 —— 否则开关点完
         // 会弹回旧值（用户报的「开关点不动」）。
         assert_eq!(
-            io.read_exclude_models().unwrap(),
+            io.read_exclude_models_for_target("http://127.0.0.1:9000").unwrap(),
             vec!["nvidia/z-ai/glm-5.3-flash".to_string()],
             "读回必须等于刚写入的值"
         );
 
-        assert!(!io.toggle_auto_exclude("nvidia", "z-ai/glm-5.3-flash").unwrap());
+        assert!(!io.toggle_auto_exclude("http://127.0.0.1:9000", "nvidia", "z-ai/glm-5.3-flash", true).unwrap());
         assert!(
-            io.read_exclude_models().unwrap().is_empty(),
+            io.read_exclude_models_for_target("http://127.0.0.1:9000").unwrap().is_empty(),
             "第二次点击后读回空"
         );
         let text = std::fs::read_to_string(dir.join("config.yaml")).unwrap();
@@ -82,6 +82,80 @@ providers:
                 .is_empty(),
             "第二次点击应还原成 []"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_file_target_rejects_remote_mismatch_and_invalid_config_without_writes() {
+        let (io, dir) = fixture("auto_target_guard");
+        let config = dir.join("config.yaml");
+        let valid = "server:\n  host: 127.0.0.1\n  port: 19000\nadaptive_routing:\n  exclude_models: []\n";
+        std::fs::write(&config, valid).unwrap();
+        for base in [
+            "https://127.0.0.1:19000", "http://localhost:19000",
+            "http://127.0.0.2:19000", "http://[::1]:19000", "http://127.0.0.1:19001",
+            "http://127.0.0.1", "http://remote.example:19000", "http://127.0.0.1:19000/api",
+            "http://127.0.0.1:19000?x=1", "http://user@127.0.0.1:19000",
+            "http://127.0.0.1:019000", "http://127.0.0.1:19000#fragment",
+        ] {
+            assert!(io.read_exclude_models_for_target(base).is_err(), "{base}");
+            assert!(io.toggle_auto_exclude(base, "p", "m", false).is_err(), "{base}");
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), valid);
+        }
+        assert_eq!(io.read_exclude_models_for_target("http://127.0.0.1:19000").unwrap(), Vec::<String>::new());
+        let direct = "http://127.0.0.1:19000";
+        for invalid in [
+            "server: broken", "server:\n  port: nope", "server:\n  port: 0",
+            "server:\n  port: 19000\n  host: 192.0.2.1", "server:\n  port: 19000\n  host: 0.0.0.0",
+            "server:\n  port: 19000\nadaptive_routing: null",
+            "server:\n  port: 19000\nadaptive_routing:\n  exclude_models: 4",
+            "server:\n  port: 19000\nadaptive_routing:\n  exclude_models: [m, 4]",
+        ] {
+            std::fs::write(&config, invalid).unwrap();
+            assert!(io.read_exclude_models_for_target(direct).is_err());
+            assert!(io.toggle_auto_exclude(direct, "p", "m", false).is_err());
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), invalid);
+        }
+        // Successfully parsed omitted server fields, unlike unreadable files,
+        // legitimately use Core's IPv4 and 9000 defaults.
+        std::fs::write(&config, "server: {}\n").unwrap();
+        assert!(io.read_exclude_models_for_target("http://127.0.0.1:9000").unwrap().is_empty());
+        assert!(io.toggle_auto_exclude(direct, "p", "m", false).is_err());
+        std::fs::remove_file(&config).unwrap();
+        assert!(io.read_exclude_models_for_target("http://127.0.0.1:9000").is_err());
+        assert!(io.toggle_auto_exclude("http://127.0.0.1:9000", "p", "m", false).is_err());
+        assert!(!config.exists());
+        assert!(!std::fs::read_dir(&dir).unwrap().filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().starts_with("config.yaml.bak")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_file_target_rechecks_global_exclusion_before_each_toggle() {
+        let (io, dir) = fixture("auto_global_guard");
+        let config = dir.join("config.yaml");
+        let direct = "http://127.0.0.1:9000";
+        let global = "server: {}\nadaptive_routing:\n  exclude_models: [vendor/model, p/vendor/model]\n";
+        std::fs::write(&config, global).unwrap();
+        let list = io.read_exclude_models_for_target(direct).unwrap();
+        assert_eq!(list.len(), 2);
+        for provider in ["p", "q"] {
+            assert!(io.toggle_auto_exclude(direct, provider, "vendor/model", true).is_err());
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), global);
+        }
+        // A file change after UI read is revalidated inside the writer.
+        let valid = "server: {}\nadaptive_routing:\n  exclude_models: [p/vendor/model]\n";
+        std::fs::write(&config, valid).unwrap();
+        assert_eq!(io.read_exclude_models_for_target(direct).unwrap(), vec!["p/vendor/model".to_owned()]);
+        assert!(io.toggle_auto_exclude(direct, "p", "vendor/model", false).is_err());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), valid);
+        let empty = "server: {}\nadaptive_routing:\n  exclude_models: []\n";
+        std::fs::write(&config, empty).unwrap();
+        assert!(io.toggle_auto_exclude(direct, "p", "vendor/model", true).is_err());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), empty);
+        std::fs::write(&config, global).unwrap();
+        assert!(io.toggle_auto_exclude(direct, "p", "vendor/model", true).is_err());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), global);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

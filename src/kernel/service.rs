@@ -74,21 +74,30 @@ pub fn port_from_config(dir: &Path) -> u16 {
 }
 
 fn host_port_of(base_url: &str) -> (String, Option<u16>) {
-    let rest = base_url.trim().trim_end_matches('/');
-    let after = rest.split_once("://").map(|x| x.1).unwrap_or(rest);
-    let hostport = after.split('/').next().unwrap_or("");
-    match hostport.split_once(':') {
-        Some((h, p)) => (h.to_lowercase(), p.parse::<u16>().ok().filter(|&p| p != 0)),
-        None => (hostport.to_lowercase(), None),
+    let Ok(url) = url::Url::parse(base_url.trim()) else {
+        return (String::new(), None);
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return (String::new(), None);
     }
+    let Some(port) = url.port_or_known_default().filter(|&p| p != 0) else {
+        return (String::new(), None);
+    };
+    (url.host_str().unwrap_or("").to_owned(), Some(port))
 }
 
 pub fn is_local(base_url: &str) -> bool {
-    let (host, _) = host_port_of(base_url);
-    host == "localhost" || host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+    let (host, port) = host_port_of(base_url);
+    // The local listener scanner actually probes IPv4 127.0.0.1.
+    // Do not let other loopback addresses authorize control of that socket.
+    port.is_some() && matches!(host.as_str(), "localhost" | "127.0.0.1")
 }
 
 pub fn port_of(base_url: &str, dir: &Path) -> u16 {
+    // Invalid/unsupported URLs cannot authorize local service control.
     host_port_of(base_url).1.unwrap_or_else(|| port_from_config(dir))
 }
 
@@ -635,6 +644,35 @@ mod tests {
         assert!(is_local("http://127.0.0.1:9000"));
         assert!(is_local("http://localhost:9000"));
         assert!(!is_local("http://127.example.org:9000"));
+    }
+    #[test]
+    fn service_target_matches_http_url_port_and_fails_closed_for_ambiguous_hosts() {
+        let dir = Path::new("nonexistent-config-dir-for-url-test");
+        for (url, port) in [
+            ("http://127.0.0.1", 80),
+            ("http://localhost:80", 80),
+            ("https://localhost/", 443),
+            ("http://127.0.0.1:53082/admin", 53082),
+        ] {
+            assert!(is_local(url), "{url}");
+            assert_eq!(port_of(url, dir), port, "{url}");
+        }
+        for url in [
+            "http://127.0.0.1:bad",
+            "http://localhost:0",
+            "http://127.0.0.2:9000",
+            "http://[::1]:9000",
+            "http://localhost@remote.example:9000",
+            "http://user@localhost:9000",
+            "ftp://localhost:9000",
+            "http://127.example.org:9000",
+        ] {
+            assert!(!is_local(url), "{url}");
+            let mut svc = Svc::new(dir);
+            svc.set_target(url);
+            assert!(!svc.local);
+            assert!(svc.begin(SvcAction::Stop).is_err(), "{url}");
+        }
     }
     #[test]
     fn deployed_executable_precedes_build_tree() {

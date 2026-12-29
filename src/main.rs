@@ -699,6 +699,8 @@ struct App {
     connection: ConnectionNotice,
     /// 后端网关进程：发现 / 启停 / 存活（不依赖 HTTP 已连通）
     svc: gwsrv::Svc,
+    /// A valid startup argument or nonblank environment override wins on restart.
+    deployment_dir_locked: bool,
     last_ok_at: Option<Instant>,
     base_url: String,
     poll_secs: u64,
@@ -749,12 +751,9 @@ impl App {
         let stt = kernel::store::settings::load();
         theme::set_graphite(&ctx, stt.graphite());
         // One deployment directory for executable and local config, with explicit overrides first.
-        let cfg_dir = args
-            .iter().filter(|a| !a.contains("://"))
-            .find(|a| Page::from_arg(a).is_none() && Path::new(a).is_dir()).cloned()
-            .or_else(|| std::env::var("FAG_GATEWAY_DIR").ok().filter(|v| !v.trim().is_empty()))
-            .or_else(|| stt.svc_dir.clone().filter(|d| Path::new(d).join("config.yaml").is_file()))
-            .unwrap_or_else(|| config_io::default_config_dir().to_string_lossy().into_owned());
+        let env_dir = std::env::var("FAG_GATEWAY_DIR").ok();
+        let deployment_dir_locked = explicit_deployment_dir(&args, env_dir.clone()).is_some();
+        let cfg_dir = resolve_deployment_dir(&args, env_dir, stt.svc_dir.clone());
         // Explicit URL overrides the local deployment port.
         let base_url = args
             .iter()
@@ -889,6 +888,7 @@ impl App {
                 sv.set_target(&base_url);
                 sv
             },
+            deployment_dir_locked,
             last_ok_at: None,
             base_url: base_url.clone(),
             poll_secs: poll0,
@@ -2951,7 +2951,9 @@ impl App {
             }
             A::SetDir(dir) => {
                 let path = std::path::PathBuf::from(&dir);
-                if self.svc.busy() || self.svc.starting.is_some() || self.svc.running || self.svc.api_ok || self.svc.has_child() {
+                if self.deployment_dir_locked {
+                    Some((i18n::t("启动参数或 FAG_GATEWAY_DIR 已锁定部署目录；请移除启动覆盖后重新打开控制台").into(), theme::AMBER))
+                } else if self.svc.busy() || self.svc.starting.is_some() || self.svc.running || self.svc.api_ok || self.svc.has_child() {
                     Some((i18n::t("请先停止当前服务，再修改部署目录").into(), theme::AMBER))
                 } else if !path.is_dir() {
                     Some((format!("目录不存在：{dir}"), theme::RED))
@@ -3193,12 +3195,71 @@ mod connection_notice_tests {
     }
 }
 
+/// The diagnostic and the live App must identify the same deployment.
+fn explicit_deployment_dir(args: &[String], env_dir: Option<String>) -> Option<String> {
+    args.iter()
+        .filter(|a| a.as_str() != "--print-config-dir" && !a.contains("://"))
+        .find(|a| Page::from_arg(a).is_none() && Path::new(a).is_dir())
+        .cloned()
+        .or_else(|| env_dir.filter(|v| !v.trim().is_empty()))
+}
+fn resolve_deployment_dir(args: &[String], env_dir: Option<String>, saved_dir: Option<String>) -> String {
+    explicit_deployment_dir(args, env_dir)
+        .or_else(|| saved_dir.filter(|d| Path::new(d).join("config.yaml").is_file()))
+        .unwrap_or_else(|| config_io::discover_config_dir().to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod deployment_dir_tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_and_app_share_positional_env_saved_precedence() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("harbor-dir-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let positional = root.join("positional");
+        let env = root.join("env");
+        let saved = root.join("saved");
+        for dir in [&positional, &env, &saved] { std::fs::create_dir(dir).unwrap(); }
+        std::fs::write(saved.join("config.yaml"), "{}").unwrap();
+        let p=positional.to_string_lossy().into_owned();
+        let e=env.to_string_lossy().into_owned();
+        let s=saved.to_string_lossy().into_owned();
+        let absent=root.join("absent").to_string_lossy().into_owned();
+        let arg=vec!["--print-config-dir".into(), p.clone()];
+        assert_eq!(resolve_deployment_dir(&arg, Some(e.clone()), Some(s.clone())), p);
+        assert_eq!(resolve_deployment_dir(&[absent], Some(e.clone()), Some(s.clone())), e);
+        assert_eq!(resolve_deployment_dir(&[], Some("  ".into()), Some(s.clone())), s);
+        std::fs::remove_file(saved.join("config.yaml")).unwrap();
+        assert_eq!(resolve_deployment_dir(&[], None, Some(s)), config_io::discover_config_dir().to_string_lossy());
+        let fallback = config_io::discover_config_dir().to_string_lossy().into_owned();
+        for blank in ["", "  ", "\t"] {
+            assert_eq!(resolve_deployment_dir(&[], Some(blank.into()), None), fallback);
+        }
+        let literal = format!("{} ", e);
+        assert_eq!(resolve_deployment_dir(&[], Some(literal.clone()), None), literal);
+        assert_eq!(explicit_deployment_dir(&arg, Some(e.clone())), Some(p.clone()));
+        assert_eq!(explicit_deployment_dir(&[], Some("\t".into())), None);
+        assert_eq!(explicit_deployment_dir(&[], None), None);
+        for dir in [&positional, &env, &saved] { std::fs::remove_dir(dir).unwrap(); }
+        std::fs::remove_dir(root).unwrap();
+    }
+}
+
 fn main() -> Result<(), eframe::Error> {
     // 诊断开关：打印控制台实际会读写的那份配置目录，然后退出。
     // 用来核对「写的是哪份 config.yaml」—— 部署目录和仓库目录不是一回事，
     // 写错文件时 UI 上完全看不出来（开关照画、点完就回弹）。
-    if std::env::args().any(|a| a == "--print-config-dir") {
-        let dir = config_io::default_config_dir();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--print-config-dir") {
+        let stt = kernel::store::settings::load();
+        let dir = PathBuf::from(resolve_deployment_dir(
+            &args,
+            std::env::var("FAG_GATEWAY_DIR").ok(),
+            stt.svc_dir,
+        ));
         println!("{}", dir.display());
         println!("config.yaml: {}", dir.join("config.yaml").display());
         println!("keys.yaml:   {}", dir.join("keys.yaml").display());

@@ -40,9 +40,15 @@ pub const DEFAULT_GATEWAY_DIR: &str = ".";
 /// **不要改成「永远用 DEFAULT_GATEWAY_DIR」**：那会让部署形态的控制台写错文件，
 /// 而 UI 上完全看不出来（开关照画、点完就回弹）。
 pub fn default_config_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("FAG_GATEWAY_DIR") {
-        return PathBuf::from(dir);
-    }
+    std::env::var("FAG_GATEWAY_DIR").ok()
+        .filter(|dir| !dir.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(discover_config_dir)
+}
+
+/// Deployment fallback without rereading the ambient override.
+/// Call only after the caller has resolved its explicit precedence.
+pub(crate) fn discover_config_dir() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         let mut dir = exe.parent().map(Path::to_path_buf);
         // 去掉 target\release\ 之类的构建目录，向上找 config.yaml
